@@ -1,0 +1,42 @@
+{
+  "name": "aegis-core",
+  "version": "1.0.0-alpha.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "description": "AegisCore — Cordis 4 microkernel-based multimodal Generative LLM content moderation and filtering gateway with OpenAI-compatible reverse proxy, offline rule fence, Local Guard, Canary inducement probe, Cloud safety backends, and loopback control console",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "aegis-core": "./scripts/aegis-cli.mjs"
+  },
+  "scripts": {
+    "test": "pnpm run test:workspace && pnpm run test:python",
+    "test:workspace": "node --test packages/*/test/*.test.mjs plugins/*/test/*.test.mjs",
+    "test:python": "python3 -B -m unittest discover -s plugins/llm-guard/test -p '*_suite.py' && python3 -B -m unittest discover -s plugins/rule-fence/test -p '*_suite.py'",
+    "test:ci": "node --test --test-concurrency=1 packages/*/test/*.test.mjs plugins/*/test/*.test.mjs && pnpm run test:python",
+    "layering": "node --test packages/kernel/test/layering.test.mjs",
+    "build:console": "pnpm --filter @aegis-core/console run build",
+    "generate:rpm": "node scripts/generate-rpm.mjs",
+    "preview": "node scripts/preview-console.mjs",
+    "start": "node scripts/aegis-cli.mjs start",
+    "cli": "node scripts/aegis-cli.mjs",
+    "eval": "node scripts/aegis-cli.mjs eval",
+    "check:workspace": "pnpm -r --if-present run check",
+    "check": "pnpm run check:workspace && node --check scripts/aegis-cli.mjs && node --check scripts/generate-rpm.mjs && node --check scripts/preview-console.mjs"
+  },
+  "dependencies": {
+    "@aegis-core/console": "workspace:*",
+    "@aegis-core/gateway": "workspace:*",
+    "@aegis-core/kernel": "workspace:*",
+    "@aegis-core/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  },
+  "packageManager": "pnpm@12.22.0"
+}

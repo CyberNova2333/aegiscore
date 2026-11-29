@@ -1,0 +1,16 @@
+node_modules/
+.pnpm-store/
+*.log
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+.env.*
+rpm.json
+.aegis-state/
+.aegis-preview-*/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
