@@ -1,0 +1,27 @@
+{
+  "name": "@aegis-core/shared",
+  "version": "1.0.0-alpha.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "description": "Zero-host shared contracts, RPM hashing, boot deadline rollback, slot primitives, ContentInspect v2 protocol, network policy, and moderation schemas for AegisCore",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./contracts": "./src/contracts.mjs",
+    "./rpm": "./src/rpm.mjs",
+    "./deadline": "./src/deadline.mjs",
+    "./slots": "./src/slots.mjs",
+    "./guard-types": "./src/guard-types.mjs",
+    "./panel-schema": "./src/panel-schema.mjs",
+    "./content-guard": "./src/content-guard.mjs",
+    "./network-policy": "./src/network-policy.mjs",
+    "./plugin-secrets": "./src/plugin-secrets.mjs",
+    "./moderation-config": "./src/moderation-config.mjs",
+    "./fence-config": "./src/fence-config.mjs",
+    "./conversation": "./src/conversation.mjs"
+  },
+  "scripts": {
+    "check": "node --check src/index.mjs && node --check src/contracts.mjs && node --check src/rpm.mjs && node --check src/deadline.mjs && node --check src/slots.mjs && node --check src/guard-types.mjs && node --check src/panel-schema.mjs && node --check src/content-guard.mjs && node --check src/network-policy.mjs && node --check src/plugin-secrets.mjs && node --check src/moderation-config.mjs && node --check src/fence-config.mjs && node --check src/conversation.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}
