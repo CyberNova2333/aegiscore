@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Out-of-process manager and strict loopback HTTP client for the Python deterministic rule-fence worker.
+import crypto from 'node:crypto';
+import http from 'node:http';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import {
+  CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+  validateContentInspectVerdict,
+} from '@aegis-core/shared';
+
+const PLUGIN_ROOT = path.resolve(import.meta.dirname, '..');
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+function formatLoopbackHostForUrl(host) {
+  const bare = String(host || '').trim().replace(/^\[|\]$/g, '');
+  return bare.includes(':') ? `[${bare}]` : bare;
+}
+
+function assertLoopbackHost(rawHost) {
+  const bare = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (bare !== '127.0.0.1' && bare !== 'localhost' && bare !== '::1') {
+    throw new Error(`Rule-fence engine endpoint must bind strictly to loopback (got ${rawHost}).`);
+  }
+  return bare;
+}
+
+function assertLoopbackUrl(rawUrl) {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'http:') throw new Error('Rule-fence client only permits loopback http:// endpoints.');
+  if (parsed.username || parsed.password || (parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+    throw new Error('Rule-fence baseUrl must be a bare loopback origin.');
+  }
+  assertLoopbackHost(parsed.hostname);
+  return parsed.origin;
+}
+
+function sanitizedEnv() {
+  const env = { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', PYTHONDONTWRITEBYTECODE: '1' };
+  for (const key of ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'HOME', 'USERPROFILE', 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'WINDIR']) {
+    if (typeof process.env[key] === 'string') env[key] = process.env[key];
+  }
+  return env;
+}
+
+function httpJsonRequest(baseUrl, pathname, { method = 'GET', body, timeoutMs = 8000, signal, token = null, extraHeaders = null } = {}) {
+  const origin = assertLoopbackUrl(baseUrl);
+  const parsed = new URL(pathname, origin);
+  const payloadBuf = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : null;
+  const headers = {
+    Accept: 'application/json',
+    ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
+    ...(typeof token === 'string' && token ? { 'X-Aegis-Service-Token': token } : {}),
+    ...(payloadBuf !== null ? { 'Content-Type': 'application/json', 'Content-Length': String(payloadBuf.length) } : {}),
+  };
+
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new Error('Rule-fence request cancelled.')); return; }
+    let settled = false;
+    let timer = null;
+    const done = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    const req = http.request({
+      hostname: parsed.hostname.replace(/^\[|\]$/g, ''),
+      port: parsed.port || 80,
+      path: parsed.pathname + parsed.search,
+      method,
+      headers,
+      timeout: timeoutMs,
+    }, res => {
+      const chunks = [];
+      let bytes = 0;
+      res.on('data', chunk => {
+        bytes += chunk.length;
+        if (bytes > MAX_RESPONSE_BYTES) {
+          req.destroy();
+          done(new Error('Rule-fence response exceeded 2 MiB limit.'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = text ? JSON.parse(text) : {}; } catch {}
+        done(null, { status: res.statusCode || 0, data: json, rawText: text });
+      });
+      res.on('error', err => done(err));
+    });
+
+    const onAbort = () => { req.destroy(); done(new Error('Rule-fence request cancelled.')); };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    timer = setTimeout(() => { req.destroy(); done(new Error(`Rule-fence timed out after ${timeoutMs}ms.`)); }, timeoutMs);
+    timer.unref?.();
+    req.on('error', err => done(err));
+    if (payloadBuf) req.write(payloadBuf);
+    req.end();
+  });
+}
+
+function terminateChild(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
+  return new Promise(resolve => {
+    const timer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} resolve(); }, 2000);
+    timer.unref?.();
+    proc.once('exit', () => { clearTimeout(timer); resolve(); });
+    try { proc.kill('SIGTERM'); } catch { clearTimeout(timer); resolve(); }
+  });
+}
+
+export function createRuleFenceClient({
+  baseUrl = null,
+  pythonPath = process.platform === 'win32' ? 'python' : 'python3',
+  host = '127.0.0.1',
+  port = 0,
+  spawnService = !baseUrl,
+  timeoutMs = 8000,
+  serviceToken = null,
+  inspectTransport = null,
+} = {}) {
+  const safeHost = assertLoopbackHost(host);
+  let activeBaseUrl = baseUrl ? assertLoopbackUrl(baseUrl) : null;
+  let child = null;
+  let starting = null;
+  let closed = false;
+  let activeToken = typeof serviceToken === 'string' && serviceToken ? serviceToken : null;
+
+  async function ensureRunning({ signal } = {}) {
+    if (typeof inspectTransport === 'function') return 'in-process://mock-fence';
+    if (closed) throw new Error('Rule-fence client is closed.');
+    if (signal?.aborted) throw new Error('Rule-fence request cancelled.');
+    if (activeBaseUrl && !spawnService) return activeBaseUrl;
+    if (activeBaseUrl && child && child.exitCode === null && child.signalCode === null) return activeBaseUrl;
+    if (!spawnService) throw new Error('Rule-fence baseUrl is not configured.');
+
+    if (!starting) {
+      starting = (async () => {
+        const spawnToken = crypto.randomBytes(32).toString('base64url');
+        const proc = spawn(
+          pythonPath,
+          ['-B', '-m', 'engine.server', '--host', safeHost, '--port', String(port || 0)],
+          {
+            cwd: PLUGIN_ROOT,
+            shell: false,
+            windowsHide: true,
+            env: { ...sanitizedEnv(), AEGIS_FENCE_SERVICE_TOKEN: spawnToken },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        );
+        child = proc;
+        activeToken = spawnToken;
+        let exited = false;
+        let readyPort = 0;
+        let stdoutBuf = '';
+        proc.on('error', () => { exited = true; });
+        proc.once('exit', () => {
+          exited = true;
+          if (child === proc) {
+            child = null;
+            if (spawnService) { activeBaseUrl = null; activeToken = null; }
+          }
+        });
+        proc.stdout?.on('data', chunk => {
+          stdoutBuf += chunk.toString('utf8');
+          let nl;
+          while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+            const line = stdoutBuf.slice(0, nl).trim();
+            stdoutBuf = stdoutBuf.slice(nl + 1);
+            if (!readyPort && line.startsWith('AEGIS_FENCE_READY ')) {
+              try {
+                const parsed = JSON.parse(line.slice('AEGIS_FENCE_READY '.length));
+                if (Number.isInteger(parsed?.port) && parsed.port > 0) readyPort = parsed.port;
+              } catch {}
+            }
+          }
+        });
+        proc.stderr?.resume();
+
+        const deadline = Date.now() + Math.max(4000, timeoutMs);
+        while (Date.now() < deadline && !closed && !exited) {
+          if (readyPort > 0) {
+            const url = assertLoopbackUrl(`http://${formatLoopbackHostForUrl(safeHost)}:${readyPort}`);
+            try {
+              const challenge = crypto.randomBytes(16).toString('hex');
+              const expectedProof = crypto.createHmac('sha256', spawnToken).update(`status:${challenge}`, 'utf8').digest('hex');
+              const probe = await httpJsonRequest(url, '/api/status', {
+                timeoutMs: 1000,
+                extraHeaders: { 'X-Aegis-Challenge': challenge },
+              });
+              const actualProof = typeof probe.data?.token_proof === 'string' ? probe.data.token_proof : '';
+              const ok = actualProof.length === expectedProof.length
+                && crypto.timingSafeEqual(Buffer.from(actualProof, 'utf8'), Buffer.from(expectedProof, 'utf8'));
+              if (probe.status === 200 && probe.data?.status === 'ok' && ok) {
+                activeBaseUrl = url;
+                return url;
+              }
+            } catch {}
+          }
+          await new Promise(r => setTimeout(r, 50));
+        }
+        if (child === proc) child = null;
+        if (spawnService) activeToken = null;
+        await terminateChild(proc);
+        throw new Error('Failed to start out-of-process rule-fence engine.');
+      })().finally(() => { starting = null; });
+      starting.catch(() => {});
+    }
+    return starting;
+  }
+
+  async function inspect(inspectRequest, config, { signal } = {}) {
+    const stage = inspectRequest?.stage || 'input';
+    try {
+      const body = { request: inspectRequest, config };
+      if (typeof inspectTransport === 'function') {
+        const raw = await inspectTransport(body, { signal });
+        return {
+          verdict: validateContentInspectVerdict(raw?.verdict ?? raw, {
+            stage,
+            expectedProtocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+          }),
+          telemetry: raw?.telemetry ?? { engineUsed: 'rule-fence', fallbackUsed: false },
+        };
+      }
+      const url = await ensureRunning({ signal });
+      const res = await httpJsonRequest(url, '/api/inspect', {
+        method: 'POST',
+        body,
+        timeoutMs,
+        signal,
+        token: activeToken,
+      });
+      if (res.status !== 200 || !res.data?.verdict) {
+        throw new Error(`Rule-fence returned HTTP ${res.status}`);
+      }
+      const verdict = validateContentInspectVerdict(res.data.verdict, {
+        stage,
+        expectedProtocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+      });
+      return { verdict, telemetry: res.data.telemetry || { engineUsed: 'rule-fence', fallbackUsed: false } };
+    } catch (error) {
+      return {
+        verdict: validateContentInspectVerdict({
+          protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+          decision: 'block',
+          categories: ['fence.fail_closed'],
+          ruleId: 'FENCE-ENGINE-UNAVAILABLE',
+          failClosed: true,
+          reason: `Offline rule-fence unavailable (fail-closed): ${error?.message || 'engine error'}.`,
+          ...(inspectRequest?.requestId ? { requestId: inspectRequest.requestId } : {}),
+        }, { stage }),
+        telemetry: { engineUsed: 'rule-fence-fail-closed', fallbackUsed: false },
+      };
+    }
+  }
+
+  async function validateRegexes(patterns, { signal } = {}) {
+    if (!Array.isArray(patterns) || patterns.length === 0) return { ok: true };
+    const url = await ensureRunning({ signal });
+    const res = await httpJsonRequest(url, '/api/validate-regex', {
+      method: 'POST',
+      body: { patterns },
+      timeoutMs: 3000,
+      signal,
+      token: activeToken,
+    });
+    if (res.status === 200 && res.data?.ok === true) return { ok: true };
+    throw new Error(res.data?.error || 'Invalid Python regular expression pattern.');
+  }
+
+  async function close() {
+    closed = true;
+    if (starting) await starting.catch(() => {});
+    const proc = child;
+    child = null;
+    activeBaseUrl = null;
+    if (spawnService) activeToken = null;
+    await terminateChild(proc);
+  }
+
+  return Object.freeze({
+    ensureRunning,
+    inspect,
+    validateRegexes,
+    close,
+    isClosed: () => closed,
+  });
+}

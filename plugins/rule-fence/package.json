@@ -1,0 +1,20 @@
+{
+  "name": "@aegis-core/plugin-rule-fence",
+  "version": "1.0.0-alpha.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "description": "Out-of-process deterministic offline pre-filter plugin (order: 10) for secrets, PII, prompt-injection patterns, custom regexes, and keywords",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./contract": "./src/contract.mjs",
+    "./service-manager": "./src/service-manager.mjs"
+  },
+  "dependencies": {
+    "@aegis-core/shared": "workspace:*"
+  },
+  "scripts": {
+    "check": "node --check src/index.mjs && node --check src/contract.mjs && node --check src/service-manager.mjs && python3 -B -m py_compile engine/*.py",
+    "test": "node --test test/*.test.mjs"
+  }
+}
