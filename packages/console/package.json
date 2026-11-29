@@ -1,0 +1,26 @@
+{
+  "name": "@aegis-core/console",
+  "version": "1.0.0-alpha.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "description": "Single-origin loopback control console (127.0.0.1:18897 with PassKey/WebAuthn, scrypt strong password, zero-init preview mode, live moderation playground, Ollama model manager, write-only secrets vault, and declarative console:panel@1) for AegisCore",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./contract": "./src/contract.mjs",
+    "./server": "./src/server.mjs",
+    "./control-channel": "./src/control-channel.mjs",
+    "./panel-registry": "./src/panel-registry.mjs",
+    "./session-broker": "./src/session-broker.mjs",
+    "./webui-auth": "./src/webui-auth.mjs",
+    "./webauthn": "./src/webauthn.mjs"
+  },
+  "dependencies": {
+    "@aegis-core/shared": "workspace:*"
+  },
+  "scripts": {
+    "build": "node scripts/build-web.mjs",
+    "check": "node --check src/index.mjs && node --check src/contract.mjs && node --check src/http-security.mjs && node --check src/webauthn.mjs && node --check src/webui-auth.mjs && node --check src/session-broker.mjs && node --check src/control-channel.mjs && node --check src/panel-registry.mjs && node --check src/html.mjs && node --check src/unified-server.mjs && node --check src/server.mjs && node --check scripts/build-web.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}
