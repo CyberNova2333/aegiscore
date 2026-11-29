@@ -1,0 +1,28 @@
+{
+  "name": "@aegis-core/gateway",
+  "version": "1.0.0-alpha.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "description": "AegisCore core runtime root plugin: moderation dispatch pipeline, OpenAI-compatible reverse proxy, REST moderation API, namespaced secrets vault, SQLite injection alert store, and Ollama host manager",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./contract": "./src/contract.mjs",
+    "./daemon": "./src/daemon.mjs",
+    "./pipeline": "./src/pipeline.mjs",
+    "./http-server": "./src/http-server.mjs",
+    "./host-safety": "./src/host-safety.mjs",
+    "./plugin-secrets": "./src/plugin-secrets.mjs",
+    "./config-stores": "./src/config-stores.mjs",
+    "./injection-alerts": "./src/injection-alerts.mjs",
+    "./ollama": "./src/ollama.mjs"
+  },
+  "dependencies": {
+    "@aegis-core/kernel": "workspace:*",
+    "@aegis-core/shared": "workspace:*"
+  },
+  "scripts": {
+    "check": "node --check src/index.mjs && node --check src/contract.mjs && node --check src/daemon.mjs && node --check src/pipeline.mjs && node --check src/http-server.mjs && node --check src/host-safety.mjs && node --check src/plugin-secrets.mjs && node --check src/config-stores.mjs && node --check src/injection-alerts.mjs && node --check src/ollama.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

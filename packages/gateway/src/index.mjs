@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Root plugin entry for @aegis-core/gateway and public Node.js SDK exports.
+import {
+  PLUGIN_SECRETS_ADMIN_SERVICE,
+  PLUGIN_SECRETS_SLOT,
+} from '@aegis-core/shared';
+import { createModerationDispatchPipeline } from './pipeline.mjs';
+import { createAegisHttpServer, DEFAULT_GATEWAY_PORT } from './http-server.mjs';
+import { createPluginSecretsStore } from './plugin-secrets.mjs';
+import { readModerationConfigSync } from './config-stores.mjs';
+import { appendSanitizedAuditLog } from './host-safety.mjs';
+
+export { contract } from './contract.mjs';
+export { startAegisDaemon } from './daemon.mjs';
+export { createModerationDispatchPipeline, ContentBlockedError } from './pipeline.mjs';
+export { createAegisHttpServer, DEFAULT_GATEWAY_PORT } from './http-server.mjs';
+export { createPluginSecretsStore } from './plugin-secrets.mjs';
+export { createInjectionAlertStore } from './injection-alerts.mjs';
+export { createOllamaController, DEFAULT_OLLAMA_ORIGIN, OLLAMA_RECOMMENDED_MODELS } from './ollama.mjs';
+export {
+  moderationConfigFilePath,
+  fenceConfigFilePath,
+  readModerationConfigSync,
+  writeModerationConfigSync,
+  readFenceConfigSync,
+  writeFenceConfigSync,
+} from './config-stores.mjs';
+export {
+  sha256Hex,
+  assertPrivateState,
+  assertPrivateFile,
+  ensurePrivateDirSync,
+  readBoundedPrivateJsonSync,
+  atomicWritePrivateJsonSync,
+  appendSanitizedAuditLog,
+  readRecentAuditLogsSync,
+  redactSecretsFromText,
+} from './host-safety.mjs';
+
+export const name = 'gateway';
+
+export async function apply(ctx, config = {}) {
+  const slots = {
+    contentInspect: ctx.get('content:inspect@1'),
+    contentStream: ctx.get('content:stream@1'),
+    policyRule: ctx.get('policy:rule@1'),
+    gatewayIngress: ctx.get('gateway:ingress@1'),
+    consolePanel: ctx.get('console:panel@1'),
+  };
+
+  const secretsStore = createPluginSecretsStore({
+    stateDir: config.stateDir || null,
+    requirePrivateState: config.requirePrivateState !== false,
+    onSecretsChanged: unitId => {
+      appendSanitizedAuditLog(config.stateDir, 'plugin_secret_changed', { unitId });
+    },
+  });
+
+  ctx.provide(PLUGIN_SECRETS_ADMIN_SERVICE, secretsStore.adminView);
+  ctx.provide(PLUGIN_SECRETS_SLOT, secretsStore.binderService);
+
+  const dispatch = createModerationDispatchPipeline({
+    slots,
+    record: (event, fields) => {
+      appendSanitizedAuditLog(config.stateDir, event, fields);
+      config.record?.(event, fields);
+    },
+  });
+
+  ctx.provide('gateway:dispatch', dispatch);
+
+  const gatewaySecrets = secretsStore.bindUnit('gateway-upstream');
+  let httpServer = null;
+  if (config.enableHttpServer !== false) {
+    httpServer = await createAegisHttpServer({
+      host: config.host || '127.0.0.1',
+      port: config.port !== undefined ? config.port : DEFAULT_GATEWAY_PORT,
+      dispatch,
+      getModerationConfig: () => {
+        if (config.inlineModerationConfig) return config.inlineModerationConfig;
+        return readModerationConfigSync(config.stateDir, {
+          blockedOrigins: config.getBlockedOrigins?.() || [],
+          requirePrivateState: config.requirePrivateState !== false,
+        });
+      },
+      getUpstreamApiKey: () => config.upstreamApiKey || gatewaySecrets.getSecret('UPSTREAM_API_KEY') || null,
+      getGatewayApiKey: () => config.gatewayApiKey || gatewaySecrets.getSecret('GATEWAY_API_KEY') || null,
+      getBlockedOrigins: () => config.getBlockedOrigins?.() || [],
+      getStatusMeta: () => config.getStatusMeta?.() || {},
+    });
+  }
+
+  ctx.effect(() => async () => {
+    dispatch.abortAll();
+    if (httpServer) await httpServer.close();
+  }, 'gateway:close');
+
+  ctx.provide('gateway:server', httpServer);
+  ctx.provide('gateway:platform', Object.freeze({
+    dispatch,
+    server: httpServer,
+    secretsStore,
+  }));
+}
