@@ -72,6 +72,9 @@ export async function startAegisDaemon({
   gatewayPort = 18800,
   enableGatewayHttp = true,
   gatewayApiKey = null,
+  gatewayAdminApiKey = null,
+  allowUnauthenticatedLoopback = false,
+  maxInFlightRequests = 32,
   upstreamApiKey = null,
   inlineModerationConfig = null,
   inlineFenceConfig = null,
@@ -89,6 +92,7 @@ export async function startAegisDaemon({
   const frozenRpm = await loadOrBuildFrozenRpm(resolvedRoot, rpm, requireFrozenRpm);
 
   let kernelControl = null;
+  let moderationReady = false;
   let gatewayServerUrl = null;
   let consoleServerUrl = null;
   let alertSecretsFacade = null;
@@ -230,6 +234,10 @@ export async function startAegisDaemon({
         port: gatewayPort,
         enableHttpServer: enableGatewayHttp,
         gatewayApiKey,
+        gatewayAdminApiKey,
+        allowUnauthenticatedLoopback,
+        maxInFlightRequests,
+        isReady: () => moderationReady,
         upstreamApiKey,
         inlineModerationConfig: inlineModerationConfig ? validateModerationConfig(inlineModerationConfig, { blockedOrigins }) : null,
         getBlockedOrigins: getEffectiveBlockedOrigins,
@@ -311,6 +319,7 @@ export async function startAegisDaemon({
     throw error;
   }
 
+  moderationReady = true;
   return Object.freeze({
     control,
     dispatch: control.getService('gateway:dispatch'),
@@ -320,6 +329,7 @@ export async function startAegisDaemon({
     alertNotifier,
     ollamaController,
     stop: async () => {
+      moderationReady = false;
       try { await control.stop(); }
       finally {
         await alertNotifier.drain().catch(() => {});

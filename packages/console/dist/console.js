@@ -1,5 +1,5 @@
 (() => {
-  // web/shared/client.mjs
+  // packages/console/web/shared/client.mjs
   var THEME_STORAGE_KEY = "aegis-theme";
   var TAB_TOKEN_STORAGE_KEY = "aegis_console_tab_token";
   function clearNode(node) {
@@ -270,7 +270,7 @@
     );
   }
 
-  // web/console/main.mjs
+  // packages/console/web/console/main.mjs
   var NAV_ITEMS = [
     { id: "overview", label: "\u603B\u89C8\u4E0E\u94FE\u8DEF", short: "OVW" },
     { id: "playground", label: "\u5B9E\u65F6\u8BD5\u9A8C\u53F0", short: "LAB" },
@@ -302,6 +302,12 @@
       title: "gateway-upstream \xB7 \u900F\u660E\u7F51\u5173\u4E0E\u4E0A\u6E38\u5BC6\u94A5",
       desc: "UPSTREAM_API_KEY \u7528\u4E8E\u4EE3\u7406\u8F6C\u53D1\u81F3\u771F\u5B9E LLM \u4E0A\u6E38\uFF1BGATEWAY_API_KEY \u7528\u4E8E\u4FDD\u62A4\u7F51\u5173\u5BF9\u5916 Bearer \u9274\u6743\u3002",
       suggestedKeys: ["UPSTREAM_API_KEY", "GATEWAY_API_KEY"]
+    },
+    {
+      unitId: "gateway-admin",
+      title: "gateway-admin \xB7 \u7BA1\u7406\u67E5\u8BE2\u51ED\u636E",
+      desc: "GATEWAY_ADMIN_API_KEY \u4EC5\u7528\u4E8E\u72B6\u6001\u53CA\u544A\u8B66\u67E5\u8BE2\uFF0C\u4E0D\u5F97\u4E0E\u666E\u901A\u7F51\u5173\u8C03\u7528\u5BC6\u94A5\u76F8\u540C\u3002",
+      suggestedKeys: ["GATEWAY_ADMIN_API_KEY"]
     },
     {
       unitId: "alert-notifier",

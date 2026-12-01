@@ -118,7 +118,7 @@ pnpm run start -- --state-dir ~/.aegis-core --require-frozen-rpm
 
 ## 透明 OpenAI 反向代理用法
 
-在控制台「LLM 审查策略」中配置上游 `upstreamProxy.baseUrl`（例如 `https://api.openai.com/v1` 或本机 `http://127.0.0.1:11434/v1` 并勾选允许环回），并在「插件密钥库」的 `gateway-upstream` 下写入 `UPSTREAM_API_KEY`（可选同时配置 `GATEWAY_API_KEY` 保护网关入口）。
+在控制台「LLM 审查策略」中配置上游 `upstreamProxy.baseUrl`（例如 `https://api.openai.com/v1` 或本机 `http://127.0.0.1:11434/v1` 并勾选允许环回），并在「插件密钥库」的 `gateway-upstream` 下写入 `UPSTREAM_API_KEY`，并配置独立的 `GATEWAY_API_KEY` 作为业务调用凭据。正式模式未配置凭据时拒绝业务请求；`gateway-admin` 命名空间下的 `GATEWAY_ADMIN_API_KEY` 独立保护状态与告警查询，不能与业务密钥相同。仅显式本机预览允许无密钥访问。
 
 随后只需把任意 OpenAI SDK 的 `baseURL` 指向 `http://127.0.0.1:18800/v1`：
 

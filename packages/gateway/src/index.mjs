@@ -70,11 +70,13 @@ export async function apply(ctx, config = {}) {
       config.record?.(event, fields);
     },
     onModerationAlert: config.onModerationAlert || null,
+    isReady: config.isReady,
   });
 
   ctx.provide('gateway:dispatch', dispatch);
 
   const gatewaySecrets = secretsStore.bindUnit('gateway-upstream');
+  const adminSecrets = secretsStore.bindUnit('gateway-admin');
   let httpServer = null;
   if (config.enableHttpServer !== false) {
     httpServer = await createAegisHttpServer({
@@ -90,6 +92,10 @@ export async function apply(ctx, config = {}) {
       },
       getUpstreamApiKey: () => config.upstreamApiKey || gatewaySecrets.getSecret('UPSTREAM_API_KEY') || null,
       getGatewayApiKey: () => config.gatewayApiKey || gatewaySecrets.getSecret('GATEWAY_API_KEY') || null,
+      getGatewayAdminApiKey: () => config.gatewayAdminApiKey || adminSecrets.getSecret('GATEWAY_ADMIN_API_KEY') || null,
+      allowUnauthenticatedLoopback: config.allowUnauthenticatedLoopback === true,
+      maxInFlightRequests: config.maxInFlightRequests,
+      isReady: config.isReady,
       getBlockedOrigins: () => config.getBlockedOrigins?.() || [],
       getStatusMeta: () => config.getStatusMeta?.() || {},
       getInjectionAlerts: () => config.getInjectionAlerts?.() || { activeCount: 0, items: [] },

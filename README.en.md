@@ -73,3 +73,7 @@ pnpm run eval       # Offline JSONL policy evaluator
 ## License
 
 Licensed under the standard **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**. See [LICENSE](./LICENSE).
+
+### Gateway authentication and startup
+
+Production application requests require a configured GATEWAY_API_KEY. A separate GATEWAY_ADMIN_API_KEY in the gateway-admin namespace protects status and alert queries. Unauthenticated access is restricted to explicit loopback preview. The gateway rejects requests before moderation plugins finish mounting, and bounds concurrent application requests (default 32).

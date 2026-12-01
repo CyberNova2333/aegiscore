@@ -256,6 +256,8 @@ test('startAegisDaemon automatically sends signed webhook alerts for targeted co
     gatewayHost: '127.0.0.1',
     gatewayPort: 0,
     enableGatewayHttp: true,
+    gatewayApiKey: "test-alert-app-key",
+    gatewayAdminApiKey: "test-alert-admin-key",
     enableRuleFence: true,
     enableLlmGuard: true,
     consoleConfig: null,
@@ -288,6 +290,7 @@ test('startAegisDaemon automatically sends signed webhook alerts for targeted co
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Authorization: 'Bearer test-alert-app-key',
           'X-Aegis-Channel-Id': channelId,
           ...(convId ? { 'X-Aegis-Conversation-Type': 'group', 'X-Aegis-Conversation-Id': convId } : {}),
         },
@@ -331,7 +334,7 @@ test('startAegisDaemon automatically sends signed webhook alerts for targeted co
     assert.equal(webhook.received[2].json.scope, 'global');
 
     // 4. Verify GET /v1/alerts exposes active alerts & delivery logs
-    const alertsRes = await fetch(`${base}/v1/alerts`);
+    const alertsRes = await fetch(`${base}/v1/alerts`, { headers: { Authorization: 'Bearer test-alert-admin-key' } });
     assert.equal(alertsRes.status, 200);
     const alertsData = await alertsRes.json();
     assert.equal(alertsData.alerts.activeCount, 3);

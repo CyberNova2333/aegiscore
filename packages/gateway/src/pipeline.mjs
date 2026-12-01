@@ -12,11 +12,15 @@ export function createModerationDispatchPipeline({
   slots,
   record = () => {},
   onModerationAlert = null,
+  isReady = () => true,
 } = {}) {
   if (!slots?.contentInspect || !slots?.contentStream || !slots?.policyRule) {
     throw new Error('createModerationDispatchPipeline requires Cordis kernel moderation slots.');
   }
 
+  function requireReady() {
+    if (!isReady()) throw Object.assign(new Error("Moderation service is not ready."), { status: 503 });
+  }
   const inflight = new Map();
   const telemetry = {
     totalRequests: 0,
@@ -114,6 +118,7 @@ export function createModerationDispatchPipeline({
     conversation = null,
     signal = null,
   } = {}) {
+    requireReady();
     telemetry.totalRequests += 1;
     const started = Date.now();
     const alertContext = buildAlertContext(channelId, conversation);
@@ -269,6 +274,7 @@ export function createModerationDispatchPipeline({
     onChunk = null,
     executeUpstream,
   } = {}) {
+    requireReady();
     if (typeof executeUpstream !== 'function') {
       throw new Error('guardExchange requires an executeUpstream callback.');
     }
@@ -284,6 +290,8 @@ export function createModerationDispatchPipeline({
     const alertContext = buildAlertContext(channelId, conversation);
 
     try {
+      const policy = await evaluatePolicyRules({ requestId, route, stage: "input", model, signal: controller.signal });
+      if (policy.decision !== "allow") throw new ContentBlockedError(policy.reason || "Request blocked by policy rule.", { code: policy.code || "POLICY_DENIED", rule: policy.rule || null, stage: "input" });
       const invocation = Object.freeze({
         requestId,
         route,

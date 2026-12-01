@@ -131,6 +131,7 @@ test('startAegisDaemon mounts both out-of-process plugins and serves moderation 
     gatewayPort: 0,
     enableGatewayHttp: true,
     gatewayApiKey: 'test-gw-secret-key',
+    gatewayAdminApiKey: 'test-admin-key',
     upstreamApiKey: 'upstream-bearer-token',
     enableRuleFence: true,
     enableLlmGuard: true,
@@ -175,7 +176,9 @@ test('startAegisDaemon mounts both out-of-process plugins and serves moderation 
     const unauthStatus = await fetch(`${base}/v1/status`);
     assert.equal(unauthStatus.status, 401);
 
-    const statusRes = await fetch(`${base}/v1/status`, { headers: { Authorization: 'Bearer test-gw-secret-key' } });
+    const appStatus = await fetch(`${base}/v1/status`, { headers: { Authorization: 'Bearer test-gw-secret-key' } });
+    assert.equal(appStatus.status, 401);
+    const statusRes = await fetch(`${base}/v1/status`, { headers: { Authorization: 'Bearer test-admin-key' } });
     assert.equal(statusRes.status, 200);
     const status = await statusRes.json();
     assert.ok(status.roots.includes('gateway'));

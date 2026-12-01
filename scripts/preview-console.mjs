@@ -55,6 +55,7 @@ async function main() {
     gatewayHost: host,
     gatewayPort,
     enableGatewayHttp: true,
+    allowUnauthenticatedLoopback: true,
     enableRuleFence: true,
     enableLlmGuard: true,
     consoleConfig: {

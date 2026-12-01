@@ -342,6 +342,10 @@ export async function createAegisHttpServer({
   getModerationConfig,
   getUpstreamApiKey = () => null,
   getGatewayApiKey = () => null,
+  getGatewayAdminApiKey = () => null,
+  allowUnauthenticatedLoopback = false,
+  maxInFlightRequests = 32,
+  isReady = () => true,
   getBlockedOrigins = () => [],
   getStatusMeta = () => ({}),
   getInjectionAlerts = () => ({ activeCount: 0, items: [] }),
@@ -349,10 +353,14 @@ export async function createAegisHttpServer({
 } = {}) {
   if (!dispatch) throw new Error('createAegisHttpServer requires a moderation dispatch pipeline.');
   let boundPort = port;
+  let activeRequests = 0;
+  if (!Number.isInteger(maxInFlightRequests) || maxInFlightRequests < 1 || maxInFlightRequests > 1024) throw new RangeError("Invalid maximum concurrent requests.");
+  if (allowUnauthenticatedLoopback && !["127.0.0.1", "::1"].includes(host)) throw new Error("Unauthenticated preview is restricted to loopback.");
 
-  function authorizeApiKey(req) {
-    const requiredKey = typeof getGatewayApiKey === 'function' ? getGatewayApiKey() : null;
-    if (!requiredKey) return true;
+  function authorizeApiKey(req, admin = false) {
+    const requiredKey = admin ? getGatewayAdminApiKey() : getGatewayApiKey();
+    if (admin && requiredKey && timingSafeEqualText(requiredKey, getGatewayApiKey())) return false;
+    if (!requiredKey) return allowUnauthenticatedLoopback && ["127.0.0.1", "::1"].includes(req.socket.remoteAddress) && (!admin || !getGatewayApiKey());
     const authHeader = String(req.headers.authorization || '');
     const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
     const altKey = String(req.headers['x-aegis-api-key'] || '').trim();
@@ -361,16 +369,27 @@ export async function createAegisHttpServer({
 
   const server = http.createServer(async (req, res) => {
     const requestId = `aegis-${crypto.randomUUID()}`;
+    let admitted = false;
+    const reqAbort = new AbortController();
+    res.once('close', () => { if (!res.writableEnded) reqAbort.abort(); });
     try {
       const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${boundPort || 80}`);
       const pathname = reqUrl.pathname;
 
       if (req.method === 'GET' && pathname === '/health') {
-        return sendJson(res, 200, { status: 'ok', service: 'aegis-core', time: new Date().toISOString() });
+        return sendJson(res, isReady() ? 200 : 503, { status: isReady() ? 'ok' : 'not_ready', service: 'aegis-core', time: new Date().toISOString() });
       }
 
-      if (!authorizeApiKey(req)) {
+      if (!isReady()) return sendJson(res, 503, { error: { message: 'Moderation service is not ready.', type: 'service_unavailable' } });
+      const adminRoute = req.method === 'GET' && ['/v1/status', '/v1/alerts'].includes(pathname);
+      if (!authorizeApiKey(req, adminRoute)) {
         return sendJson(res, 401, { error: { message: 'Invalid or missing gateway API key.', type: 'authentication_error' } });
+      }
+
+      if (!adminRoute) {
+        if (activeRequests >= maxInFlightRequests) return sendJson(res, 429, { error: { message: 'Moderation service is busy.', type: 'rate_limit_error' } }, { 'Retry-After': '1' });
+        activeRequests += 1;
+        admitted = true;
       }
 
       if (req.method === 'GET' && pathname === '/v1/status') {
@@ -395,7 +414,8 @@ export async function createAegisHttpServer({
         const body = await readJsonBody(req);
         const { channelId, conversation } = extractConversationFromHeaders(req.headers);
         const stage = ['input', 'output', 'combined'].includes(body.stage) ? body.stage : 'input';
-        const route = typeof body.route === 'string' && body.route.trim() ? body.route.trim() : '/v1/inspect';
+        if (body.route !== undefined && body.route !== pathname) return sendJson(res, 400, { error: 'Client route does not match the request endpoint.' });
+        const route = pathname;
         const extracted = body.messages
           ? extractOpenAiModalityPackets(body.messages)
           : {
@@ -412,6 +432,7 @@ export async function createAegisHttpServer({
           modalityPackets: extracted.packets,
           channelId: typeof body.channelId === 'string' && body.channelId.trim() ? body.channelId.trim() : channelId,
           conversation: normalizeConversationContext(body.conversation) || conversation,
+          signal: reqAbort.signal,
         });
         return sendJson(res, 200, {
           ok: true,
@@ -426,13 +447,15 @@ export async function createAegisHttpServer({
         if (!Array.isArray(body.chunks)) {
           return sendJson(res, 400, { error: 'chunks array is required for /v1/inspect/stream.' });
         }
+        if (body.route !== undefined && body.route !== pathname) return sendJson(res, 400, { error: 'Client route does not match the request endpoint.' });
         const out = await dispatch.inspectStream({
-          route: typeof body.route === 'string' ? body.route : '/v1/inspect/stream',
+          route: pathname,
           model: typeof body.model === 'string' ? body.model : null,
           requestId,
           chunks: body.chunks,
           channelId: typeof body.channelId === 'string' && body.channelId.trim() ? body.channelId.trim() : channelId,
           conversation: normalizeConversationContext(body.conversation) || conversation,
+          signal: reqAbort.signal,
         });
         return sendJson(res, 200, { ok: true, requestId, ...out });
       }
@@ -451,6 +474,7 @@ export async function createAegisHttpServer({
           modalityPackets: extracted.packets,
           channelId,
           conversation,
+          signal: reqAbort.signal,
         });
         return sendJson(res, 200, formatOpenAiModerationResult(result.verdict, body.model || 'aegis-core'));
       }
@@ -524,6 +548,7 @@ export async function createAegisHttpServer({
               conversation,
               escalateAction: proxyCfg.escalateAction || 'block',
               streaming: false,
+              signal: reqAbort.signal,
               executeUpstream: async ({ signal }) => {
                 const up = await forwardUpstreamJson(upstreamUrl, {
                   method: 'POST',
@@ -588,9 +613,6 @@ export async function createAegisHttpServer({
           };
           res.write(`data: ${JSON.stringify(frame)}\n\n`);
         };
-
-        const reqAbort = new AbortController();
-        res.on('close', () => { if (!res.writableEnded) reqAbort.abort(); });
 
         try {
           await dispatch.guardExchange({
@@ -668,10 +690,12 @@ export async function createAegisHttpServer({
 
       return sendJson(res, 404, { error: { message: `Route not found: ${pathname}`, type: 'not_found' } });
     } catch (err) {
-      if (!res.writableEnded) {
-        const status = Number.isInteger(err?.status) ? err.status : 500;
-        sendJson(res, status, { error: { message: err?.message || 'Internal gateway error.', type: 'gateway_error' } });
+      if (!res.writableEnded && !res.destroyed) {
+        const status = Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599 ? err.status : 500;
+        sendJson(res, status, { error: { message: status < 500 ? (err?.message || 'Invalid request.') : 'Internal gateway error.', type: 'gateway_error' } });
       }
+    } finally {
+      if (admitted) activeRequests -= 1;
     }
   });
 

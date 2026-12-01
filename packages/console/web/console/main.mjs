@@ -47,6 +47,12 @@ const SECRET_PRESETS = [
     suggestedKeys: ['UPSTREAM_API_KEY', 'GATEWAY_API_KEY'],
   },
   {
+    unitId: 'gateway-admin',
+    title: 'gateway-admin · 管理查询凭据',
+    desc: 'GATEWAY_ADMIN_API_KEY 仅用于状态及告警查询，不得与普通网关调用密钥相同。',
+    suggestedKeys: ['GATEWAY_ADMIN_API_KEY'],
+  },
+  {
     unitId: 'alert-notifier',
     title: 'alert-notifier · 自动告警签名密钥',
     desc: '供全局/渠道/会话阈值自动告警使用（HMAC-SHA256 签名或机器人加签密钥，仅写入 0600 文件，永不回显）。',
