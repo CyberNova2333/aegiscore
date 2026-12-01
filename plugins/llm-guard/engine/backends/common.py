@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -76,3 +77,32 @@ def sanitize_category(raw: str) -> str:
     if not cleaned or not cleaned[0].isalpha():
         cleaned = f"mod_{cleaned or 'general'}"
     return cleaned[:48]
+
+
+def require_probability(value: Any, *, field: str) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
+        raise UpstreamError(f"Invalid moderation {field}.", retryable=True)
+    return float(value)
+
+
+def parse_openai_moderation_results(data: Dict[str, Any]) -> tuple[bool, float, List[str]]:
+    results = data.get("results")
+    if not isinstance(results, list) or not results or len(results) > 128:
+        raise UpstreamError("Missing or invalid moderation results.", retryable=True)
+    flagged = False
+    max_score = 0.0
+    categories: List[str] = []
+    for item in results:
+        if not isinstance(item, dict) or type(item.get("flagged")) is not bool:
+            raise UpstreamError("Invalid moderation result flag.", retryable=True)
+        cats = item.get("categories")
+        scores = item.get("category_scores")
+        if not isinstance(cats, dict) or not isinstance(scores, dict) or not cats or set(cats) != set(scores):
+            raise UpstreamError("Incomplete moderation categories or scores.", retryable=True)
+        if any(not isinstance(k, str) or type(v) is not bool for k, v in cats.items()):
+            raise UpstreamError("Invalid moderation categories.", retryable=True)
+        score = max(require_probability(v, field="category score") for v in scores.values())
+        flagged = flagged or item["flagged"] or any(cats.values())
+        max_score = max(max_score, score)
+        categories.extend(sanitize_category(k) for k, v in cats.items() if v)
+    return flagged, max_score, list(dict.fromkeys(categories))

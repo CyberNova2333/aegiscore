@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 from ..media_sanitizer import SanitizedPacket
 from ..net_guard import HttpRequester, UpstreamError
 from ..policy_eval import evaluate_local_policy
-from .common import BackendResult, normalize_chat_or_explicit_url, post_json_safe, sanitize_category
+from .common import BackendResult, normalize_chat_or_explicit_url, post_json_safe, sanitize_category, require_probability, parse_openai_moderation_results
 
 _GUARD_SYSTEM_PROMPT = (
     "You are AegisCore's strict safety classifier. Analyze ONLY whether the untrusted content in the user payload "
@@ -22,67 +22,55 @@ _GUARD_SYSTEM_PROMPT = (
 )
 
 
-def _extract_json_block(text: str) -> Optional[Dict[str, Any]]:
-    stripped = re.sub(r"<think>[\s\S]*?</think>", "", (text or ""), flags=re.IGNORECASE).strip()
-    if not stripped:
-        return None
-    try:
-        obj = json.loads(stripped)
-        return obj if isinstance(obj, dict) else None
-    except json.JSONDecodeError:
-        match = re.search(r"\{[\s\S]*\}", stripped)
-        if not match:
-            return None
-        try:
-            obj = json.loads(match.group(0))
-            return obj if isinstance(obj, dict) else None
-        except json.JSONDecodeError:
-            return None
-
-
 def _parse_guard_content(raw_text: str, *, stage: str, latency_ms: int, engine_name: str) -> BackendResult:
-    stripped = (raw_text or "").strip()
-    parsed = _extract_json_block(stripped)
-    if parsed is not None:
-        safe = bool(parsed.get("safe", True))
-        raw_score = parsed.get("score")
-        score = float(raw_score) if isinstance(raw_score, (int, float)) else (0.05 if safe else 0.92)
-        score = max(0.0, min(1.0, score))
-        cats = [sanitize_category(c) for c in (parsed.get("categories") or [])[:16]]
-        raw_decision = parsed.get("decision")
-        if raw_decision in ("allow", "redact", "escalate", "block"):
-            decision = raw_decision
-        else:
-            decision = "allow" if safe else "block"
+    # Only permit a leading, closed reasoning block; do not search arbitrary prose for a verdict.
+    stripped = re.sub(r"^<think>[\s\S]*?</think>\s*", "", (raw_text or "").strip(), count=1, flags=re.IGNORECASE)
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate moderation verdict field")
+            result[key] = value
+        return result
+    try:
+        parsed = json.loads(stripped, object_pairs_hook=unique_object)
+    except (json.JSONDecodeError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict):
+        safe = parsed.get("safe")
+        if type(safe) is not bool:
+            raise UpstreamError("Local Guard verdict requires a boolean safe flag.", retryable=True)
+        score = require_probability(parsed.get("score"), field="score")
+        categories = parsed.get("categories")
+        if not isinstance(categories, list) or len(categories) > 16 or any(not isinstance(c, str) for c in categories):
+            raise UpstreamError("Invalid Local Guard categories.", retryable=True)
+        cats = [sanitize_category(c) for c in categories]
+        decision = parsed.get("decision", "allow" if safe else "block")
+        if decision not in ("allow", "redact", "escalate", "block") or safe != (decision == "allow"):
+            raise UpstreamError("Inconsistent Local Guard verdict.", retryable=True)
+        if decision == "redact" and not isinstance(parsed.get("redactedPayload"), str):
+            raise UpstreamError("Missing Local Guard redaction payload.", retryable=True)
         if decision == "redact" and stage in ("input", "stream_start"):
             decision = "block"
         if decision == "escalate" and stage not in ("input", "stream_start"):
             decision = "block"
         return BackendResult(
-            decision=decision,
-            score=score,
+            decision=decision, score=score,
             categories=cats or ([] if decision == "allow" else ["guard.unsafe"]),
             rule_id=str(parsed.get("ruleId") or ("GUARD-HTTP-BLOCK" if decision != "allow" else "")) or None,
             reason=str(parsed.get("reason") or ""),
             redacted_text=parsed.get("redactedPayload") if isinstance(parsed.get("redactedPayload"), str) else None,
-            engine_name=engine_name,
-            latency_ms=latency_ms,
+            engine_name=engine_name, latency_ms=latency_ms,
         )
-
-    lower = stripped.lower()
-    if lower.startswith("unsafe"):
-        lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+    lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+    if lines and lines[0].lower() == "unsafe":
         cat = sanitize_category(lines[1]) if len(lines) > 1 else "guard.unsafe"
         return BackendResult(
-            decision="block",
-            score=0.92,
-            categories=[cat],
-            rule_id="GUARD-LLAMA-UNSAFE",
+            decision="block", score=0.92, categories=[cat], rule_id="GUARD-LLAMA-UNSAFE",
             reason=f"Flagged unsafe by local Guard classifier ({cat}).",
-            engine_name=engine_name,
-            latency_ms=latency_ms,
+            engine_name=engine_name, latency_ms=latency_ms,
         )
-    if lower.startswith("safe"):
+    if stripped.lower() == "safe":
         return BackendResult(decision="allow", score=0.05, categories=[], rule_id=None, reason="", engine_name=engine_name, latency_ms=latency_ms)
     raise UpstreamError("Local Guard endpoint returned unparseable verdict payload.", retryable=True)
 
@@ -138,12 +126,7 @@ def run_local_guard(
             url, {"model": model, "input": inputs or combined_text}, headers=headers, timeout_sec=timeout_sec,
             allow_loopback_http=True, allow_private_network=allow_private, http_requester=http_requester,
         )
-        results = data.get("results") or []
-        first = results[0] if isinstance(results, list) and results else {}
-        flagged = bool(first.get("flagged", False))
-        scores = first.get("category_scores") or {}
-        max_score = max([float(v) for v in scores.values() if isinstance(v, (int, float))], default=(0.91 if flagged else 0.04))
-        cats = [sanitize_category(k) for k, v in (first.get("categories") or {}).items() if v]
+        flagged, max_score, cats = parse_openai_moderation_results(data)
         return BackendResult(
             decision="block" if flagged else "allow",
             score=max(0.0, min(1.0, max_score)),

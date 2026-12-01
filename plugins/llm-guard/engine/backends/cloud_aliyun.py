@@ -7,6 +7,7 @@ import datetime
 import hashlib
 import hmac
 import json
+import math
 import secrets
 import time
 import urllib.parse
@@ -109,17 +110,26 @@ def run_aliyun_green_moderation(
 
     def eval_response(data: Dict[str, Any], default_rule: str) -> None:
         nonlocal max_score, flagged_rule, reason
-        if int(data.get("Code", 200)) >= 400:
-            raise UpstreamError(f"Aliyun Green API error code {data.get('Code')}", retryable=True)
-        inner = data.get("Data") or {}
-        risk_level = str(inner.get("RiskLevel") or "").lower()
-        items = inner.get("Result") or inner.get("Results") or []
-        for item in items if isinstance(items, list) else []:
+        if not isinstance(data, dict) or type(data.get("Code")) not in (int, str) or str(data["Code"]) != "200":
+            raise UpstreamError("Aliyun Green API returned a missing or unsuccessful business status.", retryable=True)
+        inner = data.get("Data")
+        if not isinstance(inner, dict):
+            raise UpstreamError("Aliyun Green response is missing result data.", retryable=True)
+        raw_risk = inner.get("RiskLevel")
+        risk_level = raw_risk.lower() if isinstance(raw_risk, str) else ""
+        if risk_level not in _RISK_SCORE_MAP:
+            raise UpstreamError("Aliyun Green response has an unknown risk level.", retryable=True)
+        items = inner.get("Result", inner.get("Results", []))
+        if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+            raise UpstreamError("Invalid Aliyun Green result items.", retryable=True)
+        for item in items:
             lbl = str(item.get("Label") or item.get("Description") or "").strip()
             if lbl and lbl.lower() not in ("nonlabel", "normal", "pass"):
                 categories.append(sanitize_category(lbl))
             conf = item.get("Confidence")
-            if isinstance(conf, (int, float)):
+            if conf is not None:
+                if type(conf) not in (int, float) or not math.isfinite(conf) or not 0 <= conf <= 100:
+                    raise UpstreamError("Invalid Aliyun Green confidence score.", retryable=True)
                 max_score = max(max_score, float(conf) / 100.0 if conf > 1 else float(conf))
         if risk_level in _RISK_SCORE_MAP:
             max_score = max(max_score, _RISK_SCORE_MAP[risk_level])

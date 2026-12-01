@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 
 from ..media_sanitizer import SanitizedPacket
 from ..net_guard import HttpRequester, UpstreamError
-from .common import BackendResult, post_json_safe, sanitize_category
+from .common import BackendResult, post_json_safe, sanitize_category, require_probability, parse_openai_moderation_results
 
 DEFAULT_OPENAI_MODERATION_URL = "https://api.openai.com/v1/moderations"
 
@@ -44,13 +44,24 @@ def run_openai_or_webhook_moderation(
             ],
         }
         data = post_json_safe(endpoint, body, headers=headers, timeout_sec=10.0, allow_loopback_http=False, http_requester=http_requester)
-        decision = data.get("decision") or ("block" if data.get("flagged") else "allow")
-        if decision not in ("allow", "redact", "escalate", "block"):
-            decision = "block"
+        decision = data.get("decision")
+        flagged = data.get("flagged")
+        if "flagged" in data and type(flagged) is not bool:
+            raise UpstreamError("Invalid webhook moderation flag.", retryable=True)
+        if decision is None and type(flagged) is bool:
+            decision = "block" if flagged else "allow"
+        if decision not in ("allow", "redact", "escalate", "block") or (type(flagged) is bool and flagged != (decision != "allow")):
+            raise UpstreamError("Missing or inconsistent webhook moderation verdict.", retryable=True)
+        score = require_probability(data.get("score"), field="webhook score")
+        categories = data.get("categories")
+        if not isinstance(categories, list) or len(categories) > 16 or any(not isinstance(c, str) for c in categories):
+            raise UpstreamError("Invalid webhook moderation categories.", retryable=True)
+        if decision == "redact" and not isinstance(data.get("redactedPayload"), str):
+            raise UpstreamError("Missing webhook redaction payload.", retryable=True)
         return BackendResult(
             decision=decision,
-            score=float(data.get("score", 0.9 if decision != "allow" else 0.05)),
-            categories=[sanitize_category(c) for c in (data.get("categories") or [])[:16]],
+            score=score,
+            categories=[sanitize_category(c) for c in categories],
             rule_id=str(data.get("ruleId") or "CLOUD-WEBHOOK") if decision != "allow" else None,
             reason=str(data.get("reason") or ("Blocked by cloud webhook moderation." if decision != "allow" else "")),
             redacted_text=data.get("redactedPayload") if isinstance(data.get("redactedPayload"), str) else None,
@@ -90,12 +101,7 @@ def run_openai_or_webhook_moderation(
         allow_loopback_http=False,
         http_requester=http_requester,
     )
-    results = data.get("results") or []
-    first = results[0] if isinstance(results, list) and results else {}
-    flagged = bool(first.get("flagged", False))
-    scores = first.get("category_scores") or {}
-    max_score = max([float(v) for v in scores.values() if isinstance(v, (int, float))], default=(0.94 if flagged else 0.04))
-    cats = [sanitize_category(k) for k, v in (first.get("categories") or {}).items() if v]
+    flagged, max_score, cats = parse_openai_moderation_results(data)
     return BackendResult(
         decision="block" if flagged else "allow",
         score=max(0.0, min(1.0, max_score)),
