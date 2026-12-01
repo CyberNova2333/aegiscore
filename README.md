@@ -18,6 +18,10 @@
   - **独立审查 API**：`POST /v1/inspect`、`POST /v1/inspect/stream`、OpenAI 兼容 `POST /v1/moderations`。
   - **OpenAI 兼容透明反向代理**：`POST /v1/chat/completions`（非流式自动脱敏/阻断；流式 SSE 滑动扣留窗口实时审查，发现跨分片违规立即中止上游并下发 `finish_reason: "content_filter"`，避免违规尾部泄漏）。
   - **Node.js 嵌入式 SDK**：直接引入 `@aegis-core/gateway` 的 `startAegisDaemon` / `createModerationDispatchPipeline`。
+- **全局 / 指定渠道 / 指定会话自动阈值告警**
+  - 基于 `node:sqlite` 滑动时间窗统计所有命中决策（`block` / `escalate` / 可选 `redact`），支持分别配置**全局规则**、**指定渠道规则 (`channelRules`)** 与**指定会话规则 (`conversationRules`)**，每条规则可独立设定**统计时间窗（10 秒～24 小时）**、**触发阈值**、**防风暴冷却期**与定向通知目标。
+  - 内置 DNS 固定 SSRF 防护的多通道自动告警投递器：支持通用 JSON Webhook（含 `X-Aegis-Signature-256` HMAC-SHA256 签名）、飞书群机器人、钉钉群机器人、企业微信机器人与 Slack Webhook，告警载荷严格零明文。
+  - 提供 `GET /v1/alerts` 以及控制台「告警与安全」策略编辑器、一键测试发送与投递日志追踪。
 - **单源环回安全控制台 (`@aegis-core/console`)**
   - 默认仅绑定 `127.0.0.1:18897`，严格校验 `Host`、`Origin`、`Sec-Fetch-Site`、双态 CSRF 令牌与标签页隔离令牌（`X-Aegis-Tab-Auth`）。
   - 支持本机 **PassKey (WebAuthn)**、**scrypt 强口令**，以及一键免初始化本机预览模式（`pnpm run preview`）。

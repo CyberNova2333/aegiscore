@@ -46,6 +46,12 @@ const SECRET_PRESETS = [
     desc: 'UPSTREAM_API_KEY 用于代理转发至真实 LLM 上游；GATEWAY_API_KEY 用于保护网关对外 Bearer 鉴权。',
     suggestedKeys: ['UPSTREAM_API_KEY', 'GATEWAY_API_KEY'],
   },
+  {
+    unitId: 'alert-notifier',
+    title: 'alert-notifier · 自动告警签名密钥',
+    desc: '供全局/渠道/会话阈值自动告警使用（HMAC-SHA256 签名或机器人加签密钥，仅写入 0600 文件，永不回显）。',
+    suggestedKeys: ['ALERT_WEBHOOK_SECRET', 'ALERT_FEISHU_SECRET', 'ALERT_DINGTALK_SECRET', 'ALERT_BEARER_TOKEN'],
+  },
 ];
 
 const PLAYGROUND_PRESETS = [
@@ -88,6 +94,11 @@ const state = {
   status: null,
   moderationConfig: null,
   fenceConfig: null,
+  alertConfig: null,
+  alertDraft: null,
+  newChannelRule: { channelId: '', threshold: 3, windowSeconds: 300, cooldownSeconds: 180, severity: 'high', targetIdsText: '' },
+  newConvRule: { channelId: '', conversationType: 'group', conversationId: '', threshold: 2, windowSeconds: 300, cooldownSeconds: 180, severity: 'warn', targetIdsText: '' },
+  newAlertTarget: { id: '', name: '', kind: 'webhook', url: '', secretKey: '', allowLoopbackHttp: false, allowPrivateNetwork: false },
   secretsMeta: [],
   ollamaStatus: null,
   ollamaBusy: false,
@@ -169,15 +180,20 @@ async function refreshAuthState() {
 }
 
 async function hydrateWorkspace() {
-  const [statusRes, modRes, fenceRes, secretsRes] = await Promise.allSettled([
+  const [statusRes, modRes, fenceRes, alertRes, secretsRes] = await Promise.allSettled([
     client.get('/api/status'),
     client.get('/api/moderation/config'),
     client.get('/api/fence/config'),
+    client.get('/api/alerts/config'),
     client.get('/api/plugin-secrets/meta'),
   ]);
   if (statusRes.status === 'fulfilled') state.status = statusRes.value;
   if (modRes.status === 'fulfilled') state.moderationConfig = modRes.value.config;
   if (fenceRes.status === 'fulfilled') state.fenceConfig = fenceRes.value.config;
+  if (alertRes.status === 'fulfilled') {
+    state.alertConfig = alertRes.value.config;
+    if (!state.alertDraft) state.alertDraft = JSON.parse(JSON.stringify(alertRes.value.config));
+  }
   if (secretsRes.status === 'fulfilled') state.secretsMeta = secretsRes.value.units || [];
 }
 
@@ -1419,28 +1435,444 @@ function renderPanelCard(panel) {
 function renderAlertsAndSecurity() {
   const snap = state.status || {};
   const alerts = snap.injectionAlerts || { activeCount: 0, items: [] };
+  const deliveries = Array.isArray(snap.alertDeliveries) ? snap.alertDeliveries : [];
   const panels = Array.isArray(snap.panels) ? snap.panels : [];
   const auth = state.auth || {};
+  const draft = state.alertDraft;
+
+  const parseTargetIds = raw => String(raw || '').split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
+
+  const saveAlertConfig = async () => {
+    if (!draft) return;
+    try {
+      const res = await client.post('/api/alerts/config', { config: draft });
+      state.alertConfig = res.config;
+      state.alertDraft = JSON.parse(JSON.stringify(res.config));
+      setBanner('ok', '全局 / 指定渠道 / 指定会话自动告警策略已保存并热生效。');
+    } catch (err) {
+      setBanner('danger', `保存自动告警策略失败：${err.message}`);
+    }
+  };
+
+  const renderBaseRuleRow = (title, ruleObj) => el('div', { className: 'ag-kv-item ag-form', style: { gap: '8px' } },
+    el('div', { className: 'ag-btn-row', style: { justifyContent: 'space-between' } },
+      el('strong', {}, title),
+      el('label', { className: 'ag-check' },
+        el('input', { type: 'checkbox', checked: ruleObj.enabled !== false, onChange: e => { ruleObj.enabled = e.target.checked; } }),
+        '启用',
+      ),
+    ),
+    el('div', { className: 'ag-grid-3' },
+      el('div', { className: 'ag-field' },
+        el('label', { className: 'ag-hint' }, '报警阈值 (次)'),
+        el('input', {
+          className: 'ag-input ag-mono',
+          type: 'number',
+          min: 1,
+          max: 10000,
+          value: String(ruleObj.threshold),
+          onInput: e => { ruleObj.threshold = Number(e.target.value) || 1; },
+        }),
+      ),
+      el('div', { className: 'ag-field' },
+        el('label', { className: 'ag-hint' }, '统计时间窗 (秒)'),
+        el('input', {
+          className: 'ag-input ag-mono',
+          type: 'number',
+          min: 10,
+          max: 86400,
+          value: String(ruleObj.windowSeconds),
+          onInput: e => { ruleObj.windowSeconds = Number(e.target.value) || 600; },
+        }),
+      ),
+      el('div', { className: 'ag-field' },
+        el('label', { className: 'ag-hint' }, '防风暴冷却 (秒)'),
+        el('input', {
+          className: 'ag-input ag-mono',
+          type: 'number',
+          min: 0,
+          max: 86400,
+          value: String(ruleObj.cooldownSeconds),
+          onInput: e => { ruleObj.cooldownSeconds = Number(e.target.value) || 0; },
+        }),
+      ),
+    ),
+  );
+
+  const policyCard = !draft
+    ? el('div', { className: 'ag-empty' }, '正在加载自动告警策略…')
+    : el('div', { className: 'ag-card ag-form' },
+        el('div', { className: 'ag-card-head' },
+          el('div', {},
+            el('h2', { className: 'ag-card-title' }, '自动阈值告警策略（全局 / 指定渠道 / 指定会话）'),
+            el('p', { className: 'ag-card-desc' }, '在指定时间窗口内累计命中次数达到阈值时自动向已配置渠道发送脱敏告警，内置冷却期防风暴。'),
+          ),
+          el('div', { className: 'ag-btn-row' },
+            el('button', { type: 'button', className: 'ag-btn ag-btn-primary', onClick: saveAlertConfig }, '保存告警策略'),
+          ),
+        ),
+        el('div', { className: 'ag-btn-row' },
+          el('label', { className: 'ag-check' },
+            el('input', { type: 'checkbox', checked: draft.enabled !== false, onChange: e => { draft.enabled = e.target.checked; } }),
+            '启用自动阈值告警引擎',
+          ),
+          ...['block', 'escalate', 'redact'].map(dec => el('label', { className: 'ag-check' },
+            el('input', {
+              type: 'checkbox',
+              checked: (draft.triggerOnDecisions || []).includes(dec),
+              onChange: e => {
+                const set = new Set(draft.triggerOnDecisions || []);
+                if (e.target.checked) set.add(dec);
+                else if (set.size > 1) set.delete(dec);
+                draft.triggerOnDecisions = [...set];
+                render();
+              },
+            }),
+            `计入 ${dec}`,
+          )),
+        ),
+        el('div', { className: 'ag-grid-3' },
+          renderBaseRuleRow('全局规则 (Global)', draft.globalRule),
+          renderBaseRuleRow('默认渠道规则 (Channel)', draft.defaultChannelRule),
+          renderBaseRuleRow('默认会话规则 (Conversation)', draft.defaultConversationRule),
+        ),
+
+        // Targeted channel rules
+        el('hr', { className: 'ag-divider' }),
+        el('h3', { className: 'ag-card-title' }, '指定渠道专属阈值规则 (channelRules)'),
+        (draft.channelRules || []).length > 0
+          ? el('div', { className: 'ag-table-wrap' },
+              el('table', { className: 'ag-table' },
+                el('thead', {}, el('tr', {}, el('th', {}, '渠道 ID'), el('th', {}, '阈值 / 时间窗'), el('th', {}, '冷却 / 级别'), el('th', {}, '定向目标'), el('th', {}, '操作'))),
+                el('tbody', {},
+                  ...draft.channelRules.map((r, idx) => el('tr', {},
+                    el('td', { className: 'ag-mono' }, r.channelId),
+                    el('td', { className: 'ag-mono' }, `${r.threshold} 次 / ${r.windowSeconds}s`),
+                    el('td', { className: 'ag-mono' }, `${r.cooldownSeconds}s · ${r.severity}`),
+                    el('td', { className: 'ag-mono' }, r.targetIds?.length ? r.targetIds.join(', ') : '全部启用目标'),
+                    el('td', {}, el('button', {
+                      type: 'button',
+                      className: 'ag-btn ag-btn-sm ag-btn-danger',
+                      onClick: () => { draft.channelRules.splice(idx, 1); render(); },
+                    }, '删除')),
+                  )),
+                ),
+              ),
+            )
+          : el('div', { className: 'ag-hint' }, '暂未配置指定渠道规则（所有渠道沿用上方默认渠道规则）。'),
+        el('div', { className: 'ag-grid-3' },
+          el('input', {
+            className: 'ag-input ag-mono',
+            placeholder: '指定 channelId（如 prod-chat）',
+            value: state.newChannelRule.channelId,
+            onInput: e => { state.newChannelRule.channelId = e.target.value; },
+          }),
+          el('div', { className: 'ag-btn-row' },
+            el('input', {
+              className: 'ag-input ag-mono',
+              style: { width: '88px' },
+              type: 'number',
+              min: 1,
+              placeholder: '阈值',
+              value: String(state.newChannelRule.threshold),
+              onInput: e => { state.newChannelRule.threshold = Number(e.target.value) || 1; },
+            }),
+            el('input', {
+              className: 'ag-input ag-mono',
+              style: { width: '96px' },
+              type: 'number',
+              min: 10,
+              placeholder: '窗口(秒)',
+              value: String(state.newChannelRule.windowSeconds),
+              onInput: e => { state.newChannelRule.windowSeconds = Number(e.target.value) || 300; },
+            }),
+          ),
+          el('div', { className: 'ag-btn-row' },
+            el('input', {
+              className: 'ag-input ag-mono',
+              style: { flex: '1' },
+              placeholder: '目标 ID（留空发全部）',
+              value: state.newChannelRule.targetIdsText,
+              onInput: e => { state.newChannelRule.targetIdsText = e.target.value; },
+            }),
+            el('button', {
+              type: 'button',
+              className: 'ag-btn ag-btn-sm',
+              onClick: () => {
+                const cid = state.newChannelRule.channelId.trim();
+                if (!cid) return setBanner('warn', '请先填写指定 channelId。');
+                draft.channelRules.push({
+                  id: `chan-${Date.now().toString(36)}`,
+                  channelId: cid,
+                  label: cid,
+                  enabled: true,
+                  threshold: Number(state.newChannelRule.threshold) || 3,
+                  windowSeconds: Number(state.newChannelRule.windowSeconds) || 300,
+                  cooldownSeconds: Number(state.newChannelRule.cooldownSeconds) || 180,
+                  severity: state.newChannelRule.severity || 'high',
+                  targetIds: parseTargetIds(state.newChannelRule.targetIdsText),
+                });
+                state.newChannelRule.channelId = '';
+                state.newChannelRule.targetIdsText = '';
+                render();
+              },
+            }, '添加渠道规则'),
+          ),
+        ),
+
+        // Targeted conversation rules
+        el('hr', { className: 'ag-divider' }),
+        el('h3', { className: 'ag-card-title' }, '指定会话专属阈值规则 (conversationRules)'),
+        (draft.conversationRules || []).length > 0
+          ? el('div', { className: 'ag-table-wrap' },
+              el('table', { className: 'ag-table' },
+                el('thead', {}, el('tr', {}, el('th', {}, '会话定位'), el('th', {}, '阈值 / 时间窗'), el('th', {}, '冷却 / 级别'), el('th', {}, '定向目标'), el('th', {}, '操作'))),
+                el('tbody', {},
+                  ...draft.conversationRules.map((r, idx) => el('tr', {},
+                    el('td', { className: 'ag-mono' }, `${r.channelId ? `[${r.channelId}] ` : ''}${r.conversationType}:${r.conversationId}`),
+                    el('td', { className: 'ag-mono' }, `${r.threshold} 次 / ${r.windowSeconds}s`),
+                    el('td', { className: 'ag-mono' }, `${r.cooldownSeconds}s · ${r.severity}`),
+                    el('td', { className: 'ag-mono' }, r.targetIds?.length ? r.targetIds.join(', ') : '全部启用目标'),
+                    el('td', {}, el('button', {
+                      type: 'button',
+                      className: 'ag-btn ag-btn-sm ag-btn-danger',
+                      onClick: () => { draft.conversationRules.splice(idx, 1); render(); },
+                    }, '删除')),
+                  )),
+                ),
+              ),
+            )
+          : el('div', { className: 'ag-hint' }, '暂未配置指定会话规则（所有会话沿用上方默认会话规则）。'),
+        el('div', { className: 'ag-grid-3' },
+          el('div', { className: 'ag-btn-row' },
+            el('select', {
+              className: 'ag-select',
+              style: { width: '92px' },
+              value: state.newConvRule.conversationType,
+              onChange: e => { state.newConvRule.conversationType = e.target.value; },
+            },
+              el('option', { value: 'group', selected: state.newConvRule.conversationType === 'group' }, 'group'),
+              el('option', { value: 'private', selected: state.newConvRule.conversationType === 'private' }, 'private'),
+              el('option', { value: '*', selected: state.newConvRule.conversationType === '*' }, '任意 (*)'),
+            ),
+            el('input', {
+              className: 'ag-input ag-mono',
+              style: { flex: '1' },
+              placeholder: '指定 conversationId',
+              value: state.newConvRule.conversationId,
+              onInput: e => { state.newConvRule.conversationId = e.target.value; },
+            }),
+          ),
+          el('div', { className: 'ag-btn-row' },
+            el('input', {
+              className: 'ag-input ag-mono',
+              style: { width: '88px' },
+              type: 'number',
+              min: 1,
+              placeholder: '阈值',
+              value: String(state.newConvRule.threshold),
+              onInput: e => { state.newConvRule.threshold = Number(e.target.value) || 1; },
+            }),
+            el('input', {
+              className: 'ag-input ag-mono',
+              style: { width: '96px' },
+              type: 'number',
+              min: 10,
+              placeholder: '窗口(秒)',
+              value: String(state.newConvRule.windowSeconds),
+              onInput: e => { state.newConvRule.windowSeconds = Number(e.target.value) || 300; },
+            }),
+          ),
+          el('div', { className: 'ag-btn-row' },
+            el('input', {
+              className: 'ag-input ag-mono',
+              style: { flex: '1' },
+              placeholder: '限定渠道（可选）',
+              value: state.newConvRule.channelId,
+              onInput: e => { state.newConvRule.channelId = e.target.value; },
+            }),
+            el('button', {
+              type: 'button',
+              className: 'ag-btn ag-btn-sm',
+              onClick: () => {
+                const convId = state.newConvRule.conversationId.trim();
+                if (!convId) return setBanner('warn', '请先填写指定 conversationId。');
+                draft.conversationRules.push({
+                  id: `conv-${Date.now().toString(36)}`,
+                  channelId: state.newConvRule.channelId.trim() || null,
+                  conversationType: state.newConvRule.conversationType || 'group',
+                  conversationId: convId,
+                  label: `${state.newConvRule.conversationType}:${convId}`,
+                  enabled: true,
+                  threshold: Number(state.newConvRule.threshold) || 2,
+                  windowSeconds: Number(state.newConvRule.windowSeconds) || 300,
+                  cooldownSeconds: Number(state.newConvRule.cooldownSeconds) || 180,
+                  severity: state.newConvRule.severity || 'warn',
+                  targetIds: parseTargetIds(state.newConvRule.targetIdsText),
+                });
+                state.newConvRule.conversationId = '';
+                state.newConvRule.channelId = '';
+                render();
+              },
+            }, '添加会话规则'),
+          ),
+        ),
+
+        // Outbound Alert Targets
+        el('hr', { className: 'ag-divider' }),
+        el('h3', { className: 'ag-card-title' }, '自动告警通知目标（Webhook / 飞书 / 钉钉 / 企业微信 / Slack）'),
+        (draft.targets || []).length > 0
+          ? el('div', { className: 'ag-table-wrap' },
+              el('table', { className: 'ag-table' },
+                el('thead', {}, el('tr', {}, el('th', {}, 'ID / 名称'), el('th', {}, '协议'), el('th', {}, '目标 URL'), el('th', {}, '签名密钥名'), el('th', {}, '操作'))),
+                el('tbody', {},
+                  ...draft.targets.map((t, idx) => el('tr', {},
+                    el('td', { className: 'ag-mono' }, `${t.id} (${t.name})`),
+                    el('td', {}, badge(t.kind, 'is-info')),
+                    el('td', { className: 'ag-mono' }, t.url),
+                    el('td', { className: 'ag-mono' }, t.secretKey || '—'),
+                    el('td', {},
+                      el('div', { className: 'ag-btn-row' },
+                        el('button', {
+                          type: 'button',
+                          className: 'ag-btn ag-btn-sm',
+                          onClick: async () => {
+                            try {
+                              const res = await client.post('/api/alerts/test', { targetId: t.id });
+                              const r = res.result || {};
+                              if (r.ok) setBanner('ok', `测试告警已发送至 ${t.id}（HTTP ${r.httpStatus} · ${r.latencyMs}ms）。`);
+                              else setBanner('danger', `测试告警发送失败（${t.id}）：${r.error || '未知错误'}`);
+                              await hydrateWorkspace();
+                              render();
+                            } catch (err) { setBanner('danger', `请先点击「保存告警策略」再测试发送：${err.message}`); }
+                          },
+                        }, '测试发送'),
+                        el('button', {
+                          type: 'button',
+                          className: 'ag-btn ag-btn-sm ag-btn-danger',
+                          onClick: () => { draft.targets.splice(idx, 1); render(); },
+                        }, '删除'),
+                      ),
+                    ),
+                  )),
+                ),
+              ),
+            )
+          : el('div', { className: 'ag-hint' }, '尚未配置外部通知目标；添加后点击右上角「保存告警策略」生效。'),
+        el('div', { className: 'ag-grid-3' },
+          el('input', {
+            className: 'ag-input ag-mono',
+            placeholder: '目标 ID（如 ops-webhook）',
+            value: state.newAlertTarget.id,
+            onInput: e => { state.newAlertTarget.id = e.target.value; },
+          }),
+          el('select', {
+            className: 'ag-select',
+            value: state.newAlertTarget.kind,
+            onChange: e => { state.newAlertTarget.kind = e.target.value; },
+          },
+            el('option', { value: 'webhook', selected: state.newAlertTarget.kind === 'webhook' }, 'webhook · 通用 JSON + HMAC'),
+            el('option', { value: 'feishu', selected: state.newAlertTarget.kind === 'feishu' }, 'feishu · 飞书群机器人'),
+            el('option', { value: 'dingtalk', selected: state.newAlertTarget.kind === 'dingtalk' }, 'dingtalk · 钉钉群机器人'),
+            el('option', { value: 'wecom', selected: state.newAlertTarget.kind === 'wecom' }, 'wecom · 企业微信机器人'),
+            el('option', { value: 'slack', selected: state.newAlertTarget.kind === 'slack' }, 'slack · Slack Webhook'),
+          ),
+          el('input', {
+            className: 'ag-input ag-mono',
+            placeholder: '签名密钥名（如 ALERT_WEBHOOK_SECRET，可选）',
+            value: state.newAlertTarget.secretKey,
+            onInput: e => { state.newAlertTarget.secretKey = e.target.value; },
+          }),
+        ),
+        el('div', { className: 'ag-btn-row' },
+          el('input', {
+            className: 'ag-input ag-mono',
+            style: { flex: '1' },
+            placeholder: 'https://hooks.example.com/alert',
+            value: state.newAlertTarget.url,
+            onInput: e => { state.newAlertTarget.url = e.target.value; },
+          }),
+          el('label', { className: 'ag-check' },
+            el('input', { type: 'checkbox', checked: state.newAlertTarget.allowLoopbackHttp === true, onChange: e => { state.newAlertTarget.allowLoopbackHttp = e.target.checked; } }),
+            '允许本机环回',
+          ),
+          el('label', { className: 'ag-check' },
+            el('input', { type: 'checkbox', checked: state.newAlertTarget.allowPrivateNetwork === true, onChange: e => { state.newAlertTarget.allowPrivateNetwork = e.target.checked; } }),
+            '允许内网',
+          ),
+          el('button', {
+            type: 'button',
+            className: 'ag-btn ag-btn-sm',
+            onClick: () => {
+              const url = state.newAlertTarget.url.trim();
+              if (!url) return setBanner('warn', '请填写告警目标 URL。');
+              const tid = state.newAlertTarget.id.trim() || `target-${(draft.targets || []).length + 1}`;
+              draft.targets.push({
+                id: tid,
+                name: state.newAlertTarget.name.trim() || tid,
+                kind: state.newAlertTarget.kind || 'webhook',
+                enabled: true,
+                url,
+                secretKey: state.newAlertTarget.secretKey.trim() || null,
+                allowLoopbackHttp: state.newAlertTarget.allowLoopbackHttp === true,
+                allowPrivateNetwork: state.newAlertTarget.allowPrivateNetwork === true,
+                timeoutMs: 8000,
+              });
+              state.newAlertTarget.id = '';
+              state.newAlertTarget.url = '';
+              state.newAlertTarget.secretKey = '';
+              render();
+            },
+          }, '添加通知目标'),
+        ),
+      );
 
   const alertCard = el('div', { className: 'ag-card ag-form' },
     el('div', { className: 'ag-card-head' },
       el('div', {},
-        el('h2', { className: 'ag-card-title' }, '提示词注入与金丝雀诱导告警（10 分钟滑动窗口）'),
-        el('p', { className: 'ag-card-desc' }, '当同一会话、通道或全局在窗口内连续触发诱导/越狱事件达到阈值时自动告警。'),
+        el('h2', { className: 'ag-card-title' }, '活跃与近期触发告警列表'),
+        el('p', { className: 'ag-card-desc' }, '记录全部达到阈值触发的全局、渠道及会话告警状态（零明文存储）。'),
       ),
       badge(`${alerts.activeCount || 0} 条活跃`, (alerts.activeCount || 0) > 0 ? 'is-danger' : 'is-ok'),
     ),
     !alerts.items || alerts.items.length === 0
-      ? el('div', { className: 'ag-empty' }, '过去 10 分钟内未触发提示词注入或诱导告警。')
+      ? el('div', { className: 'ag-empty' }, '过去 24 小时内未触发任何阈值告警。')
       : el('div', { className: 'ag-table-wrap' },
           el('table', { className: 'ag-table' },
-            el('thead', {}, el('tr', {}, el('th', {}, '级别'), el('th', {}, '范围'), el('th', {}, '计数 / 阈值'), el('th', {}, '最近触发'))),
+            el('thead', {}, el('tr', {}, el('th', {}, '状态 / 级别'), el('th', {}, '规则 / 作用域'), el('th', {}, '命中 / 阈值 (时间窗)'), el('th', {}, '通知次数'), el('th', {}, '最近触发'))),
             el('tbody', {},
               ...alerts.items.map(item => el('tr', {},
-                el('td', {}, badge(item.active ? '活跃' : '已缓解', item.active ? 'is-danger' : 'is-ok')),
-                el('td', { className: 'ag-mono' }, `${item.scope}: ${item.conversation || item.channel || 'global'}`),
-                el('td', { className: 'ag-mono' }, `${item.hits ?? item.count ?? 0} / ${item.threshold ?? '—'}`),
+                el('td', {}, badge(`${item.active ? '活跃' : '已缓解'} · ${String(item.severity || 'high').toUpperCase()}`, item.active ? 'is-danger' : 'is-ok')),
+                el('td', { className: 'ag-mono' }, `[${item.ruleId || item.scope}] ${item.label || item.conversation || item.channel || 'global'}`),
+                el('td', { className: 'ag-mono' }, `${item.hits ?? item.count ?? 0} / ${item.threshold ?? '—'} (${item.windowSeconds ?? 600}s)`),
+                el('td', { className: 'ag-mono' }, String(item.notifyCount ?? 0)),
                 el('td', { className: 'ag-mono' }, formatIsoTime(item.updatedAt || item.openedAt)),
+              )),
+            ),
+          ),
+        ),
+  );
+
+  const deliveryCard = el('div', { className: 'ag-card ag-form' },
+    el('div', { className: 'ag-card-head' },
+      el('div', {},
+        el('h2', { className: 'ag-card-title' }, '自动告警投递日志'),
+        el('p', { className: 'ag-card-desc' }, '追踪每次自动告警或测试探针的投递状态、HTTP 状态码与响应延迟。'),
+      ),
+      badge(`最近 ${deliveries.length} 条`, 'is-info'),
+    ),
+    deliveries.length === 0
+      ? el('div', { className: 'ag-empty' }, '暂无自动告警投递记录。')
+      : el('div', { className: 'ag-table-wrap' },
+          el('table', { className: 'ag-table' },
+            el('thead', {}, el('tr', {}, el('th', {}, '时间'), el('th', {}, '目标'), el('th', {}, '规则 / 作用域'), el('th', {}, '状态'), el('th', {}, '耗时 / 详情'))),
+            el('tbody', {},
+              ...deliveries.slice(0, 20).map(d => el('tr', {},
+                el('td', { className: 'ag-mono' }, formatIsoTime(d.createdAt)),
+                el('td', { className: 'ag-mono' }, `${d.targetName || d.targetId} (${d.targetKind})`),
+                el('td', { className: 'ag-mono' }, `${d.ruleId} · ${d.scope}`),
+                el('td', {}, badge(d.status === 'sent' ? `已送达 ${d.httpStatus || 200}` : d.status, d.status === 'sent' ? 'is-ok' : 'is-danger')),
+                el('td', { className: 'ag-mono' }, `${d.latencyMs ?? 0}ms${d.error ? ` · ${d.error}` : ''}`),
               )),
             ),
           ),
@@ -1500,7 +1932,7 @@ function renderAlertsAndSecurity() {
       : el('div', { className: 'ag-hint' }, '预览模式不会持久化鉴权变更；生产环境请通过 CLI (auth init) 初始化强口令或 PassKey。'),
   );
 
-  return el('div', { className: 'ag-form' }, alertCard, ...panels.map(renderPanelCard), authCard);
+  return el('div', { className: 'ag-form' }, policyCard, alertCard, deliveryCard, ...panels.map(renderPanelCard), authCard);
 }
 
 // =========================================================================

@@ -11,6 +11,7 @@ const MAX_RECENT_TELEMETRY = 40;
 export function createModerationDispatchPipeline({
   slots,
   record = () => {},
+  onModerationAlert = null,
 } = {}) {
   if (!slots?.contentInspect || !slots?.contentStream || !slots?.policyRule) {
     throw new Error('createModerationDispatchPipeline requires Cordis kernel moderation slots.');
@@ -27,6 +28,24 @@ export function createModerationDispatchPipeline({
     recent: [],
   };
 
+  function emitAlertHit(alertContext, { requestId, route, rule, action, stage, source }) {
+    if (typeof onModerationAlert !== 'function' || action === 'allow') return;
+    try {
+      onModerationAlert({
+        channelId: alertContext?.channelId || 'default',
+        channelRef: alertContext?.channelRef,
+        conversation: alertContext?.conversation,
+        conversationObj: alertContext?.conversationObj || null,
+        requestId,
+        route,
+        rule: rule || 'MODERATION-HIT',
+        action,
+        stage,
+        source: source || (stage === 'input' ? 'input' : stage === 'combined' ? 'combined' : 'output'),
+      });
+    } catch {}
+  }
+
   function pushTelemetry(entry) {
     telemetry.recent.unshift({
       time: new Date().toISOString(),
@@ -39,11 +58,17 @@ export function createModerationDispatchPipeline({
   }
 
   function buildAlertContext(channelId, conversation) {
-    const channelRef = sha256Hex(channelId || 'default').slice(0, 24);
+    const cleanChannel = typeof channelId === 'string' && channelId.trim() ? channelId.trim() : 'default';
+    const channelRef = sha256Hex(cleanChannel).slice(0, 24);
     const convRef = conversation
       ? `${conversation.type}:${sha256Hex([channelRef, conversation.type, conversation.id]).slice(0, 24)}`
       : null;
-    return Object.freeze({ channelRef, conversation: convRef });
+    return Object.freeze({
+      channelId: cleanChannel,
+      channelRef,
+      conversation: convRef,
+      conversationObj: conversation ? Object.freeze({ type: conversation.type, id: conversation.id }) : null,
+    });
   }
 
   async function evaluatePolicyRules(evalCtx) {
@@ -106,6 +131,7 @@ export function createModerationDispatchPipeline({
         latencyMs: Date.now() - started,
       };
       pushTelemetry({ route, stage, decision: 'block', ruleId: verdict.ruleId, latencyMs: verdict.latencyMs });
+      emitAlertHit(alertContext, { requestId, route, rule: verdict.ruleId, action: 'block', stage, source: stage === 'input' ? 'input' : 'output' });
       return { blocked: true, decision: 'block', verdict, telemetry: { engineUsed: 'policy-rule' } };
     }
 
@@ -192,6 +218,16 @@ export function createModerationDispatchPipeline({
       ruleId: verdict.ruleId || 'ALLOW',
       latencyMs: Date.now() - started,
     });
+    if (decision !== 'allow') {
+      emitAlertHit(alertContext, {
+        requestId,
+        route,
+        rule: verdict.ruleId || 'MODERATION-HIT',
+        action: decision,
+        stage,
+        source: stage === 'input' ? 'input' : stage === 'combined' ? 'combined' : 'output',
+      });
+    }
 
     const redactedText = decision === 'redact'
       ? (typeof outcome?.response?.text === 'string'
@@ -394,6 +430,16 @@ export function createModerationDispatchPipeline({
         ruleId: outcome?.verdict?.ruleId || 'ALLOW',
         latencyMs: Date.now() - started,
       });
+      if (decision !== 'allow') {
+        emitAlertHit(alertContext, {
+          requestId,
+          route,
+          rule: outcome?.verdict?.ruleId || 'MODERATION-HIT',
+          action: decision,
+          stage: streaming ? 'stream' : 'output',
+          source: streaming ? 'output' : 'combined',
+        });
+      }
 
       return {
         response: outcome?.response,
@@ -410,6 +456,14 @@ export function createModerationDispatchPipeline({
           decision: 'block',
           ruleId: error.rule || error.code,
           latencyMs: Date.now() - started,
+        });
+        emitAlertHit(alertContext, {
+          requestId,
+          route,
+          rule: error.rule || error.code || 'MODERATION-BLOCKED',
+          action: 'block',
+          stage: error.stage || 'input',
+          source: error.stage === 'input' ? 'input' : 'output',
         });
       }
       throw error;

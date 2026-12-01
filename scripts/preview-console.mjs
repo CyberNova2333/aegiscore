@@ -4,10 +4,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_FENCE_CONFIG, DEFAULT_MODERATION_CONFIG } from '@aegis-core/shared';
+import { DEFAULT_ALERT_CONFIG, DEFAULT_FENCE_CONFIG, DEFAULT_MODERATION_CONFIG } from '@aegis-core/shared';
 import {
   appendSanitizedAuditLog,
   startAegisDaemon,
+  writeAlertConfigSync,
   writeFenceConfigSync,
   writeModerationConfigSync,
 } from '@aegis-core/gateway';
@@ -40,6 +41,7 @@ async function main() {
 
   writeModerationConfigSync(tmpDir, DEFAULT_MODERATION_CONFIG, { requirePrivateState: true });
   writeFenceConfigSync(tmpDir, DEFAULT_FENCE_CONFIG, { requirePrivateState: true });
+  writeAlertConfigSync(tmpDir, DEFAULT_ALERT_CONFIG, { requirePrivateState: true });
   appendSanitizedAuditLog(tmpDir, 'preview_boot', {
     mode: 'local-only',
     stage1: 'rule-fence',
@@ -70,6 +72,7 @@ async function main() {
     gatewayUrl: daemon.gatewayServer?.url || null,
     endpoints: {
       health: `${daemon.gatewayServer?.url}/health`,
+      alerts: `${daemon.gatewayServer?.url}/v1/alerts`,
       inspect: `${daemon.gatewayServer?.url}/v1/inspect`,
       inspectStream: `${daemon.gatewayServer?.url}/v1/inspect/stream`,
       moderations: `${daemon.gatewayServer?.url}/v1/moderations`,

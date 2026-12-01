@@ -13,8 +13,11 @@ import {
   extractConversationFromHeaders,
   extractOpenAiModalityPackets,
   isRpmShape,
+  matchTargetedChannelRules,
+  matchTargetedConversationRules,
   sanitizeAuditMetadata,
   sha256Tagged,
+  validateAlertConfig,
   validateConsolePanelDecl,
   validateContentInspectVerdict,
   validateContractDecl,
@@ -164,4 +167,38 @@ test('shared: network-policy SSRF classifier and moderation/fence configs', () =
 
   const panel = validateConsolePanelDecl({ id: 'llm-guard', title: 'Guard', category: 'moderation' });
   assert.equal(panel.readOnly, true);
+});
+
+test('shared: alert-config validates targeted rules, time windows, SSRF targets, and rule matching', () => {
+  const cfg = validateAlertConfig({
+    enabled: true,
+    triggerOnDecisions: ['block', 'escalate'],
+    globalRule: { enabled: true, threshold: 10, windowSeconds: 300, cooldownSeconds: 60, severity: 'critical', targetIds: ['ops'] },
+    channelRules: [
+      { id: 'vip-chan', channelId: 'prod-bot', threshold: 2, windowSeconds: 120, cooldownSeconds: 30, severity: 'high', targetIds: ['ops'] },
+    ],
+    conversationRules: [
+      { id: 'vip-conv', channelId: 'prod-bot', conversationType: 'group', conversationId: 'room-42', threshold: 1, windowSeconds: 60, cooldownSeconds: 10, severity: 'critical', targetIds: ['ops'] },
+    ],
+    targets: [
+      { id: 'ops', name: 'Ops Hook', kind: 'webhook', url: 'https://hooks.example.com/aegis', secretKey: 'ALERT_WEBHOOK_SECRET' },
+    ],
+  });
+  assert.equal(cfg.globalRule.windowSeconds, 300);
+  assert.equal(cfg.channelRules.length, 1);
+  assert.equal(cfg.conversationRules.length, 1);
+  assert.equal(matchTargetedChannelRules(cfg, 'prod-bot').length, 1);
+  assert.equal(matchTargetedChannelRules(cfg, 'other-bot').length, 0);
+  assert.equal(matchTargetedConversationRules(cfg, { channelId: 'prod-bot', conversation: { type: 'group', id: 'room-42' } }).length, 1);
+  assert.equal(matchTargetedConversationRules(cfg, { channelId: 'other-bot', conversation: { type: 'group', id: 'room-42' } }).length, 0);
+
+  assert.throws(() => validateAlertConfig({
+    targets: [{ id: 'bad-ssrf', kind: 'webhook', url: 'http://169.254.169.254/latest' }],
+  }));
+  assert.throws(() => validateAlertConfig({
+    globalRule: { windowSeconds: 5 },
+  }), /windowSeconds/);
+  assert.throws(() => validateAlertConfig({
+    globalRule: { targetIds: ['nonexistent'] },
+  }), /Unknown alert target ID/);
 });

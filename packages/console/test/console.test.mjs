@@ -6,8 +6,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  DEFAULT_ALERT_CONFIG,
   DEFAULT_FENCE_CONFIG,
   DEFAULT_MODERATION_CONFIG,
+  validateAlertConfig,
   validateFenceConfig,
   validateModerationConfig,
 } from '@aegis-core/shared';
@@ -54,6 +56,8 @@ test('Console enforces Host, CSRF, setup ticket, strong password auth, and write
   const stateDir = makeTempStateDir();
   let modConfig = DEFAULT_MODERATION_CONFIG;
   let fenceConfig = DEFAULT_FENCE_CONFIG;
+  let alertConfig = DEFAULT_ALERT_CONFIG;
+  const deliveries = [];
   const secretsMem = new Map();
 
   const consoleSvc = await startUnifiedConsole({
@@ -65,6 +69,14 @@ test('Console enforces Host, CSRF, setup ticket, strong password auth, and write
     writeModerationConfig: raw => { modConfig = validateModerationConfig(raw); return modConfig; },
     readFenceConfig: () => fenceConfig,
     writeFenceConfig: raw => { fenceConfig = validateFenceConfig(raw); return fenceConfig; },
+    readAlertConfig: () => alertConfig,
+    writeAlertConfig: raw => { alertConfig = validateAlertConfig(raw); return alertConfig; },
+    getAlertDeliveries: () => deliveries,
+    sendTestAlert: async ({ targetId }) => {
+      const entry = { ok: true, targetId, targetKind: 'webhook', status: 'sent', httpStatus: 200, latencyMs: 12, createdAt: Date.now() };
+      deliveries.unshift(entry);
+      return entry;
+    },
     getPluginSecretsAdmin: () => ({
       listUnitsMeta: () => [...secretsMem.entries()].map(([unitId, map]) => ({
         unitId,
@@ -194,6 +206,52 @@ test('Console enforces Host, CSRF, setup ticket, strong password auth, and write
     const metaText = await secretMeta.text();
     assert.ok(metaText.includes('OPENAI_API_KEY'));
     assert.ok(!metaText.includes('sk-super-secret-value-999'));
+
+    // 9. Alert rules config save, test-fire, and deliveries list
+    const alertSave = await fetch(`${base}/api/alerts/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: base,
+        Cookie: cookieHeader,
+        'X-Aegis-CSRF': csrfToken,
+        'X-Aegis-Tab-Auth': tabToken,
+      },
+      body: JSON.stringify({
+        config: {
+          enabled: true,
+          globalRule: { threshold: 5, windowSeconds: 180, cooldownSeconds: 60 },
+          channelRules: [{ id: 'ch-1', channelId: 'prod-bot', threshold: 2, windowSeconds: 60 }],
+          targets: [{ id: 'ops', name: 'Ops Hook', kind: 'webhook', url: 'https://hooks.example.com/aegis' }],
+        },
+      }),
+    });
+    assert.equal(alertSave.status, 200);
+    const alertSaveJson = await alertSave.json();
+    assert.equal(alertSaveJson.config.globalRule.windowSeconds, 180);
+    assert.equal(alertSaveJson.config.channelRules[0].channelId, 'prod-bot');
+
+    const alertTest = await fetch(`${base}/api/alerts/test`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: base,
+        Cookie: cookieHeader,
+        'X-Aegis-CSRF': csrfToken,
+        'X-Aegis-Tab-Auth': tabToken,
+      },
+      body: JSON.stringify({ targetId: 'ops' }),
+    });
+    assert.equal(alertTest.status, 200);
+    const alertTestJson = await alertTest.json();
+    assert.equal(alertTestJson.result.ok, true);
+
+    const delivRes = await fetch(`${base}/api/alerts/deliveries`, {
+      headers: { Cookie: cookieHeader, 'X-Aegis-Tab-Auth': tabToken },
+    });
+    assert.equal(delivRes.status, 200);
+    const delivJson = await delivRes.json();
+    assert.equal(delivJson.deliveries.length, 1);
   } finally {
     await consoleSvc.close();
     fs.rmSync(stateDir, { recursive: true, force: true });

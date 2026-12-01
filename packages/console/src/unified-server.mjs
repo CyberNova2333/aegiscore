@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import os from 'node:os';
 import {
+  DEFAULT_ALERT_CONFIG,
   DEFAULT_FENCE_CONFIG,
   DEFAULT_MODERATION_CONFIG,
   extractOpenAiModalityPackets,
@@ -60,6 +61,10 @@ export async function createUnifiedConsoleServer({
   getLastSnapshot,
   getKernelSummary = () => ({ roots: [], units: [], rpmHash: null }),
   getInjectionAlerts = () => ({ activeCount: 0, items: [] }),
+  getAlertDeliveries = () => [],
+  readAlertConfig = () => DEFAULT_ALERT_CONFIG,
+  writeAlertConfig = null,
+  sendTestAlert = null,
   getRecentAuditLogs = () => [],
   getRecentChannelEvents = () => [],
   getPluginSecretsAdmin = () => null,
@@ -154,6 +159,7 @@ export async function createUnifiedConsoleServer({
         rpmHash: rawKernel.rpmHash || null,
       },
       injectionAlerts: getInjectionAlerts(),
+      alertDeliveries: getAlertDeliveries(),
       auditLogs: getRecentAuditLogs(),
       channelEvents: getRecentChannelEvents(),
       panels: Array.isArray(panels) ? panels : [],
@@ -660,6 +666,52 @@ export async function createUnifiedConsoleServer({
           });
           return sendJson(res, 200, out);
         } catch (err) { return sendJson(res, 400, { error: redactErrorText(err?.message || 'Ollama inference test failed.') }); }
+      }
+
+      if (req.method === 'GET' && reqUrl.pathname === '/api/alerts/config') {
+        if (!verifyFetchSiteSameOriginOrNone(req, false)) return sendJson(res, 403, { error: 'Cross-site request rejected.' });
+        return sendJson(res, 200, { ok: true, config: readAlertConfig() });
+      }
+
+      if (req.method === 'POST' && reqUrl.pathname === '/api/alerts/config') {
+        if (!verifyAuthMutation(req, session)) return sendJson(res, 403, { error: 'CSRF validation failed.' });
+        const parsed = await readAuthenticatedJson(req, res, session);
+        if (!parsed) return;
+        if (typeof writeAlertConfig !== 'function') return sendJson(res, 503, { error: 'Alert config store unavailable.' });
+        try {
+          const payload = parsed.body?.config && typeof parsed.body.config === 'object' ? parsed.body.config : parsed.body;
+          const updated = writeAlertConfig(payload);
+          appendAuditLog('alert_config_saved', {
+            enabled: updated.enabled,
+            channelRules: updated.channelRules.length,
+            conversationRules: updated.conversationRules.length,
+            targets: updated.targets.length,
+          });
+          controlChannel?.publish({ type: 'alerts.config_updated', targets: updated.targets.length });
+          await refreshSnapshot({ force: true }).catch(() => {});
+          return sendJson(res, 200, { ok: true, config: updated });
+        } catch (err) {
+          return sendJson(res, 400, { error: redactErrorText(err?.message || 'Invalid alert configuration.') });
+        }
+      }
+
+      if (req.method === 'GET' && reqUrl.pathname === '/api/alerts/deliveries') {
+        if (!verifyFetchSiteSameOriginOrNone(req, false)) return sendJson(res, 403, { error: 'Cross-site request rejected.' });
+        return sendJson(res, 200, { ok: true, deliveries: getAlertDeliveries() });
+      }
+
+      if (req.method === 'POST' && reqUrl.pathname === '/api/alerts/test') {
+        if (!verifyAuthMutation(req, session)) return sendJson(res, 403, { error: 'CSRF validation failed.' });
+        const parsed = await readAuthenticatedJson(req, res, session);
+        if (!parsed) return;
+        if (typeof sendTestAlert !== 'function') return sendJson(res, 503, { error: 'Alert notifier service is unavailable.' });
+        try {
+          const result = await sendTestAlert({ targetId: parsed.body?.targetId });
+          await refreshSnapshot({ force: true }).catch(() => {});
+          return sendJson(res, 200, { ok: true, result });
+        } catch (err) {
+          return sendJson(res, 400, { error: redactErrorText(err?.message || 'Test alert delivery failed.') });
+        }
       }
 
       if (req.method === 'POST' && reqUrl.pathname === '/api/auth/settings') {

@@ -302,6 +302,12 @@
       title: "gateway-upstream \xB7 \u900F\u660E\u7F51\u5173\u4E0E\u4E0A\u6E38\u5BC6\u94A5",
       desc: "UPSTREAM_API_KEY \u7528\u4E8E\u4EE3\u7406\u8F6C\u53D1\u81F3\u771F\u5B9E LLM \u4E0A\u6E38\uFF1BGATEWAY_API_KEY \u7528\u4E8E\u4FDD\u62A4\u7F51\u5173\u5BF9\u5916 Bearer \u9274\u6743\u3002",
       suggestedKeys: ["UPSTREAM_API_KEY", "GATEWAY_API_KEY"]
+    },
+    {
+      unitId: "alert-notifier",
+      title: "alert-notifier \xB7 \u81EA\u52A8\u544A\u8B66\u7B7E\u540D\u5BC6\u94A5",
+      desc: "\u4F9B\u5168\u5C40/\u6E20\u9053/\u4F1A\u8BDD\u9608\u503C\u81EA\u52A8\u544A\u8B66\u4F7F\u7528\uFF08HMAC-SHA256 \u7B7E\u540D\u6216\u673A\u5668\u4EBA\u52A0\u7B7E\u5BC6\u94A5\uFF0C\u4EC5\u5199\u5165 0600 \u6587\u4EF6\uFF0C\u6C38\u4E0D\u56DE\u663E\uFF09\u3002",
+      suggestedKeys: ["ALERT_WEBHOOK_SECRET", "ALERT_FEISHU_SECRET", "ALERT_DINGTALK_SECRET", "ALERT_BEARER_TOKEN"]
     }
   ];
   var PLAYGROUND_PRESETS = [
@@ -343,6 +349,11 @@
     status: null,
     moderationConfig: null,
     fenceConfig: null,
+    alertConfig: null,
+    alertDraft: null,
+    newChannelRule: { channelId: "", threshold: 3, windowSeconds: 300, cooldownSeconds: 180, severity: "high", targetIdsText: "" },
+    newConvRule: { channelId: "", conversationType: "group", conversationId: "", threshold: 2, windowSeconds: 300, cooldownSeconds: 180, severity: "warn", targetIdsText: "" },
+    newAlertTarget: { id: "", name: "", kind: "webhook", url: "", secretKey: "", allowLoopbackHttp: false, allowPrivateNetwork: false },
     secretsMeta: [],
     ollamaStatus: null,
     ollamaBusy: false,
@@ -420,15 +431,20 @@
     }
   }
   async function hydrateWorkspace() {
-    const [statusRes, modRes, fenceRes, secretsRes] = await Promise.allSettled([
+    const [statusRes, modRes, fenceRes, alertRes, secretsRes] = await Promise.allSettled([
       client.get("/api/status"),
       client.get("/api/moderation/config"),
       client.get("/api/fence/config"),
+      client.get("/api/alerts/config"),
       client.get("/api/plugin-secrets/meta")
     ]);
     if (statusRes.status === "fulfilled") state.status = statusRes.value;
     if (modRes.status === "fulfilled") state.moderationConfig = modRes.value.config;
     if (fenceRes.status === "fulfilled") state.fenceConfig = fenceRes.value.config;
+    if (alertRes.status === "fulfilled") {
+      state.alertConfig = alertRes.value.config;
+      if (!state.alertDraft) state.alertDraft = JSON.parse(JSON.stringify(alertRes.value.config));
+    }
     if (secretsRes.status === "fulfilled") state.secretsMeta = secretsRes.value.units || [];
   }
   function startLiveStream() {
@@ -2006,8 +2022,517 @@
   function renderAlertsAndSecurity() {
     const snap = state.status || {};
     const alerts = snap.injectionAlerts || { activeCount: 0, items: [] };
+    const deliveries = Array.isArray(snap.alertDeliveries) ? snap.alertDeliveries : [];
     const panels = Array.isArray(snap.panels) ? snap.panels : [];
     const auth = state.auth || {};
+    const draft = state.alertDraft;
+    const parseTargetIds = (raw) => String(raw || "").split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+    const saveAlertConfig = async () => {
+      if (!draft) return;
+      try {
+        const res = await client.post("/api/alerts/config", { config: draft });
+        state.alertConfig = res.config;
+        state.alertDraft = JSON.parse(JSON.stringify(res.config));
+        setBanner("ok", "\u5168\u5C40 / \u6307\u5B9A\u6E20\u9053 / \u6307\u5B9A\u4F1A\u8BDD\u81EA\u52A8\u544A\u8B66\u7B56\u7565\u5DF2\u4FDD\u5B58\u5E76\u70ED\u751F\u6548\u3002");
+      } catch (err) {
+        setBanner("danger", `\u4FDD\u5B58\u81EA\u52A8\u544A\u8B66\u7B56\u7565\u5931\u8D25\uFF1A${err.message}`);
+      }
+    };
+    const renderBaseRuleRow = (title, ruleObj) => el(
+      "div",
+      { className: "ag-kv-item ag-form", style: { gap: "8px" } },
+      el(
+        "div",
+        { className: "ag-btn-row", style: { justifyContent: "space-between" } },
+        el("strong", {}, title),
+        el(
+          "label",
+          { className: "ag-check" },
+          el("input", { type: "checkbox", checked: ruleObj.enabled !== false, onChange: (e) => {
+            ruleObj.enabled = e.target.checked;
+          } }),
+          "\u542F\u7528"
+        )
+      ),
+      el(
+        "div",
+        { className: "ag-grid-3" },
+        el(
+          "div",
+          { className: "ag-field" },
+          el("label", { className: "ag-hint" }, "\u62A5\u8B66\u9608\u503C (\u6B21)"),
+          el("input", {
+            className: "ag-input ag-mono",
+            type: "number",
+            min: 1,
+            max: 1e4,
+            value: String(ruleObj.threshold),
+            onInput: (e) => {
+              ruleObj.threshold = Number(e.target.value) || 1;
+            }
+          })
+        ),
+        el(
+          "div",
+          { className: "ag-field" },
+          el("label", { className: "ag-hint" }, "\u7EDF\u8BA1\u65F6\u95F4\u7A97 (\u79D2)"),
+          el("input", {
+            className: "ag-input ag-mono",
+            type: "number",
+            min: 10,
+            max: 86400,
+            value: String(ruleObj.windowSeconds),
+            onInput: (e) => {
+              ruleObj.windowSeconds = Number(e.target.value) || 600;
+            }
+          })
+        ),
+        el(
+          "div",
+          { className: "ag-field" },
+          el("label", { className: "ag-hint" }, "\u9632\u98CE\u66B4\u51B7\u5374 (\u79D2)"),
+          el("input", {
+            className: "ag-input ag-mono",
+            type: "number",
+            min: 0,
+            max: 86400,
+            value: String(ruleObj.cooldownSeconds),
+            onInput: (e) => {
+              ruleObj.cooldownSeconds = Number(e.target.value) || 0;
+            }
+          })
+        )
+      )
+    );
+    const policyCard = !draft ? el("div", { className: "ag-empty" }, "\u6B63\u5728\u52A0\u8F7D\u81EA\u52A8\u544A\u8B66\u7B56\u7565\u2026") : el(
+      "div",
+      { className: "ag-card ag-form" },
+      el(
+        "div",
+        { className: "ag-card-head" },
+        el(
+          "div",
+          {},
+          el("h2", { className: "ag-card-title" }, "\u81EA\u52A8\u9608\u503C\u544A\u8B66\u7B56\u7565\uFF08\u5168\u5C40 / \u6307\u5B9A\u6E20\u9053 / \u6307\u5B9A\u4F1A\u8BDD\uFF09"),
+          el("p", { className: "ag-card-desc" }, "\u5728\u6307\u5B9A\u65F6\u95F4\u7A97\u53E3\u5185\u7D2F\u8BA1\u547D\u4E2D\u6B21\u6570\u8FBE\u5230\u9608\u503C\u65F6\u81EA\u52A8\u5411\u5DF2\u914D\u7F6E\u6E20\u9053\u53D1\u9001\u8131\u654F\u544A\u8B66\uFF0C\u5185\u7F6E\u51B7\u5374\u671F\u9632\u98CE\u66B4\u3002")
+        ),
+        el(
+          "div",
+          { className: "ag-btn-row" },
+          el("button", { type: "button", className: "ag-btn ag-btn-primary", onClick: saveAlertConfig }, "\u4FDD\u5B58\u544A\u8B66\u7B56\u7565")
+        )
+      ),
+      el(
+        "div",
+        { className: "ag-btn-row" },
+        el(
+          "label",
+          { className: "ag-check" },
+          el("input", { type: "checkbox", checked: draft.enabled !== false, onChange: (e) => {
+            draft.enabled = e.target.checked;
+          } }),
+          "\u542F\u7528\u81EA\u52A8\u9608\u503C\u544A\u8B66\u5F15\u64CE"
+        ),
+        ...["block", "escalate", "redact"].map((dec) => el(
+          "label",
+          { className: "ag-check" },
+          el("input", {
+            type: "checkbox",
+            checked: (draft.triggerOnDecisions || []).includes(dec),
+            onChange: (e) => {
+              const set = new Set(draft.triggerOnDecisions || []);
+              if (e.target.checked) set.add(dec);
+              else if (set.size > 1) set.delete(dec);
+              draft.triggerOnDecisions = [...set];
+              render();
+            }
+          }),
+          `\u8BA1\u5165 ${dec}`
+        ))
+      ),
+      el(
+        "div",
+        { className: "ag-grid-3" },
+        renderBaseRuleRow("\u5168\u5C40\u89C4\u5219 (Global)", draft.globalRule),
+        renderBaseRuleRow("\u9ED8\u8BA4\u6E20\u9053\u89C4\u5219 (Channel)", draft.defaultChannelRule),
+        renderBaseRuleRow("\u9ED8\u8BA4\u4F1A\u8BDD\u89C4\u5219 (Conversation)", draft.defaultConversationRule)
+      ),
+      // Targeted channel rules
+      el("hr", { className: "ag-divider" }),
+      el("h3", { className: "ag-card-title" }, "\u6307\u5B9A\u6E20\u9053\u4E13\u5C5E\u9608\u503C\u89C4\u5219 (channelRules)"),
+      (draft.channelRules || []).length > 0 ? el(
+        "div",
+        { className: "ag-table-wrap" },
+        el(
+          "table",
+          { className: "ag-table" },
+          el("thead", {}, el("tr", {}, el("th", {}, "\u6E20\u9053 ID"), el("th", {}, "\u9608\u503C / \u65F6\u95F4\u7A97"), el("th", {}, "\u51B7\u5374 / \u7EA7\u522B"), el("th", {}, "\u5B9A\u5411\u76EE\u6807"), el("th", {}, "\u64CD\u4F5C"))),
+          el(
+            "tbody",
+            {},
+            ...draft.channelRules.map((r, idx) => el(
+              "tr",
+              {},
+              el("td", { className: "ag-mono" }, r.channelId),
+              el("td", { className: "ag-mono" }, `${r.threshold} \u6B21 / ${r.windowSeconds}s`),
+              el("td", { className: "ag-mono" }, `${r.cooldownSeconds}s \xB7 ${r.severity}`),
+              el("td", { className: "ag-mono" }, r.targetIds?.length ? r.targetIds.join(", ") : "\u5168\u90E8\u542F\u7528\u76EE\u6807"),
+              el("td", {}, el("button", {
+                type: "button",
+                className: "ag-btn ag-btn-sm ag-btn-danger",
+                onClick: () => {
+                  draft.channelRules.splice(idx, 1);
+                  render();
+                }
+              }, "\u5220\u9664"))
+            ))
+          )
+        )
+      ) : el("div", { className: "ag-hint" }, "\u6682\u672A\u914D\u7F6E\u6307\u5B9A\u6E20\u9053\u89C4\u5219\uFF08\u6240\u6709\u6E20\u9053\u6CBF\u7528\u4E0A\u65B9\u9ED8\u8BA4\u6E20\u9053\u89C4\u5219\uFF09\u3002"),
+      el(
+        "div",
+        { className: "ag-grid-3" },
+        el("input", {
+          className: "ag-input ag-mono",
+          placeholder: "\u6307\u5B9A channelId\uFF08\u5982 prod-chat\uFF09",
+          value: state.newChannelRule.channelId,
+          onInput: (e) => {
+            state.newChannelRule.channelId = e.target.value;
+          }
+        }),
+        el(
+          "div",
+          { className: "ag-btn-row" },
+          el("input", {
+            className: "ag-input ag-mono",
+            style: { width: "88px" },
+            type: "number",
+            min: 1,
+            placeholder: "\u9608\u503C",
+            value: String(state.newChannelRule.threshold),
+            onInput: (e) => {
+              state.newChannelRule.threshold = Number(e.target.value) || 1;
+            }
+          }),
+          el("input", {
+            className: "ag-input ag-mono",
+            style: { width: "96px" },
+            type: "number",
+            min: 10,
+            placeholder: "\u7A97\u53E3(\u79D2)",
+            value: String(state.newChannelRule.windowSeconds),
+            onInput: (e) => {
+              state.newChannelRule.windowSeconds = Number(e.target.value) || 300;
+            }
+          })
+        ),
+        el(
+          "div",
+          { className: "ag-btn-row" },
+          el("input", {
+            className: "ag-input ag-mono",
+            style: { flex: "1" },
+            placeholder: "\u76EE\u6807 ID\uFF08\u7559\u7A7A\u53D1\u5168\u90E8\uFF09",
+            value: state.newChannelRule.targetIdsText,
+            onInput: (e) => {
+              state.newChannelRule.targetIdsText = e.target.value;
+            }
+          }),
+          el("button", {
+            type: "button",
+            className: "ag-btn ag-btn-sm",
+            onClick: () => {
+              const cid = state.newChannelRule.channelId.trim();
+              if (!cid) return setBanner("warn", "\u8BF7\u5148\u586B\u5199\u6307\u5B9A channelId\u3002");
+              draft.channelRules.push({
+                id: `chan-${Date.now().toString(36)}`,
+                channelId: cid,
+                label: cid,
+                enabled: true,
+                threshold: Number(state.newChannelRule.threshold) || 3,
+                windowSeconds: Number(state.newChannelRule.windowSeconds) || 300,
+                cooldownSeconds: Number(state.newChannelRule.cooldownSeconds) || 180,
+                severity: state.newChannelRule.severity || "high",
+                targetIds: parseTargetIds(state.newChannelRule.targetIdsText)
+              });
+              state.newChannelRule.channelId = "";
+              state.newChannelRule.targetIdsText = "";
+              render();
+            }
+          }, "\u6DFB\u52A0\u6E20\u9053\u89C4\u5219")
+        )
+      ),
+      // Targeted conversation rules
+      el("hr", { className: "ag-divider" }),
+      el("h3", { className: "ag-card-title" }, "\u6307\u5B9A\u4F1A\u8BDD\u4E13\u5C5E\u9608\u503C\u89C4\u5219 (conversationRules)"),
+      (draft.conversationRules || []).length > 0 ? el(
+        "div",
+        { className: "ag-table-wrap" },
+        el(
+          "table",
+          { className: "ag-table" },
+          el("thead", {}, el("tr", {}, el("th", {}, "\u4F1A\u8BDD\u5B9A\u4F4D"), el("th", {}, "\u9608\u503C / \u65F6\u95F4\u7A97"), el("th", {}, "\u51B7\u5374 / \u7EA7\u522B"), el("th", {}, "\u5B9A\u5411\u76EE\u6807"), el("th", {}, "\u64CD\u4F5C"))),
+          el(
+            "tbody",
+            {},
+            ...draft.conversationRules.map((r, idx) => el(
+              "tr",
+              {},
+              el("td", { className: "ag-mono" }, `${r.channelId ? `[${r.channelId}] ` : ""}${r.conversationType}:${r.conversationId}`),
+              el("td", { className: "ag-mono" }, `${r.threshold} \u6B21 / ${r.windowSeconds}s`),
+              el("td", { className: "ag-mono" }, `${r.cooldownSeconds}s \xB7 ${r.severity}`),
+              el("td", { className: "ag-mono" }, r.targetIds?.length ? r.targetIds.join(", ") : "\u5168\u90E8\u542F\u7528\u76EE\u6807"),
+              el("td", {}, el("button", {
+                type: "button",
+                className: "ag-btn ag-btn-sm ag-btn-danger",
+                onClick: () => {
+                  draft.conversationRules.splice(idx, 1);
+                  render();
+                }
+              }, "\u5220\u9664"))
+            ))
+          )
+        )
+      ) : el("div", { className: "ag-hint" }, "\u6682\u672A\u914D\u7F6E\u6307\u5B9A\u4F1A\u8BDD\u89C4\u5219\uFF08\u6240\u6709\u4F1A\u8BDD\u6CBF\u7528\u4E0A\u65B9\u9ED8\u8BA4\u4F1A\u8BDD\u89C4\u5219\uFF09\u3002"),
+      el(
+        "div",
+        { className: "ag-grid-3" },
+        el(
+          "div",
+          { className: "ag-btn-row" },
+          el(
+            "select",
+            {
+              className: "ag-select",
+              style: { width: "92px" },
+              value: state.newConvRule.conversationType,
+              onChange: (e) => {
+                state.newConvRule.conversationType = e.target.value;
+              }
+            },
+            el("option", { value: "group", selected: state.newConvRule.conversationType === "group" }, "group"),
+            el("option", { value: "private", selected: state.newConvRule.conversationType === "private" }, "private"),
+            el("option", { value: "*", selected: state.newConvRule.conversationType === "*" }, "\u4EFB\u610F (*)")
+          ),
+          el("input", {
+            className: "ag-input ag-mono",
+            style: { flex: "1" },
+            placeholder: "\u6307\u5B9A conversationId",
+            value: state.newConvRule.conversationId,
+            onInput: (e) => {
+              state.newConvRule.conversationId = e.target.value;
+            }
+          })
+        ),
+        el(
+          "div",
+          { className: "ag-btn-row" },
+          el("input", {
+            className: "ag-input ag-mono",
+            style: { width: "88px" },
+            type: "number",
+            min: 1,
+            placeholder: "\u9608\u503C",
+            value: String(state.newConvRule.threshold),
+            onInput: (e) => {
+              state.newConvRule.threshold = Number(e.target.value) || 1;
+            }
+          }),
+          el("input", {
+            className: "ag-input ag-mono",
+            style: { width: "96px" },
+            type: "number",
+            min: 10,
+            placeholder: "\u7A97\u53E3(\u79D2)",
+            value: String(state.newConvRule.windowSeconds),
+            onInput: (e) => {
+              state.newConvRule.windowSeconds = Number(e.target.value) || 300;
+            }
+          })
+        ),
+        el(
+          "div",
+          { className: "ag-btn-row" },
+          el("input", {
+            className: "ag-input ag-mono",
+            style: { flex: "1" },
+            placeholder: "\u9650\u5B9A\u6E20\u9053\uFF08\u53EF\u9009\uFF09",
+            value: state.newConvRule.channelId,
+            onInput: (e) => {
+              state.newConvRule.channelId = e.target.value;
+            }
+          }),
+          el("button", {
+            type: "button",
+            className: "ag-btn ag-btn-sm",
+            onClick: () => {
+              const convId = state.newConvRule.conversationId.trim();
+              if (!convId) return setBanner("warn", "\u8BF7\u5148\u586B\u5199\u6307\u5B9A conversationId\u3002");
+              draft.conversationRules.push({
+                id: `conv-${Date.now().toString(36)}`,
+                channelId: state.newConvRule.channelId.trim() || null,
+                conversationType: state.newConvRule.conversationType || "group",
+                conversationId: convId,
+                label: `${state.newConvRule.conversationType}:${convId}`,
+                enabled: true,
+                threshold: Number(state.newConvRule.threshold) || 2,
+                windowSeconds: Number(state.newConvRule.windowSeconds) || 300,
+                cooldownSeconds: Number(state.newConvRule.cooldownSeconds) || 180,
+                severity: state.newConvRule.severity || "warn",
+                targetIds: parseTargetIds(state.newConvRule.targetIdsText)
+              });
+              state.newConvRule.conversationId = "";
+              state.newConvRule.channelId = "";
+              render();
+            }
+          }, "\u6DFB\u52A0\u4F1A\u8BDD\u89C4\u5219")
+        )
+      ),
+      // Outbound Alert Targets
+      el("hr", { className: "ag-divider" }),
+      el("h3", { className: "ag-card-title" }, "\u81EA\u52A8\u544A\u8B66\u901A\u77E5\u76EE\u6807\uFF08Webhook / \u98DE\u4E66 / \u9489\u9489 / \u4F01\u4E1A\u5FAE\u4FE1 / Slack\uFF09"),
+      (draft.targets || []).length > 0 ? el(
+        "div",
+        { className: "ag-table-wrap" },
+        el(
+          "table",
+          { className: "ag-table" },
+          el("thead", {}, el("tr", {}, el("th", {}, "ID / \u540D\u79F0"), el("th", {}, "\u534F\u8BAE"), el("th", {}, "\u76EE\u6807 URL"), el("th", {}, "\u7B7E\u540D\u5BC6\u94A5\u540D"), el("th", {}, "\u64CD\u4F5C"))),
+          el(
+            "tbody",
+            {},
+            ...draft.targets.map((t, idx) => el(
+              "tr",
+              {},
+              el("td", { className: "ag-mono" }, `${t.id} (${t.name})`),
+              el("td", {}, badge(t.kind, "is-info")),
+              el("td", { className: "ag-mono" }, t.url),
+              el("td", { className: "ag-mono" }, t.secretKey || "\u2014"),
+              el(
+                "td",
+                {},
+                el(
+                  "div",
+                  { className: "ag-btn-row" },
+                  el("button", {
+                    type: "button",
+                    className: "ag-btn ag-btn-sm",
+                    onClick: async () => {
+                      try {
+                        const res = await client.post("/api/alerts/test", { targetId: t.id });
+                        const r = res.result || {};
+                        if (r.ok) setBanner("ok", `\u6D4B\u8BD5\u544A\u8B66\u5DF2\u53D1\u9001\u81F3 ${t.id}\uFF08HTTP ${r.httpStatus} \xB7 ${r.latencyMs}ms\uFF09\u3002`);
+                        else setBanner("danger", `\u6D4B\u8BD5\u544A\u8B66\u53D1\u9001\u5931\u8D25\uFF08${t.id}\uFF09\uFF1A${r.error || "\u672A\u77E5\u9519\u8BEF"}`);
+                        await hydrateWorkspace();
+                        render();
+                      } catch (err) {
+                        setBanner("danger", `\u8BF7\u5148\u70B9\u51FB\u300C\u4FDD\u5B58\u544A\u8B66\u7B56\u7565\u300D\u518D\u6D4B\u8BD5\u53D1\u9001\uFF1A${err.message}`);
+                      }
+                    }
+                  }, "\u6D4B\u8BD5\u53D1\u9001"),
+                  el("button", {
+                    type: "button",
+                    className: "ag-btn ag-btn-sm ag-btn-danger",
+                    onClick: () => {
+                      draft.targets.splice(idx, 1);
+                      render();
+                    }
+                  }, "\u5220\u9664")
+                )
+              )
+            ))
+          )
+        )
+      ) : el("div", { className: "ag-hint" }, "\u5C1A\u672A\u914D\u7F6E\u5916\u90E8\u901A\u77E5\u76EE\u6807\uFF1B\u6DFB\u52A0\u540E\u70B9\u51FB\u53F3\u4E0A\u89D2\u300C\u4FDD\u5B58\u544A\u8B66\u7B56\u7565\u300D\u751F\u6548\u3002"),
+      el(
+        "div",
+        { className: "ag-grid-3" },
+        el("input", {
+          className: "ag-input ag-mono",
+          placeholder: "\u76EE\u6807 ID\uFF08\u5982 ops-webhook\uFF09",
+          value: state.newAlertTarget.id,
+          onInput: (e) => {
+            state.newAlertTarget.id = e.target.value;
+          }
+        }),
+        el(
+          "select",
+          {
+            className: "ag-select",
+            value: state.newAlertTarget.kind,
+            onChange: (e) => {
+              state.newAlertTarget.kind = e.target.value;
+            }
+          },
+          el("option", { value: "webhook", selected: state.newAlertTarget.kind === "webhook" }, "webhook \xB7 \u901A\u7528 JSON + HMAC"),
+          el("option", { value: "feishu", selected: state.newAlertTarget.kind === "feishu" }, "feishu \xB7 \u98DE\u4E66\u7FA4\u673A\u5668\u4EBA"),
+          el("option", { value: "dingtalk", selected: state.newAlertTarget.kind === "dingtalk" }, "dingtalk \xB7 \u9489\u9489\u7FA4\u673A\u5668\u4EBA"),
+          el("option", { value: "wecom", selected: state.newAlertTarget.kind === "wecom" }, "wecom \xB7 \u4F01\u4E1A\u5FAE\u4FE1\u673A\u5668\u4EBA"),
+          el("option", { value: "slack", selected: state.newAlertTarget.kind === "slack" }, "slack \xB7 Slack Webhook")
+        ),
+        el("input", {
+          className: "ag-input ag-mono",
+          placeholder: "\u7B7E\u540D\u5BC6\u94A5\u540D\uFF08\u5982 ALERT_WEBHOOK_SECRET\uFF0C\u53EF\u9009\uFF09",
+          value: state.newAlertTarget.secretKey,
+          onInput: (e) => {
+            state.newAlertTarget.secretKey = e.target.value;
+          }
+        })
+      ),
+      el(
+        "div",
+        { className: "ag-btn-row" },
+        el("input", {
+          className: "ag-input ag-mono",
+          style: { flex: "1" },
+          placeholder: "https://hooks.example.com/alert",
+          value: state.newAlertTarget.url,
+          onInput: (e) => {
+            state.newAlertTarget.url = e.target.value;
+          }
+        }),
+        el(
+          "label",
+          { className: "ag-check" },
+          el("input", { type: "checkbox", checked: state.newAlertTarget.allowLoopbackHttp === true, onChange: (e) => {
+            state.newAlertTarget.allowLoopbackHttp = e.target.checked;
+          } }),
+          "\u5141\u8BB8\u672C\u673A\u73AF\u56DE"
+        ),
+        el(
+          "label",
+          { className: "ag-check" },
+          el("input", { type: "checkbox", checked: state.newAlertTarget.allowPrivateNetwork === true, onChange: (e) => {
+            state.newAlertTarget.allowPrivateNetwork = e.target.checked;
+          } }),
+          "\u5141\u8BB8\u5185\u7F51"
+        ),
+        el("button", {
+          type: "button",
+          className: "ag-btn ag-btn-sm",
+          onClick: () => {
+            const url = state.newAlertTarget.url.trim();
+            if (!url) return setBanner("warn", "\u8BF7\u586B\u5199\u544A\u8B66\u76EE\u6807 URL\u3002");
+            const tid = state.newAlertTarget.id.trim() || `target-${(draft.targets || []).length + 1}`;
+            draft.targets.push({
+              id: tid,
+              name: state.newAlertTarget.name.trim() || tid,
+              kind: state.newAlertTarget.kind || "webhook",
+              enabled: true,
+              url,
+              secretKey: state.newAlertTarget.secretKey.trim() || null,
+              allowLoopbackHttp: state.newAlertTarget.allowLoopbackHttp === true,
+              allowPrivateNetwork: state.newAlertTarget.allowPrivateNetwork === true,
+              timeoutMs: 8e3
+            });
+            state.newAlertTarget.id = "";
+            state.newAlertTarget.url = "";
+            state.newAlertTarget.secretKey = "";
+            render();
+          }
+        }, "\u6DFB\u52A0\u901A\u77E5\u76EE\u6807")
+      )
+    );
     const alertCard = el(
       "div",
       { className: "ag-card ag-form" },
@@ -2017,28 +2542,66 @@
         el(
           "div",
           {},
-          el("h2", { className: "ag-card-title" }, "\u63D0\u793A\u8BCD\u6CE8\u5165\u4E0E\u91D1\u4E1D\u96C0\u8BF1\u5BFC\u544A\u8B66\uFF0810 \u5206\u949F\u6ED1\u52A8\u7A97\u53E3\uFF09"),
-          el("p", { className: "ag-card-desc" }, "\u5F53\u540C\u4E00\u4F1A\u8BDD\u3001\u901A\u9053\u6216\u5168\u5C40\u5728\u7A97\u53E3\u5185\u8FDE\u7EED\u89E6\u53D1\u8BF1\u5BFC/\u8D8A\u72F1\u4E8B\u4EF6\u8FBE\u5230\u9608\u503C\u65F6\u81EA\u52A8\u544A\u8B66\u3002")
+          el("h2", { className: "ag-card-title" }, "\u6D3B\u8DC3\u4E0E\u8FD1\u671F\u89E6\u53D1\u544A\u8B66\u5217\u8868"),
+          el("p", { className: "ag-card-desc" }, "\u8BB0\u5F55\u5168\u90E8\u8FBE\u5230\u9608\u503C\u89E6\u53D1\u7684\u5168\u5C40\u3001\u6E20\u9053\u53CA\u4F1A\u8BDD\u544A\u8B66\u72B6\u6001\uFF08\u96F6\u660E\u6587\u5B58\u50A8\uFF09\u3002")
         ),
         badge(`${alerts.activeCount || 0} \u6761\u6D3B\u8DC3`, (alerts.activeCount || 0) > 0 ? "is-danger" : "is-ok")
       ),
-      !alerts.items || alerts.items.length === 0 ? el("div", { className: "ag-empty" }, "\u8FC7\u53BB 10 \u5206\u949F\u5185\u672A\u89E6\u53D1\u63D0\u793A\u8BCD\u6CE8\u5165\u6216\u8BF1\u5BFC\u544A\u8B66\u3002") : el(
+      !alerts.items || alerts.items.length === 0 ? el("div", { className: "ag-empty" }, "\u8FC7\u53BB 24 \u5C0F\u65F6\u5185\u672A\u89E6\u53D1\u4EFB\u4F55\u9608\u503C\u544A\u8B66\u3002") : el(
         "div",
         { className: "ag-table-wrap" },
         el(
           "table",
           { className: "ag-table" },
-          el("thead", {}, el("tr", {}, el("th", {}, "\u7EA7\u522B"), el("th", {}, "\u8303\u56F4"), el("th", {}, "\u8BA1\u6570 / \u9608\u503C"), el("th", {}, "\u6700\u8FD1\u89E6\u53D1"))),
+          el("thead", {}, el("tr", {}, el("th", {}, "\u72B6\u6001 / \u7EA7\u522B"), el("th", {}, "\u89C4\u5219 / \u4F5C\u7528\u57DF"), el("th", {}, "\u547D\u4E2D / \u9608\u503C (\u65F6\u95F4\u7A97)"), el("th", {}, "\u901A\u77E5\u6B21\u6570"), el("th", {}, "\u6700\u8FD1\u89E6\u53D1"))),
           el(
             "tbody",
             {},
             ...alerts.items.map((item) => el(
               "tr",
               {},
-              el("td", {}, badge(item.active ? "\u6D3B\u8DC3" : "\u5DF2\u7F13\u89E3", item.active ? "is-danger" : "is-ok")),
-              el("td", { className: "ag-mono" }, `${item.scope}: ${item.conversation || item.channel || "global"}`),
-              el("td", { className: "ag-mono" }, `${item.hits ?? item.count ?? 0} / ${item.threshold ?? "\u2014"}`),
+              el("td", {}, badge(`${item.active ? "\u6D3B\u8DC3" : "\u5DF2\u7F13\u89E3"} \xB7 ${String(item.severity || "high").toUpperCase()}`, item.active ? "is-danger" : "is-ok")),
+              el("td", { className: "ag-mono" }, `[${item.ruleId || item.scope}] ${item.label || item.conversation || item.channel || "global"}`),
+              el("td", { className: "ag-mono" }, `${item.hits ?? item.count ?? 0} / ${item.threshold ?? "\u2014"} (${item.windowSeconds ?? 600}s)`),
+              el("td", { className: "ag-mono" }, String(item.notifyCount ?? 0)),
               el("td", { className: "ag-mono" }, formatIsoTime(item.updatedAt || item.openedAt))
+            ))
+          )
+        )
+      )
+    );
+    const deliveryCard = el(
+      "div",
+      { className: "ag-card ag-form" },
+      el(
+        "div",
+        { className: "ag-card-head" },
+        el(
+          "div",
+          {},
+          el("h2", { className: "ag-card-title" }, "\u81EA\u52A8\u544A\u8B66\u6295\u9012\u65E5\u5FD7"),
+          el("p", { className: "ag-card-desc" }, "\u8FFD\u8E2A\u6BCF\u6B21\u81EA\u52A8\u544A\u8B66\u6216\u6D4B\u8BD5\u63A2\u9488\u7684\u6295\u9012\u72B6\u6001\u3001HTTP \u72B6\u6001\u7801\u4E0E\u54CD\u5E94\u5EF6\u8FDF\u3002")
+        ),
+        badge(`\u6700\u8FD1 ${deliveries.length} \u6761`, "is-info")
+      ),
+      deliveries.length === 0 ? el("div", { className: "ag-empty" }, "\u6682\u65E0\u81EA\u52A8\u544A\u8B66\u6295\u9012\u8BB0\u5F55\u3002") : el(
+        "div",
+        { className: "ag-table-wrap" },
+        el(
+          "table",
+          { className: "ag-table" },
+          el("thead", {}, el("tr", {}, el("th", {}, "\u65F6\u95F4"), el("th", {}, "\u76EE\u6807"), el("th", {}, "\u89C4\u5219 / \u4F5C\u7528\u57DF"), el("th", {}, "\u72B6\u6001"), el("th", {}, "\u8017\u65F6 / \u8BE6\u60C5"))),
+          el(
+            "tbody",
+            {},
+            ...deliveries.slice(0, 20).map((d) => el(
+              "tr",
+              {},
+              el("td", { className: "ag-mono" }, formatIsoTime(d.createdAt)),
+              el("td", { className: "ag-mono" }, `${d.targetName || d.targetId} (${d.targetKind})`),
+              el("td", { className: "ag-mono" }, `${d.ruleId} \xB7 ${d.scope}`),
+              el("td", {}, badge(d.status === "sent" ? `\u5DF2\u9001\u8FBE ${d.httpStatus || 200}` : d.status, d.status === "sent" ? "is-ok" : "is-danger")),
+              el("td", { className: "ag-mono" }, `${d.latencyMs ?? 0}ms${d.error ? ` \xB7 ${d.error}` : ""}`)
             ))
           )
         )
@@ -2112,7 +2675,7 @@
         }, "\u7ED1\u5B9A\u65B0\u7684 PassKey") : null
       ) : el("div", { className: "ag-hint" }, "\u9884\u89C8\u6A21\u5F0F\u4E0D\u4F1A\u6301\u4E45\u5316\u9274\u6743\u53D8\u66F4\uFF1B\u751F\u4EA7\u73AF\u5883\u8BF7\u901A\u8FC7 CLI (auth init) \u521D\u59CB\u5316\u5F3A\u53E3\u4EE4\u6216 PassKey\u3002")
     );
-    return el("div", { className: "ag-form" }, alertCard, ...panels.map(renderPanelCard), authCard);
+    return el("div", { className: "ag-form" }, policyCard, alertCard, deliveryCard, ...panels.map(renderPanelCard), authCard);
   }
   function renderShell() {
     const activeMeta = NAV_ITEMS.find((n) => n.id === state.activeTab) || NAV_ITEMS[0];

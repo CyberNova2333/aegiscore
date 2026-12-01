@@ -16,14 +16,18 @@ export { createModerationDispatchPipeline, ContentBlockedError } from './pipelin
 export { createAegisHttpServer, DEFAULT_GATEWAY_PORT } from './http-server.mjs';
 export { createPluginSecretsStore } from './plugin-secrets.mjs';
 export { createInjectionAlertStore } from './injection-alerts.mjs';
+export { createAlertNotifier, buildSanitizedAlertEnvelope, formatAlertPayloadForTarget } from './alert-notifier.mjs';
 export { createOllamaController, DEFAULT_OLLAMA_ORIGIN, OLLAMA_RECOMMENDED_MODELS } from './ollama.mjs';
 export {
   moderationConfigFilePath,
   fenceConfigFilePath,
+  alertConfigFilePath,
   readModerationConfigSync,
   writeModerationConfigSync,
   readFenceConfigSync,
   writeFenceConfigSync,
+  readAlertConfigSync,
+  writeAlertConfigSync,
 } from './config-stores.mjs';
 export {
   sha256Hex,
@@ -65,6 +69,7 @@ export async function apply(ctx, config = {}) {
       appendSanitizedAuditLog(config.stateDir, event, fields);
       config.record?.(event, fields);
     },
+    onModerationAlert: config.onModerationAlert || null,
   });
 
   ctx.provide('gateway:dispatch', dispatch);
@@ -87,6 +92,8 @@ export async function apply(ctx, config = {}) {
       getGatewayApiKey: () => config.gatewayApiKey || gatewaySecrets.getSecret('GATEWAY_API_KEY') || null,
       getBlockedOrigins: () => config.getBlockedOrigins?.() || [],
       getStatusMeta: () => config.getStatusMeta?.() || {},
+      getInjectionAlerts: () => config.getInjectionAlerts?.() || { activeCount: 0, items: [] },
+      getAlertDeliveries: () => config.getAlertDeliveries?.() || [],
     });
   }
 

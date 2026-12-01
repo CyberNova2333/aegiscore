@@ -117,3 +117,22 @@ export {
   normalizeConversationContext,
   extractConversationFromHeaders,
 } from './conversation.mjs';
+export {
+  ALERT_CONFIG_VERSION,
+  ALERT_SECRET_UNIT_ID,
+  ALERT_SCOPES,
+  ALERT_DECISIONS,
+  ALERT_SEVERITIES,
+  ALERT_TARGET_KINDS,
+  MIN_ALERT_WINDOW_SEC,
+  MAX_ALERT_WINDOW_SEC,
+  MIN_ALERT_COOLDOWN_SEC,
+  MAX_ALERT_COOLDOWN_SEC,
+  MAX_ALERT_THRESHOLD,
+  MAX_TARGETED_ALERT_RULES,
+  MAX_ALERT_TARGETS,
+  DEFAULT_ALERT_CONFIG,
+  validateAlertConfig,
+  matchTargetedChannelRules,
+  matchTargetedConversationRules,
+} from './alert-config.mjs';

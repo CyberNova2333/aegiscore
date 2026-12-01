@@ -19,6 +19,10 @@
   - **Standalone Moderation APIs**: `POST /v1/inspect`, `POST /v1/inspect/stream`, and OpenAI-compatible `POST /v1/moderations`.
   - **Transparent OpenAI-Compatible Reverse Proxy**: `POST /v1/chat/completions` supporting non-streaming filtering/redaction and real-time SSE holdback buffers that abort upstream streams immediately upon mid-stream violations (`finish_reason: "content_filter"`).
   - **Node.js SDK**: Embed directly via `startAegisDaemon` and `createModerationDispatchPipeline`.
+- **Automated Global / Per-Channel / Per-Conversation Threshold Alerting**
+  - Built-in `node:sqlite` sliding-window alarm engine supporting customizable time windows (`10s`–`24h`), hit thresholds, anti-storm cooldowns, and targeted overrides for global traffic, specific channels (`channelRules`), and specific conversations (`conversationRules`).
+  - SSRF-safe, DNS-pinned outbound alert dispatcher supporting Generic JSON Webhooks (with HMAC-SHA256 `X-Aegis-Signature-256`), Feishu, DingTalk, WeCom, and Slack — strictly zero-plaintext payloads, with signing secrets isolated in the write-only `alert-notifier` vault.
+  - Exposes `GET /v1/alerts` plus full Console UI management, one-click test delivery, and delivery history logs.
 - **Single-Origin Loopback Control Console (`@aegis-core/console`)**
   - Strictly loopback-bound (default `127.0.0.1:18897`) with `Host`, `Origin`, `Sec-Fetch-Site`, dual-phase CSRF, and per-tab auth header (`X-Aegis-Tab-Auth`) enforcement.
   - Supports **PassKey (WebAuthn)**, **scrypt strong passwords**, and zero-init local **Preview** mode (`pnpm run preview`).

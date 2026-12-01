@@ -13,6 +13,7 @@ import {
   classifyIpLiteral,
   extractConversationFromHeaders,
   extractOpenAiModalityPackets,
+  normalizeConversationContext,
 } from '@aegis-core/shared';
 
 export const DEFAULT_GATEWAY_PORT = 18800;
@@ -343,6 +344,8 @@ export async function createAegisHttpServer({
   getGatewayApiKey = () => null,
   getBlockedOrigins = () => [],
   getStatusMeta = () => ({}),
+  getInjectionAlerts = () => ({ activeCount: 0, items: [] }),
+  getAlertDeliveries = () => [],
 } = {}) {
   if (!dispatch) throw new Error('createAegisHttpServer requires a moderation dispatch pipeline.');
   let boundPort = port;
@@ -375,7 +378,16 @@ export async function createAegisHttpServer({
           status: 'ok',
           service: 'aegis-core',
           telemetry: dispatch.getTelemetry(),
+          alerts: getInjectionAlerts(),
           ...getStatusMeta(),
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/alerts') {
+        return sendJson(res, 200, {
+          status: 'ok',
+          alerts: getInjectionAlerts(),
+          deliveries: getAlertDeliveries(),
         });
       }
 
@@ -398,8 +410,8 @@ export async function createAegisHttpServer({
           text: extracted.text,
           payload: body.payload ?? { text: extracted.text },
           modalityPackets: extracted.packets,
-          channelId: typeof body.channelId === 'string' ? body.channelId : channelId,
-          conversation: body.conversation || conversation,
+          channelId: typeof body.channelId === 'string' && body.channelId.trim() ? body.channelId.trim() : channelId,
+          conversation: normalizeConversationContext(body.conversation) || conversation,
         });
         return sendJson(res, 200, {
           ok: true,
@@ -419,8 +431,8 @@ export async function createAegisHttpServer({
           model: typeof body.model === 'string' ? body.model : null,
           requestId,
           chunks: body.chunks,
-          channelId: typeof body.channelId === 'string' ? body.channelId : channelId,
-          conversation: body.conversation || conversation,
+          channelId: typeof body.channelId === 'string' && body.channelId.trim() ? body.channelId.trim() : channelId,
+          conversation: normalizeConversationContext(body.conversation) || conversation,
         });
         return sendJson(res, 200, { ok: true, requestId, ...out });
       }

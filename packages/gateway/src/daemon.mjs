@@ -4,16 +4,30 @@ import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { PLUGIN_SECRETS_ADMIN_SERVICE, validateModerationConfig } from '@aegis-core/shared';
+import {
+  ALERT_SECRET_UNIT_ID,
+  DEFAULT_ALERT_CONFIG,
+  PLUGIN_SECRETS_ADMIN_SERVICE,
+  validateAlertConfig,
+  validateModerationConfig,
+} from '@aegis-core/shared';
 import {
   buildWorkspaceRpm,
   createAegisKernel,
   loadWorkspaceRootRefs,
   verifyWorkspaceRpm,
 } from '@aegis-core/kernel';
+import { createAlertNotifier } from './alert-notifier.mjs';
 import { createInjectionAlertStore } from './injection-alerts.mjs';
 import { createOllamaController } from './ollama.mjs';
-import { readFenceConfigSync, readModerationConfigSync, writeFenceConfigSync, writeModerationConfigSync } from './config-stores.mjs';
+import {
+  readAlertConfigSync,
+  readFenceConfigSync,
+  readModerationConfigSync,
+  writeAlertConfigSync,
+  writeFenceConfigSync,
+  writeModerationConfigSync,
+} from './config-stores.mjs';
 import { appendSanitizedAuditLog, readRecentAuditLogsSync } from './host-safety.mjs';
 
 const MAX_RPM_FILE_BYTES = 2 * 1024 * 1024;
@@ -61,6 +75,7 @@ export async function startAegisDaemon({
   upstreamApiKey = null,
   inlineModerationConfig = null,
   inlineFenceConfig = null,
+  inlineAlertConfig = null,
   enableRuleFence = true,
   ruleFence = null,
   enableLlmGuard = true,
@@ -72,11 +87,11 @@ export async function startAegisDaemon({
 } = {}) {
   const resolvedRoot = path.resolve(rootDir);
   const frozenRpm = await loadOrBuildFrozenRpm(resolvedRoot, rpm, requireFrozenRpm);
-  const injectionAlerts = createInjectionAlertStore({ stateDir, requirePrivateState });
 
   let kernelControl = null;
   let gatewayServerUrl = null;
   let consoleServerUrl = null;
+  let alertSecretsFacade = null;
 
   const getEffectiveBlockedOrigins = () => [
     ...new Set([
@@ -85,6 +100,85 @@ export async function startAegisDaemon({
       ...(Array.isArray(blockedOrigins) ? blockedOrigins : []),
     ].filter(Boolean)),
   ];
+
+  const validatedInlineAlert = inlineAlertConfig
+    ? validateAlertConfig(inlineAlertConfig, { blockedOrigins })
+    : null;
+
+  const getEffectiveAlertConfig = () => {
+    if (validatedInlineAlert) return validatedInlineAlert;
+    const stored = readAlertConfigSync(stateDir, {
+      blockedOrigins: getEffectiveBlockedOrigins(),
+      fallback: null,
+      requirePrivateState,
+    });
+    if (stored) return stored;
+    const modCfg = inlineModerationConfig
+      ? validateModerationConfig(inlineModerationConfig, { blockedOrigins: getEffectiveBlockedOrigins() })
+      : readModerationConfigSync(stateDir, { blockedOrigins: getEffectiveBlockedOrigins(), requirePrivateState });
+    const legacy = modCfg?.injectionAlerts;
+    if (!legacy) return DEFAULT_ALERT_CONFIG;
+    return validateAlertConfig({
+      ...DEFAULT_ALERT_CONFIG,
+      globalRule: { ...DEFAULT_ALERT_CONFIG.globalRule, threshold: legacy.globalThreshold },
+      defaultChannelRule: { ...DEFAULT_ALERT_CONFIG.defaultChannelRule, threshold: legacy.channelThreshold },
+      defaultConversationRule: { ...DEFAULT_ALERT_CONFIG.defaultConversationRule, threshold: legacy.conversationThreshold },
+    }, { blockedOrigins: getEffectiveBlockedOrigins() });
+  };
+
+  let alertNotifier = null;
+  const injectionAlerts = createInjectionAlertStore({
+    stateDir,
+    requirePrivateState,
+    onAlertTriggered: alert => {
+      appendSanitizedAuditLog(stateDir, 'alert_triggered', {
+        alertId: alert.alertId,
+        scope: alert.scope,
+        ruleId: alert.ruleId,
+        severity: alert.severity,
+        hitCount: alert.hitCount,
+        threshold: alert.threshold,
+        windowSeconds: alert.windowSeconds,
+      });
+      if (alertNotifier) {
+        void alertNotifier.dispatchAlert(alert).catch(() => {});
+      }
+    },
+  });
+
+  alertNotifier = createAlertNotifier({
+    getAlertConfig: getEffectiveAlertConfig,
+    getSecret: key => (alertSecretsFacade ? alertSecretsFacade.getSecret(key) : null),
+    getBlockedOrigins: getEffectiveBlockedOrigins,
+    onDeliveryRecord: entry => {
+      try { injectionAlerts.recordDelivery(entry); } catch {}
+      appendSanitizedAuditLog(stateDir, 'alert_delivery', {
+        alertId: entry.alertId,
+        ruleId: entry.ruleId,
+        scope: entry.scope,
+        targetId: entry.targetId,
+        targetKind: entry.targetKind,
+        status: entry.status,
+        httpStatus: entry.httpStatus,
+        latencyMs: entry.latencyMs,
+      });
+    },
+    onNotifyEvent: ev => {
+      try { kernelControl?.getService('console:loopback')?.publishEvent?.(ev); } catch {}
+    },
+  });
+
+  const recordAlertHitSafe = (event, overrideLimits = null) => {
+    try {
+      const cfg = getEffectiveAlertConfig();
+      const effectiveCfg = overrideLimits && !validatedInlineAlert && !readAlertConfigSync(stateDir, { fallback: null, requirePrivateState })
+        ? overrideLimits
+        : cfg;
+      injectionAlerts.record(event, effectiveCfg);
+    } catch {
+      appendSanitizedAuditLog(stateDir, 'injection_alert_store_failed', { outcome: 'write_failed' });
+    }
+  };
 
   const ollamaController = createOllamaController({ getBlockedOrigins: getEffectiveBlockedOrigins });
 
@@ -104,6 +198,13 @@ export async function startAegisDaemon({
         getDispatch: () => (kernelControl ? kernelControl.getService('gateway:dispatch') : null),
         getGatewayServer: () => (kernelControl ? kernelControl.getService('gateway:server') : null),
         getInjectionAlerts: () => injectionAlerts.list(),
+        getAlertDeliveries: () => injectionAlerts.listDeliveries({ limit: 50 }),
+        readAlertConfig: () => getEffectiveAlertConfig(),
+        writeAlertConfig: raw => writeAlertConfigSync(stateDir, raw, {
+          blockedOrigins: getEffectiveBlockedOrigins(),
+          requirePrivateState,
+        }),
+        sendTestAlert: opts => alertNotifier.sendTestAlert(opts),
         getRecentAuditLogs: () => readRecentAuditLogsSync(stateDir, { limit: 40 }),
         readModerationConfig: () => readModerationConfigSync(stateDir, {
           blockedOrigins: getEffectiveBlockedOrigins(),
@@ -136,6 +237,9 @@ export async function startAegisDaemon({
           roots: kernelControl ? kernelControl.roots().map(r => r.id) : [],
           plugins: kernelControl ? kernelControl.units().map(u => u.id) : [],
         }),
+        getInjectionAlerts: () => injectionAlerts.list(),
+        getAlertDeliveries: () => injectionAlerts.listDeliveries({ limit: 30 }),
+        onModerationAlert: event => recordAlertHitSafe(event),
         record,
       },
       console: effectiveConsoleConfig,
@@ -150,15 +254,14 @@ export async function startAegisDaemon({
   kernelControl = control;
 
   try {
+    const gwPlatform = control.getService('gateway:platform');
+    alertSecretsFacade = gwPlatform?.secretsStore?.bindUnit(ALERT_SECRET_UNIT_ID) || null;
     const gwServer = control.getService('gateway:server');
     const consoleSvc = control.getService('console:loopback');
     gatewayServerUrl = gwServer?.url || null;
     consoleServerUrl = consoleSvc?.url || null;
 
-    const recordInjectionSafe = (event, limits) => {
-      try { injectionAlerts.record(event, limits); }
-      catch { appendSanitizedAuditLog(stateDir, 'injection_alert_store_failed', { outcome: 'write_failed' }); }
-    };
+    const recordInjectionSafe = (event, limits) => recordAlertHitSafe(event, limits);
 
     if (enableRuleFence) {
       const fenceContractPath = path.join(resolvedRoot, 'plugins/rule-fence/src/contract.mjs');
@@ -214,10 +317,14 @@ export async function startAegisDaemon({
     gatewayServer: control.getService('gateway:server'),
     consoleService: control.getService('console:loopback'),
     injectionAlerts,
+    alertNotifier,
     ollamaController,
     stop: async () => {
       try { await control.stop(); }
-      finally { injectionAlerts.close(); }
+      finally {
+        await alertNotifier.drain().catch(() => {});
+        injectionAlerts.close();
+      }
     },
   });
 }
