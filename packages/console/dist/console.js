@@ -1448,10 +1448,7 @@
         el(
           "label",
           { className: "ag-check" },
-          el("input", { type: "checkbox", checked: draft.upstreamProxy.forwardAuthHeader === true, onChange: (e) => {
-            draft.upstreamProxy.forwardAuthHeader = e.target.checked;
-          } }),
-          "\u900F\u4F20\u5BA2\u6237\u7AEF Authorization \u5934\uFF08\u5426\u5219\u4F7F\u7528\u5BC6\u94A5\u5E93 UPSTREAM_API_KEY\uFF09"
+          "\u4E0A\u6E38\u8BA4\u8BC1\u4EC5\u4F7F\u7528\u72EC\u7ACB\u7684 UPSTREAM_API_KEY\uFF1B\u5BA2\u6237\u7AEF\u7F51\u5173\u8BA4\u8BC1\u51ED\u636E\u4E0D\u4F1A\u88AB\u900F\u4F20\u3002"
         )
       ),
       el("hr", { className: "ag-divider" }),

@@ -988,8 +988,7 @@ function renderModerationPolicy() {
         '允许代理至授权内网主机',
       ),
       el('label', { className: 'ag-check' },
-        el('input', { type: 'checkbox', checked: draft.upstreamProxy.forwardAuthHeader === true, onChange: e => { draft.upstreamProxy.forwardAuthHeader = e.target.checked; } }),
-        '透传客户端 Authorization 头（否则使用密钥库 UPSTREAM_API_KEY）',
+        '上游认证仅使用独立的 UPSTREAM_API_KEY；客户端网关认证凭据不会被透传。',
       ),
     ),
 

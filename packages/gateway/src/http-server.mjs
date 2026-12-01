@@ -7,6 +7,8 @@ import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
 import { StringDecoder } from 'node:string_decoder';
+import { once } from 'node:events';
+import { normalizeTextChatRequest, normalizeTextChatResponse, normalizeTextStreamDelta } from './proxy-contract.mjs';
 import {
   ContentBlockedError,
   assertSafeTargetUrl,
@@ -19,6 +21,8 @@ import {
 export const DEFAULT_GATEWAY_PORT = 18800;
 const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 const MAX_UPSTREAM_JSON_BYTES = 8 * 1024 * 1024;
+const MAX_STREAM_FRAME_BYTES = 256 * 1024;
+const MAX_STREAM_FRAMES = 8192;
 
 function timingSafeEqualText(a, b) {
   const ab = Buffer.from(String(a || ''), 'utf8');
@@ -174,7 +178,7 @@ async function forwardUpstreamJson(urlStr, { method = 'POST', body, headers = {}
   });
 }
 
-async function forwardUpstreamSse(urlStr, { body, headers = {}, timeoutMs = 120000, signal, proxyOpts, onDelta, onMeta }) {
+async function forwardUpstreamSse(urlStr, { body, headers = {}, timeoutMs = 120000, signal, proxyOpts, onDelta }) {
   const pinned = await resolvePinnedUpstream(urlStr, proxyOpts);
   const payloadBuf = Buffer.from(JSON.stringify(body), 'utf8');
   const transport = pinned.isHttps ? https : http;
@@ -219,73 +223,67 @@ async function forwardUpstreamSse(urlStr, { body, headers = {}, timeoutMs = 1200
       },
       timeout: timeoutMs,
     }, async res => {
-      if (res.statusCode < 200 || res.statusCode >= 300) {
-        const chunks = [];
-        for await (const c of res) chunks.push(c);
-        const err = new Error(`Upstream returned HTTP ${res.statusCode}: ${Buffer.concat(chunks).toString('utf8').slice(0, 300)}`);
-        err.status = res.statusCode || 502;
-        done(err);
-        return;
-      }
-      const decoder = new StringDecoder('utf8');
-      let buf = '';
-      let streamMeta = { id: `chatcmpl-${crypto.randomUUID().slice(0, 12)}`, model: body.model || 'unknown', created: Math.floor(Date.now() / 1000) };
-      let chain = Promise.resolve();
-
-      const handleBlock = block => {
-        const dataLines = [];
-        for (const line of block.split(/\r?\n/)) {
-          if (line.startsWith('data:')) {
-            const val = line.slice(5);
-            dataLines.push(val.startsWith(' ') ? val.slice(1) : val);
-          }
+      try {
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          res.destroy();
+          throw Object.assign(new Error('Upstream stream request failed.'), { status: 502 });
         }
-        const raw = dataLines.join('\n').trim();
-        if (!raw || raw === '[DONE]') return;
-        let obj;
-        try { obj = JSON.parse(raw); } catch { return; }
-        if (obj.id) streamMeta.id = obj.id;
-        if (obj.model) streamMeta.model = obj.model;
-        if (obj.created) streamMeta.created = obj.created;
-        onMeta?.(streamMeta);
-        const deltaText = obj?.choices?.[0]?.delta?.content;
-        if (typeof deltaText === 'string' && deltaText.length > 0) {
-          chain = chain.then(async () => {
-            if (failed) return;
-            try {
-              await onDelta(deltaText, streamMeta);
-            } catch (err) {
-              failed = err;
-              try { activeReq.destroy(); } catch {}
-              try { res.destroy(); } catch {}
-              done(err);
+        const contentType = String(res.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+        if (contentType !== 'text/event-stream') {
+          res.destroy();
+          throw Object.assign(new Error('Upstream response is not SSE.'), { status: 502 });
+        }
+        const decoder = new StringDecoder('utf8');
+        let buf = '';
+        let bytes = 0;
+        let frames = 0;
+        let terminal = false;
+        let finishReason = null;
+        const fail = () => { throw Object.assign(new Error('Invalid or oversized upstream stream.'), { status: 502 }); };
+        async function handleBlock(block) {
+          if (Buffer.byteLength(block) > MAX_STREAM_FRAME_BYTES) fail();
+          const data = [];
+          for (const line of block.split(/\r?\n/)) {
+            if (line.startsWith('data:')) {
+              const val = line.slice(5);
+              data.push(val.startsWith(' ') ? val.slice(1) : val);
             }
-          });
+          }
+          if (!data.length) return;
+          if (++frames > MAX_STREAM_FRAMES || terminal || settled || signal?.aborted) fail();
+          const raw = data.join('\n').trim();
+          if (raw === '[DONE]') { terminal = true; return; }
+          if (!raw) fail();
+          let obj;
+          try { obj = JSON.parse(raw); } catch { fail(); }
+          const delta = normalizeTextStreamDelta(obj);
+          if (finishReason !== null) fail();
+          if (delta.text) await onDelta(delta.text);
+          if (delta.finishReason !== null) finishReason = delta.finishReason;
         }
-      };
-
-      res.on('data', chunk => {
-        if (failed) return;
-        buf += decoder.write(chunk);
-        let sep;
-        while ((sep = /\r?\n\r?\n/.exec(buf)) !== null) {
-          const block = buf.slice(0, sep.index);
-          buf = buf.slice(sep.index + sep[0].length);
-          handleBlock(block);
+        for await (const chunk of res) {
+          if (settled || signal?.aborted) fail();
+          bytes += chunk.length;
+          if (bytes > MAX_UPSTREAM_JSON_BYTES) fail();
+          buf += decoder.write(chunk);
+          let sep;
+          while ((sep = /\r?\n\r?\n/.exec(buf)) !== null) {
+            const block = buf.slice(0, sep.index);
+            buf = buf.slice(sep.index + sep[0].length);
+            await handleBlock(block);
+          }
+          if (Buffer.byteLength(buf) > MAX_STREAM_FRAME_BYTES) fail();
         }
-      });
-      res.on('end', () => {
         buf += decoder.end();
-        if (buf.trim() && !failed) handleBlock(buf);
-        chain.then(() => {
-          if (failed) done(failed);
-          else done(null, streamMeta);
-        }, done);
-      });
-      res.on('error', err => {
-        if (failed) done(failed);
-        else done(err);
-      });
+        // A complete SSE frame boundary and terminal marker are required.
+        if (buf.trim() || !terminal || settled || signal?.aborted) fail();
+        done(null, { finishReason: finishReason || 'stop' });
+      } catch (err) {
+        failed = err;
+        try { activeReq?.destroy(); } catch {}
+        try { res.destroy(); } catch {}
+        done(err);
+      }
     });
 
     timer = setTimeout(() => { try { activeReq.destroy(); } catch {} done(new Error(`Upstream stream timed out after ${timeoutMs}ms.`)); }, timeoutMs);
@@ -299,7 +297,7 @@ async function forwardUpstreamSse(urlStr, { body, headers = {}, timeoutMs = 1200
 function buildOpenAiBlockedError(err, requestId) {
   return {
     error: {
-      message: err.message || 'Blocked by AegisCore content moderation policy.',
+      message: 'Blocked by AegisCore content moderation policy.',
       type: 'content_policy_violation',
       code: err.code || 'CONTENT_MODERATION_BLOCKED',
       param: null,
@@ -492,7 +490,7 @@ export async function createAegisHttpServer({
         const headers = {};
         const storedKey = getUpstreamApiKey();
         if (storedKey) headers.Authorization = `Bearer ${storedKey}`;
-        else if (proxyCfg.forwardAuthHeader && req.headers.authorization) headers.Authorization = String(req.headers.authorization);
+
         const upstreamRes = await forwardUpstreamJson(upstreamUrl, {
           method: 'GET',
           headers,
@@ -507,7 +505,7 @@ export async function createAegisHttpServer({
       }
 
       if (req.method === 'POST' && pathname === '/v1/chat/completions') {
-        const body = await readJsonBody(req);
+        const body = normalizeTextChatRequest(await readJsonBody(req));
         const cfg = getModerationConfig?.();
         const proxyCfg = cfg?.upstreamProxy;
         if (!proxyCfg?.enabled || !proxyCfg?.baseUrl) {
@@ -525,7 +523,7 @@ export async function createAegisHttpServer({
         const upstreamHeaders = {};
         const storedKey = getUpstreamApiKey();
         if (storedKey) upstreamHeaders.Authorization = `Bearer ${storedKey}`;
-        else if (proxyCfg.forwardAuthHeader && req.headers.authorization) upstreamHeaders.Authorization = String(req.headers.authorization);
+
 
         const proxyOpts = {
           allowLoopbackHttp: proxyCfg.allowLoopbackHttp === true,
@@ -559,12 +557,9 @@ export async function createAegisHttpServer({
                   proxyOpts,
                 });
                 if (up.status < 200 || up.status >= 300) {
-                  const err = new Error(up.data?.error?.message || `Upstream LLM returned HTTP ${up.status}.`);
-                  err.status = up.status;
-                  err.upstreamBody = up.data;
-                  throw err;
+                  throw Object.assign(new Error('Upstream model request failed.'), { status: 502 });
                 }
-                return up.data;
+                return normalizeTextChatResponse(up.data, { requestId, model: body.model });
               },
             });
             return sendJson(res, 200, guarded.response, {
@@ -579,7 +574,7 @@ export async function createAegisHttpServer({
               });
             }
             if (Number.isInteger(err?.status)) {
-              return sendJson(res, err.status, err.upstreamBody || { error: { message: err.message, type: 'upstream_error' } });
+              return sendJson(res, 502, { error: { message: 'Upstream model request failed.', type: 'upstream_error' } });
             }
             throw err;
           }
@@ -587,7 +582,8 @@ export async function createAegisHttpServer({
 
         // Transparent SSE Streaming Reverse Proxy with Holdback & Mid-Stream Abort
         let headersSent = false;
-        let lastStreamMeta = { id: `chatcmpl-${requestId.slice(0, 12)}`, model: body.model || 'unknown', created: Math.floor(Date.now() / 1000) };
+        const lastStreamMeta = { id: `chatcmpl-${requestId}`, model: body.model, created: Math.floor(Date.now() / 1000) };
+        let finishReason = 'stop';
         const ensureSseHeaders = () => {
           if (headersSent) return;
           headersSent = true;
@@ -598,7 +594,9 @@ export async function createAegisHttpServer({
             'X-Aegis-Request-Id': requestId,
           });
         };
-        const writeSseChunk = (content, finishReason = null) => {
+        const writeSseChunk = async (content, finishReason = null) => {
+          reqAbort.signal.throwIfAborted();
+          if (res.destroyed || res.writableEnded) throw new Error('Client stream is closed.');
           ensureSseHeaders();
           const frame = {
             id: lastStreamMeta.id,
@@ -611,7 +609,7 @@ export async function createAegisHttpServer({
               finish_reason: finishReason,
             }],
           };
-          res.write(`data: ${JSON.stringify(frame)}\n\n`);
+          if (!res.write(`data: ${JSON.stringify(frame)}\n\n`)) await once(res, 'drain', { signal: reqAbort.signal });
         };
 
         try {
@@ -629,25 +627,25 @@ export async function createAegisHttpServer({
             streaming: true,
             onChunk: async rel => {
               const txt = typeof rel === 'string' ? rel : (typeof rel?.text === 'string' ? rel.text : '');
-              if (txt) writeSseChunk(txt, null);
+              if (txt) await writeSseChunk(txt, null);
             },
             executeUpstream: async ({ signal, emit }) => {
-              await forwardUpstreamSse(upstreamUrl, {
+              const completed = await forwardUpstreamSse(upstreamUrl, {
                 body,
                 headers: upstreamHeaders,
                 timeoutMs: proxyCfg.timeoutMs || 120000,
                 signal,
                 proxyOpts,
-                onMeta: meta => { lastStreamMeta = meta; },
                 onDelta: async (deltaText) => {
                   await emit({ type: 'text', text: deltaText });
                 },
               });
+              finishReason = completed.finishReason;
               return { completed: true };
             },
           });
           ensureSseHeaders();
-          writeSseChunk(null, 'stop');
+          await writeSseChunk(null, finishReason);
           res.write('data: [DONE]\n\n');
           res.end();
           return;
@@ -669,7 +667,7 @@ export async function createAegisHttpServer({
                 blocked: true,
                 code: err.code,
                 ruleId: err.rule,
-                reason: err.message,
+                reason: 'Blocked by content moderation policy.',
               },
             };
             res.write(`data: ${JSON.stringify(stopFrame)}\n\n`);
@@ -679,11 +677,11 @@ export async function createAegisHttpServer({
           }
           if (!headersSent) {
             return sendJson(res, Number.isInteger(err?.status) ? err.status : 502, {
-              error: { message: err?.message || 'Upstream streaming error.', type: 'upstream_error' },
+              error: { message: 'Upstream streaming error.', type: 'upstream_error' },
             });
           }
-          res.write('data: [DONE]\n\n');
-          res.end();
+          // A transport or inspection failure is not successful stream completion.
+          res.destroy();
           return;
         }
       }

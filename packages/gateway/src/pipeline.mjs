@@ -368,6 +368,7 @@ export function createModerationDispatchPipeline({
               controller.abort(blockErr);
               throw blockErr;
             }
+            controller.signal.throwIfAborted();
             if (Array.isArray(gated?.releaseChunks)) {
               for (const rel of gated.releaseChunks) await onChunk(rel);
               return;
@@ -456,6 +457,7 @@ export function createModerationDispatchPipeline({
         verdict: outcome?.verdict || outcome?.inputVerdict || null,
       };
     } catch (error) {
+      if (!controller.signal.aborted) controller.abort(error);
       if (error instanceof ContentBlockedError) {
         telemetry.blocked += 1;
         pushTelemetry({

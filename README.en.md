@@ -17,7 +17,7 @@
   2. **Stage 2 · Multimodal LLM Guard (`@aegis-core/plugin-llm-guard`, `order: 50`)**: Isolated Python loopback engine supporting Local Guard classifiers (Llama Guard 3, ShieldGemma, Ollama), Zero-Tool Canary Inducement Probes, Cloud safety providers (OpenAI-compatible, HTTPS Webhook, Aliyun Green 2.0, Tencent TMS/IMS/AMS, Baidu AIP), gray-zone hybrid tiering, and offline JSONL comparative evaluation.
 - **Full Gateway Modes**
   - **Standalone Moderation APIs**: `POST /v1/inspect`, `POST /v1/inspect/stream`, and OpenAI-compatible `POST /v1/moderations`.
-  - **Transparent OpenAI-Compatible Reverse Proxy**: `POST /v1/chat/completions` supporting non-streaming filtering/redaction and real-time SSE holdback buffers that abort upstream streams immediately upon mid-stream violations (`finish_reason: "content_filter"`).
+  - **OpenAI-Compatible Text Reverse Proxy**: `POST /v1/chat/completions` supporting non-streaming filtering/redaction and real-time SSE holdback buffers that abort upstream streams immediately upon mid-stream violations (`finish_reason: "content_filter"`).
   - **Node.js SDK**: Embed directly via `startAegisDaemon` and `createModerationDispatchPipeline`.
 - **Automated Global / Per-Channel / Per-Conversation Threshold Alerting**
   - Built-in `node:sqlite` sliding-window alarm engine supporting customizable time windows (`10s`–`24h`), hit thresholds, anti-storm cooldowns, and targeted overrides for global traffic, specific channels (`channelRules`), and specific conversations (`conversationRules`).
@@ -77,3 +77,8 @@ Licensed under the standard **GNU Affero General Public License v3.0 (`AGPL-3.0-
 ### Gateway authentication and startup
 
 Production application requests require a configured GATEWAY_API_KEY. A separate GATEWAY_ADMIN_API_KEY in the gateway-admin namespace protects status and alert queries. Unauthenticated access is restricted to explicit loopback preview. The gateway rejects requests before moderation plugins finish mounting, and bounds concurrent application requests (default 32).
+
+
+### Text proxy security profile
+
+The current `/v1/chat/completions` endpoint permits only an explicitly bounded text-message and single-choice profile. Unsupported content types, tool calls and arbitrary request fields are rejected. Upstream output is reconstructed from reviewed text and limited structured metadata. SSE inspection is sequential and backpressured, with an 8 MiB aggregate limit, 256 KiB event limit and 8192 data-event limit. A terminal marker is required; failures must not masquerade as normal completion. Gateway authorization credentials are never forwarded upstream; legacy `forwardAuthHeader` is normalized off. Multimodal inspection remains a separate capability requiring coverage validation.

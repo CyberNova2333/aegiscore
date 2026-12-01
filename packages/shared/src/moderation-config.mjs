@@ -237,7 +237,8 @@ export function validateModerationConfig(raw = {}, { blockedOrigins = [] } = {})
     ),
     allowLoopbackHttp: proxyAllowLoopback,
     allowPrivateNetwork: proxyAllowPrivate,
-    forwardAuthHeader: rawProxy.forwardAuthHeader === true,
+    // Never reuse gateway credentials as upstream credentials.
+    forwardAuthHeader: false,
     timeoutMs: clampInt(rawProxy.timeoutMs, 1_000, 300_000, DEFAULT_MODERATION_CONFIG.upstreamProxy.timeoutMs),
     escalateAction,
   });
