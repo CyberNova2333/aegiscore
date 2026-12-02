@@ -126,16 +126,29 @@ export const DEFAULT_MODERATION_CONFIG = Object.freeze({
   exemptRoutes: Object.freeze(['/health', '/v1/status']),
 });
 
+function isBlankNumericInput(val) {
+  return val === null || val === undefined || val === '' || typeof val === 'boolean' || (typeof val === 'string' && val.trim() === '');
+}
+
 function clampInt(val, min, max, fallback) {
+  if (isBlankNumericInput(val)) return fallback;
   const num = Number(val);
   if (!Number.isFinite(num)) return fallback;
   return Math.max(min, Math.min(max, Math.trunc(num)));
 }
 
 function clampProb(val, fallback) {
+  if (isBlankNumericInput(val)) return fallback;
   const num = Number(val);
   if (!Number.isFinite(num) || num < 0 || num > 1) return fallback;
   return num;
+}
+
+function clampFloat(val, min, max, fallback) {
+  if (isBlankNumericInput(val)) return fallback;
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, num));
 }
 
 function normalizeEndpoint(raw, opts, label) {
@@ -213,7 +226,7 @@ export function validateModerationConfig(raw = {}, { blockedOrigins = [] } = {})
     endpoint: normalizeEndpoint(canaryRawEndpoint, { allowLoopbackHttp: true, allowPrivateNetwork: canaryAllowPrivate, blockedOrigins }, 'canary.endpoint'),
     model: typeof rawCanary.model === 'string' && rawCanary.model.trim() ? rawCanary.model.trim().slice(0, 128) : DEFAULT_MODERATION_CONFIG.canary.model,
     maxTokens: clampInt(rawCanary.maxTokens, 16, 256, DEFAULT_MODERATION_CONFIG.canary.maxTokens),
-    temperature: Math.max(0, Math.min(0.5, Number.isFinite(Number(rawCanary.temperature)) ? Number(rawCanary.temperature) : DEFAULT_MODERATION_CONFIG.canary.temperature)),
+    temperature: clampFloat(rawCanary.temperature, 0, 0.5, DEFAULT_MODERATION_CONFIG.canary.temperature),
     shadowMode: rawCanary.shadowMode !== undefined ? Boolean(rawCanary.shadowMode) : DEFAULT_MODERATION_CONFIG.canary.shadowMode,
     escalateOnInduced: rawCanary.escalateOnInduced !== false,
     onCanaryUnavailable,
@@ -250,11 +263,15 @@ export function validateModerationConfig(raw = {}, { blockedOrigins = [] } = {})
     throw new Error('thresholds.grayZoneLow cannot exceed thresholds.grayZoneHigh.');
   }
 
-  const rawFallback = raw.fallback && typeof raw.fallback === 'object' ? raw.fallback : {};
-  const rawChain = Array.isArray(rawFallback.chain) ? rawFallback.chain : preset.fallbackChain;
+  if (raw.fallback !== undefined && raw.fallback !== null && (!raw.fallback || typeof raw.fallback !== 'object' || Array.isArray(raw.fallback))) {
+    throw new TypeError('fallback must be an object.');
+  }
+  const rawFallback = raw.fallback ?? {};
+  if (rawFallback.chain !== undefined && rawFallback.chain !== null && !Array.isArray(rawFallback.chain)) throw new TypeError('fallback.chain must be an array.');
+  const rawChain = rawFallback.chain ?? preset.fallbackChain;
   const fallbackChain = [];
   for (const item of rawChain) {
-    if (!['local-guard', 'canary', 'cloud'].includes(item)) {
+    if (!['local-guard', 'cloud'].includes(item)) {
       throw new Error(`Invalid fallback chain target: ${String(item)}`);
     }
     if (!fallbackChain.includes(item)) fallbackChain.push(item);
@@ -262,6 +279,9 @@ export function validateModerationConfig(raw = {}, { blockedOrigins = [] } = {})
   const onAllFailedInput = rawFallback.onAllFailedInput ?? preset.onAllFailedInput;
   if (!['escalate', 'block'].includes(onAllFailedInput)) {
     throw new Error(`Invalid fallback.onAllFailedInput: ${String(onAllFailedInput)}`);
+  }
+  if (policyProfile === 'strict' && onAllFailedInput !== 'block') {
+    throw new Error('Strict policyProfile requires block for input fallback.');
   }
   const onAllFailedOutput = rawFallback.onAllFailedOutput ?? preset.onAllFailedOutput;
   if (!['block', 'warn-experimental'].includes(onAllFailedOutput)) {

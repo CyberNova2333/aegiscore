@@ -28,8 +28,8 @@ export function assertValidPluginSecretValue(value) {
   if (typeof value !== 'string' || value.length === 0) {
     throw new TypeError('Plugin secret value must be a non-empty string.');
   }
-  if (!value.isWellFormed() || value.includes('\0')) {
-    throw new TypeError('Plugin secret value must be well-formed Unicode without null bytes.');
+  if (!value.isWellFormed() || /[\0\r\n]/.test(value)) {
+    throw new TypeError('Plugin secret value must be well-formed Unicode without null bytes or CR/LF line breaks.');
   }
   const encoder = new TextEncoder();
   if (encoder.encode(value).byteLength > MAX_PLUGIN_SECRET_VALUE_BYTES) {

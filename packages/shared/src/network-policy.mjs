@@ -109,7 +109,7 @@ export function classifyIpLiteral(hostname) {
   if (allZeroPrefix && (h[5] === 0xffff || h[5] === 0)) {
     return classifyIpv4Octets([h[6] >> 8, h[6] & 0xff, h[7] >> 8, h[7] & 0xff]);
   }
-  if (h[0] === 0x0064 && h[1] === 0xff9b && ((h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) || h[2] === 1)) {
+  if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
     return classifyIpv4Octets([h[6] >> 8, h[6] & 0xff, h[7] >> 8, h[7] & 0xff]);
   }
   if (h[0] === 0x2002) {
@@ -120,7 +120,10 @@ export function classifyIpLiteral(hostname) {
     || (h[0] & 0xffc0) === 0xfec0
     || (h[0] & 0xff00) === 0xff00
     || (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0)
+    || (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 1)
     || (h[0] === 0x2001 && h[1] === 0x0db8)
+    || (h[0] === 0x2001 && h[1] === 0)
+    || (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0)
   ) {
     return 'blocked';
   }
@@ -130,11 +133,86 @@ export function classifyIpLiteral(hostname) {
   return 'public';
 }
 
+function unwrapMappedIpv4Host(rawHost) {
+  const bare = String(rawHost || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!bare) return '';
+  if (!bare.includes(':')) return bare;
+  const h = parseIpv6Hextets(bare);
+  if (!h) return bare;
+  const allZero5 = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
+  if (allZero5 && h[5] === 0 && h[6] === 0 && h[7] === 1) return '::1';
+  if (allZero5 && (h[5] === 0xffff || (h[5] === 0 && !(h[6] === 0 && h[7] === 0)))) {
+    return `${h[6] >> 8}.${h[6] & 0xff}.${h[7] >> 8}.${h[7] & 0xff}`;
+  }
+  return bare;
+}
+
+function canonicalComparableHost(rawHost) {
+  const unwrapped = unwrapMappedIpv4Host(rawHost);
+  if (!unwrapped || !unwrapped.includes(':')) return unwrapped;
+  const h = parseIpv6Hextets(unwrapped);
+  if (!h) return unwrapped;
+  return h.map(v => v.toString(16)).join(':');
+}
+
+function effectivePort(protocol, port) {
+  if (port !== undefined && port !== null && String(port).trim() !== '') {
+    const num = Number(port);
+    if (Number.isInteger(num) && num > 0 && num <= 65535) return num;
+    return null;
+  }
+  if (protocol === 'https:') return 443;
+  if (protocol === 'http:') return 80;
+  return null;
+}
+
+function isLoopbackHostOrLiteral(host) {
+  return isLoopbackHost(host) || classifyIpLiteral(host) === 'loopback';
+}
+
+function isWildcardBindHost(comparableHost) {
+  return comparableHost === '0.0.0.0' || comparableHost === '0:0:0:0:0:0:0:0';
+}
+
 export function canonicalOriginKey(parsed) {
-  const host = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  const proto = String(parsed.protocol || '').toLowerCase();
+  const host = unwrapMappedIpv4Host(parsed.hostname);
   const formattedHost = host.includes(':') ? `[${host}]` : host;
-  const port = parsed.port ? `:${parsed.port}` : '';
-  return `${parsed.protocol.toLowerCase()}//${formattedHost}${port}`;
+  const rawPort = parsed.port ? String(parsed.port) : '';
+  const isDefaultPort = (proto === 'https:' && rawPort === '443') || (proto === 'http:' && rawPort === '80');
+  const port = rawPort && !isDefaultPort ? `:${rawPort}` : '';
+  return `${proto}//${formattedHost}${port}`;
+}
+
+export function isBlockedResolvedTarget({ protocol, address, port, blockedOrigins = [] } = {}) {
+  if (!Array.isArray(blockedOrigins) || blockedOrigins.length === 0) return false;
+  const rawProto = String(protocol || '').trim().toLowerCase();
+  const targetProto = rawProto && !rawProto.endsWith(':') ? `${rawProto}:` : rawProto;
+  if (!targetProto) return false;
+  const targetPort = effectivePort(targetProto, port);
+  if (targetPort === null) return false;
+  const targetHost = canonicalComparableHost(address);
+  if (!targetHost) return false;
+  const targetIsLoopback = isLoopbackHostOrLiteral(address);
+
+  for (const item of blockedOrigins) {
+    if (typeof item !== 'string' || !item.trim()) continue;
+    let parsed;
+    try {
+      parsed = new URL(item.trim());
+    } catch {
+      continue;
+    }
+    const blockedProto = parsed.protocol.toLowerCase();
+    if (blockedProto !== targetProto) continue;
+    const blockedPort = effectivePort(blockedProto, parsed.port);
+    if (blockedPort === null || blockedPort !== targetPort) continue;
+    const blockedHost = canonicalComparableHost(parsed.hostname);
+    if (!blockedHost) continue;
+    if (targetHost === blockedHost) return true;
+    if (targetIsLoopback && (isLoopbackHostOrLiteral(parsed.hostname) || isWildcardBindHost(blockedHost))) return true;
+  }
+  return false;
 }
 
 export function assertValidHostname(rawHostname, label = 'integration') {
@@ -193,7 +271,10 @@ export function assertSafeIntegrationOrigin(
 
   const bareHost = assertValidHostname(parsed.hostname, label);
   const blockedSet = normalizeOriginList(blockedOrigins);
-  if (blockedSet.has(canonicalOriginKey(parsed))) {
+  if (
+    blockedSet.has(canonicalOriginKey(parsed))
+    || isBlockedResolvedTarget({ protocol: parsed.protocol, address: bareHost, port: parsed.port, blockedOrigins })
+  ) {
     throw new Error(`${label} origin is in the blockedOrigins exclusion list.`);
   }
 
@@ -262,7 +343,10 @@ export function assertSafeTargetUrl(urlStr, { allowLoopbackHttp = false, allowPr
   }
   const bareHost = assertValidHostname(parsed.hostname, 'request');
   const blockedSet = normalizeOriginList(blockedOrigins);
-  if (blockedSet.has(canonicalOriginKey(parsed))) {
+  if (
+    blockedSet.has(canonicalOriginKey(parsed))
+    || isBlockedResolvedTarget({ protocol: proto, address: bareHost, port: parsed.port, blockedOrigins })
+  ) {
     throw unsafeTargetUrlError('Target origin is in the blockedOrigins exclusion list.');
   }
   const loopback = isLoopbackHost(bareHost);
@@ -270,7 +354,7 @@ export function assertSafeTargetUrl(urlStr, { allowLoopbackHttp = false, allowPr
   if (cls === 'blocked') {
     throw unsafeTargetUrlError('Target IP address is blocked by network boundary policy.');
   }
-  if (cls === 'loopback' && !allowLoopbackHttp && !allowPrivateNetwork) {
+  if ((loopback || cls === 'loopback') && !allowLoopbackHttp && !allowPrivateNetwork) {
     throw unsafeTargetUrlError('Target IP address is blocked by network boundary policy.');
   }
   if (cls === 'private' && !allowPrivateNetwork) {
@@ -283,5 +367,5 @@ export function assertSafeTargetUrl(urlStr, { allowLoopbackHttp = false, allowPr
       throw unsafeTargetUrlError('Upstream plaintext http:// is permitted only for loopback or explicitly authorized private network targets.');
     }
   }
-  return { parsed, bareHost, ipClass: cls, isLoopback: loopback, isHttps: proto === 'https:' };
+  return { parsed, bareHost, ipClass: cls, isLoopback: loopback || cls === 'loopback', isHttps: proto === 'https:' };
 }

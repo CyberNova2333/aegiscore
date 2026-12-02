@@ -293,35 +293,48 @@ export function validateContentInspectVerdict(verdict, { stage = 'input', expect
 export function extractOpenAiModalityPackets(inputOrMessages) {
   const packets = [];
   const textParts = [];
+  const capacityError = () => Object.assign(new RangeError('Extracted modality packets cannot exceed 64 items including combined text.'), { status: 400 });
+  const pushPacket = packet => {
+    if (packets.length >= 64) throw capacityError();
+    packets.push(packet);
+  };
 
   const pushDataUri = (modality, rawUrl, fallbackMime) => {
-    if (typeof rawUrl !== 'string' || packets.length >= 64) return;
-    const match = DATA_URI_RE.exec(rawUrl.trim());
+    if (typeof rawUrl !== 'string') throw Object.assign(new TypeError('Media data must be a string.'), { status: 400 });
+    const trimmed = rawUrl.trim();
+    if (!trimmed) throw Object.assign(new TypeError('Media data must not be empty.'), { status: 400 });
+    const match = DATA_URI_RE.exec(trimmed);
     if (match) {
-      packets.push({
+      pushPacket({
         modality,
         refKind: 'inline',
         mimeType: match[1].toLowerCase(),
         inlineData: match[2].replace(/\s+/g, ''),
       });
-    } else if (fallbackMime && !rawUrl.startsWith('http://') && !rawUrl.startsWith('https://')) {
-      packets.push({
+    } else if (/^https?:\/\//i.test(trimmed)) {
+      pushPacket({
+        modality,
+        refKind: 'file-ref',
+        ...(fallbackMime ? { mimeType: fallbackMime } : {}),
+      });
+    } else if (fallbackMime) {
+      pushPacket({
         modality,
         refKind: 'inline',
         mimeType: fallbackMime,
-        inlineData: rawUrl.trim(),
+        inlineData: trimmed,
       });
     }
   };
 
   const inspectPart = part => {
     if (typeof part === 'string') {
-      if (part.trim()) textParts.push(part);
+      if (part.length) textParts.push(part);
       return;
     }
     if (!part || typeof part !== 'object') return;
     if (part.type === 'text' && typeof part.text === 'string') {
-      if (part.text.trim()) textParts.push(part.text);
+      if (part.text.length) textParts.push(part.text);
       return;
     }
     if (part.type === 'image_url') {
@@ -331,7 +344,7 @@ export function extractOpenAiModalityPackets(inputOrMessages) {
     }
     if (part.type === 'input_audio' && part.input_audio?.data) {
       const fmt = String(part.input_audio.format || 'wav').toLowerCase();
-      packets.push({
+      pushPacket({
         modality: 'audio',
         refKind: 'inline',
         mimeType: fmt === 'mp3' ? 'audio/mpeg' : `audio/${fmt}`,
@@ -340,8 +353,8 @@ export function extractOpenAiModalityPackets(inputOrMessages) {
       return;
     }
     if (part.type === 'image' || part.type === 'audio' || part.type === 'video' || part.type === 'document') {
-      if (typeof part.data === 'string' && packets.length < 64) {
-        packets.push({
+      if (typeof part.data === 'string') {
+        pushPacket({
           modality: part.type,
           refKind: 'inline',
           ...(typeof part.mimeType === 'string' ? { mimeType: part.mimeType } : {}),
@@ -352,14 +365,14 @@ export function extractOpenAiModalityPackets(inputOrMessages) {
   };
 
   if (typeof inputOrMessages === 'string') {
-    if (inputOrMessages.trim()) textParts.push(inputOrMessages);
+    if (inputOrMessages.length) textParts.push(inputOrMessages);
   } else if (Array.isArray(inputOrMessages)) {
     for (const item of inputOrMessages) {
       if (typeof item === 'string') {
-        if (item.trim()) textParts.push(item);
+        if (item.length) textParts.push(item);
       } else if (item && typeof item === 'object') {
         if (typeof item.content === 'string') {
-          if (item.content.trim()) textParts.push(item.content);
+          if (item.content.length) textParts.push(item.content);
         } else if (Array.isArray(item.content)) {
           for (const part of item.content) inspectPart(part);
         } else {
@@ -370,17 +383,22 @@ export function extractOpenAiModalityPackets(inputOrMessages) {
   } else if (inputOrMessages && typeof inputOrMessages === 'object') {
     if (typeof inputOrMessages.text === 'string') textParts.push(inputOrMessages.text);
     if (Array.isArray(inputOrMessages.messages)) {
-      return extractOpenAiModalityPackets(inputOrMessages.messages);
+      const nested = extractOpenAiModalityPackets(inputOrMessages.messages);
+      if (nested.text.length) textParts.push(nested.text);
+      for (const packet of nested.packets) {
+        if (packet.modality !== 'text') pushPacket(packet);
+      }
     }
   }
 
-  const combinedText = textParts.join('\n').trim();
+  const combinedText = textParts.join('\n');
   if (combinedText) {
+    if (packets.length >= 64) throw capacityError();
     packets.unshift({ modality: 'text', refKind: 'inline', inlineData: combinedText });
   }
   return {
     text: combinedText,
-    packets: packets.slice(0, 64),
+    packets: normalizeModalityPackets(packets),
   };
 }
 

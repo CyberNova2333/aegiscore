@@ -19,10 +19,11 @@
     "./moderation-config": "./src/moderation-config.mjs",
     "./fence-config": "./src/fence-config.mjs",
     "./conversation": "./src/conversation.mjs",
-    "./alert-config": "./src/alert-config.mjs"
+    "./alert-config": "./src/alert-config.mjs",
+    "./stream-events": "./src/stream-events.mjs"
   },
   "scripts": {
-    "check": "node --check src/index.mjs && node --check src/contracts.mjs && node --check src/rpm.mjs && node --check src/deadline.mjs && node --check src/slots.mjs && node --check src/guard-types.mjs && node --check src/panel-schema.mjs && node --check src/content-guard.mjs && node --check src/network-policy.mjs && node --check src/plugin-secrets.mjs && node --check src/moderation-config.mjs && node --check src/fence-config.mjs && node --check src/conversation.mjs && node --check src/alert-config.mjs",
+    "check": "node --check src/index.mjs && node --check src/contracts.mjs && node --check src/rpm.mjs && node --check src/deadline.mjs && node --check src/slots.mjs && node --check src/guard-types.mjs && node --check src/panel-schema.mjs && node --check src/content-guard.mjs && node --check src/network-policy.mjs && node --check src/plugin-secrets.mjs && node --check src/moderation-config.mjs && node --check src/fence-config.mjs && node --check src/conversation.mjs && node --check src/alert-config.mjs && node --check src/stream-events.mjs",
     "test": "node --test test/*.test.mjs"
   }
 }

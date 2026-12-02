@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+export { OrderedStreamEvents } from './stream-events.mjs';
+
 export {
   CONTRACT_SCHEMA_VERSION,
   CONTRACT_KINDS,
@@ -73,6 +75,7 @@ export {
   isLoopbackHost,
   classifyIpLiteral,
   canonicalOriginKey,
+  isBlockedResolvedTarget,
   assertValidHostname,
   normalizeOriginList,
   unsafeTargetUrlError,
@@ -107,6 +110,7 @@ export {
   FENCE_CONFIG_VERSION,
   FENCE_OUTPUT_ACTIONS,
   DEFAULT_FENCE_CONFIG,
+  assertSafeRegexPattern,
   validateFenceConfig,
 } from './fence-config.mjs';
 export {

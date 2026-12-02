@@ -6,12 +6,16 @@ import {
   MechanismSlot,
   applyOutputRedaction,
   assertSafeEndpointUrl,
+  assertSafeTargetUrl,
+  assertValidPluginSecretValue,
   buildContentInspectRequest,
   canonicalJson,
+  canonicalOriginKey,
   classifyIpLiteral,
   createFrozenRpm,
   extractConversationFromHeaders,
   extractOpenAiModalityPackets,
+  isBlockedResolvedTarget,
   isRpmShape,
   matchTargetedChannelRules,
   matchTargetedConversationRules,
@@ -21,6 +25,7 @@ import {
   validateConsolePanelDecl,
   validateContentInspectVerdict,
   validateContractDecl,
+  assertSafeRegexPattern,
   validateFenceConfig,
   validateModerationConfig,
   withDeadline,
@@ -201,4 +206,379 @@ test('shared: alert-config validates targeted rules, time windows, SSRF targets,
   assert.throws(() => validateAlertConfig({
     globalRule: { targetIds: ['nonexistent'] },
   }), /Unknown alert target ID/);
+});
+
+test('shared: fence-config ReDoS precheck rejects catastrophic regexes and allows safe patterns', () => {
+  const unsafe = [
+    '(a+)+',
+    '(a*)*',
+    '(a|aa)+',
+    '(\\w|\\d)+',
+    '(a?a)+',
+    '.*.*foo',
+    '([a-z]+)\\1',
+    'a{1,50000}',
+    '(?:unclosed',
+    '[z-a]',
+    '^+',
+  ];
+  for (const pat of unsafe) {
+    assert.throws(() => assertSafeRegexPattern(pat, 'test'), `Expected unsafe pattern rejected: ${pat}`);
+    assert.throws(() => validateFenceConfig({ forbiddenPatterns: [pat] }));
+    assert.throws(() => validateFenceConfig({ allowlistPatterns: [pat] }));
+    assert.throws(() => validateFenceConfig({ redactPatterns: [{ pattern: pat, replacement: '[X]' }] }));
+  }
+
+  const safe = [
+    '^safe-[0-9]+$',
+    '(?:\\d[ -]?){13,19}',
+    '(?:foo|bar)+',
+    'sk-(?:proj-|live-)?[A-Za-z0-9_-]{20,}',
+    '(?<!\\d)1[3-9]\\d{9}(?!\\d)',
+    '(?P<tok>abc)',
+    '\\w+\\s+\\w+',
+    '\\d+\\D+',
+  ];
+  for (const pat of safe) {
+    assert.equal(assertSafeRegexPattern(pat, 'test'), pat);
+  }
+  const cfg = validateFenceConfig({
+    forbiddenPatterns: safe,
+    allowlistPatterns: ['^safe-[0-9]+$'],
+    redactPatterns: [{ pattern: '(?:\\d[ -]?){13,19}', replacement: '[CARD]' }],
+  });
+  assert.equal(cfg.forbiddenPatterns.length, safe.length);
+  assert.equal(cfg.redactPatterns.length, 1);
+});
+
+test('shared: SSRF policy closes https://localhost, SIIT/Teredo, IPv4-mapped canonicalization, and isBlockedResolvedTarget', () => {
+  assert.throws(() => assertSafeTargetUrl('https://localhost:8443/secret'), /network boundary/);
+  assert.ok(assertSafeTargetUrl('https://localhost:8443/secret', { allowLoopbackHttp: true }).isLoopback);
+
+  assert.equal(classifyIpLiteral('::ffff:0:127.0.0.1'), 'blocked');
+  assert.equal(classifyIpLiteral('::ffff:0:169.254.169.254'), 'blocked');
+  assert.equal(classifyIpLiteral('::ffff:0:8.8.8.8'), 'blocked');
+  assert.equal(classifyIpLiteral('2001:0::1'), 'blocked');
+  assert.equal(classifyIpLiteral('2001::169.254.169.254'), 'blocked');
+
+  assert.equal(canonicalOriginKey(new URL('http://[::ffff:127.0.0.1]:18800/v1')), 'http://127.0.0.1:18800');
+  assert.equal(canonicalOriginKey(new URL('http://[0:0:0:0:0:0:0:1]:18800/v1')), 'http://[::1]:18800');
+
+  const blocked = ['http://127.0.0.1:18800', 'https://console.internal'];
+  assert.equal(isBlockedResolvedTarget({ protocol: 'http:', address: 'localhost', port: 18800, blockedOrigins: blocked }), true);
+  assert.equal(isBlockedResolvedTarget({ protocol: 'http:', address: '127.0.0.1', port: 18800, blockedOrigins: blocked }), true);
+  assert.equal(isBlockedResolvedTarget({ protocol: 'http:', address: '127.0.1.9', port: 18800, blockedOrigins: blocked }), true);
+  assert.equal(isBlockedResolvedTarget({ protocol: 'http:', address: '::1', port: 18800, blockedOrigins: blocked }), true);
+  assert.equal(isBlockedResolvedTarget({ protocol: 'http:', address: '::ffff:127.0.0.1', port: 18800, blockedOrigins: blocked }), true);
+  assert.equal(isBlockedResolvedTarget({ protocol: 'http:', address: '127.0.0.1', port: 11434, blockedOrigins: blocked }), false);
+  assert.equal(isBlockedResolvedTarget({ protocol: 'https:', address: '127.0.0.1', port: 18800, blockedOrigins: blocked }), false);
+  assert.equal(isBlockedResolvedTarget({ protocol: 'https:', address: 'console.internal', port: '', blockedOrigins: blocked }), true);
+  assert.equal(isBlockedResolvedTarget({ protocol: 'https:', address: 'console.internal', port: 443, blockedOrigins: blocked }), true);
+  assert.equal(isBlockedResolvedTarget({ protocol: 'https:', address: 'console.internal', port: 8443, blockedOrigins: blocked }), false);
+
+  // Wildcard bind origins (0.0.0.0 / ::) match loopback resolved targets on same protocol + port
+  const wildcardBlocked = ['http://0.0.0.0:18800', 'http://[::]:18897'];
+  assert.equal(isBlockedResolvedTarget({ protocol: 'http:', address: '127.0.0.1', port: 18800, blockedOrigins: wildcardBlocked }), true);
+  assert.equal(isBlockedResolvedTarget({ protocol: 'http:', address: '127.0.2.3', port: 18800, blockedOrigins: wildcardBlocked }), true);
+  assert.equal(isBlockedResolvedTarget({ protocol: 'http:', address: '::1', port: 18800, blockedOrigins: wildcardBlocked }), true);
+  assert.equal(isBlockedResolvedTarget({ protocol: 'http:', address: '::ffff:127.0.0.1', port: 18800, blockedOrigins: wildcardBlocked }), true);
+  assert.equal(isBlockedResolvedTarget({ protocol: 'http:', address: 'localhost', port: 18897, blockedOrigins: wildcardBlocked }), true);
+  assert.equal(isBlockedResolvedTarget({ protocol: 'http:', address: '127.0.0.1', port: 18897, blockedOrigins: wildcardBlocked }), true);
+  assert.equal(isBlockedResolvedTarget({ protocol: 'http:', address: '127.0.0.1', port: 11434, blockedOrigins: wildcardBlocked }), false);
+  assert.equal(isBlockedResolvedTarget({ protocol: 'http:', address: '8.8.8.8', port: 18800, blockedOrigins: wildcardBlocked }), false);
+
+  assert.throws(
+    () => assertSafeTargetUrl('http://localhost:18800/v1', { allowLoopbackHttp: true, blockedOrigins: blocked }),
+    /blockedOrigins/,
+  );
+  assert.throws(
+    () => assertSafeTargetUrl('http://[::ffff:127.0.0.1]:18800/v1', { allowLoopbackHttp: true, blockedOrigins: blocked }),
+    /blockedOrigins/,
+  );
+  assert.throws(
+    () => assertSafeEndpointUrl('http://localhost:18800/v1', { allowLoopbackHttp: true, blockedOrigins: blocked }),
+    /blockedOrigins/,
+  );
+});
+
+test('shared: plugin secret CR/LF rejection, null numeric defaults, and http(s) image URL fail-closed packet', () => {
+  assert.equal(assertValidPluginSecretValue('sk-valid-secret-123'), 'sk-valid-secret-123');
+  assert.throws(() => assertValidPluginSecretValue('bad\r\nX-Injected: 1'), TypeError);
+  assert.throws(() => assertValidPluginSecretValue('bad\nline'), TypeError);
+  assert.throws(() => assertValidPluginSecretValue('bad\rline'), TypeError);
+  assert.throws(() => assertValidPluginSecretValue('bad\0null'), TypeError);
+
+  const modNulls = validateModerationConfig({
+    localGuard: { timeoutMs: null },
+    canary: { maxTokens: '', temperature: null },
+    thresholds: { grayZoneLow: '', grayZoneHigh: null },
+    streaming: { overlapChars: null, holdbackChars: '' },
+  });
+  assert.equal(modNulls.localGuard.timeoutMs, 8_000);
+  assert.equal(modNulls.canary.maxTokens, 96);
+  assert.equal(modNulls.canary.temperature, 0.1);
+  assert.equal(modNulls.thresholds.grayZoneLow, 0.25);
+  assert.equal(modNulls.thresholds.grayZoneHigh, 0.8);
+  assert.equal(modNulls.streaming.overlapChars, 128);
+  assert.equal(modNulls.streaming.holdbackChars, 160);
+
+  const modZero = validateModerationConfig({
+    canary: { temperature: 0 },
+    thresholds: { grayZoneLow: 0, grayZoneHigh: 0.5 },
+  });
+  assert.equal(modZero.canary.temperature, 0);
+  assert.equal(modZero.thresholds.grayZoneLow, 0);
+
+  const fenceNull = validateFenceConfig({ maxPayloadChars: null });
+  assert.equal(fenceNull.maxPayloadChars, 256 * 1024);
+  const fenceBlank = validateFenceConfig({ maxPayloadChars: '' });
+  assert.equal(fenceBlank.maxPayloadChars, 256 * 1024);
+
+  const remoteImg = extractOpenAiModalityPackets([
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Look at this remote image' },
+        { type: 'image_url', image_url: { url: 'https://example.com/pic.png' } },
+        { type: 'image_url', image_url: { url: 'http://example.com/pic2.jpg' } },
+      ],
+    },
+  ]);
+  assert.equal(remoteImg.packets.length, 3);
+  assert.deepEqual(remoteImg.packets[1], { modality: 'image', refKind: 'file-ref', mimeType: 'image/png' });
+  assert.deepEqual(remoteImg.packets[2], { modality: 'image', refKind: 'file-ref', mimeType: 'image/png' });
+});
+
+test('shared: fence-config ReDoS analyzer blocks all bypass classes, aligns Python re, and allows Chinese/Unicode', () => {
+  const rejected = [
+    '(?x)#[\\n(a+)+#\\n]$',
+    '(?x)a + a + $',
+    '(?x)(a+) +$',
+    '(?x:a+)',
+    '((a|a)b)+$',
+    '(a|b(c|c))+$',
+    '((a|)a)+$',
+    '([^你]|好)+$',
+    '([^\\u4e00-\\u9fff]|あ)+$',
+    '([^\\u4e00-\\u9fff]|[\\u3000-\\u5000])+$',
+    '([^Σ]|β)+$',
+    'σ+ς+x',
+    'σ+ς+σ+ς+σ+ς+x',
+    'β+ϐ+x',
+    'µ+μ+X',
+    '(µa|μa)+$',
+    'ε+ϵ+x',
+    'θ+ϑ+x',
+    'κ+ϰ+x',
+    'π+ϖ+x',
+    'ρ+ϱ+x',
+    'φ+ϕ+x',
+    'a+' + 'a?'.repeat(15) + 'X',
+    'a?'.repeat(16) + 'a+X',
+    '(?:a|aa)'.repeat(11) + 'a?'.repeat(16) + 'x',
+    '(?:[ab]|a[ab])'.repeat(11) + '[ab]?'.repeat(16) + 'x',
+    'a{1,2}'.repeat(16) + 'X',
+    '.*a.*a.*a.*a.*a.*X',
+    'a+aa+aa+aa+aa+aa+$',
+    'a{1,50}a{1,50}',
+    'a{0,50}a{0,50}',
+    'a{1,65}',
+    '((?=a+.)a)+$',
+    '((?=a+a)a)+X',
+    's+ſ+x',
+    'k+K+x',
+    'i+ı+x',
+    '(\\s|\\u0085)+$',
+    '(?L)foo',
+    '(?au)foo',
+    '(?a)(?u)foo',
+    'foo(?i)bar',
+    '(?-i)foo',
+    '(?<=a+)b',
+    '(?P<a>x)(?P<a>y)',
+    '\\cA',
+    '[\\d-z]',
+    '[\\😀-\\uDF00]',
+    '(?-i:([^a]|A))+X',
+    '(?a)(\\W|一一)+X',
+    '(?a:(\\W|一一))+X',
+    '(?a)(\\D|٠٠)+X',
+    '(?a:(\\D|٠٠))+X',
+    '(?a)(\\S|\\u3000\\u3000)+X',
+    '(?a:(\\S|\\u3000\\u3000))+X',
+    '(?a:([^k]|K))+X',
+    '(?a)([^k]|K)+X',
+    '(?-i:[^a])+A+X',
+    '(?a:k)+K+X',
+    '(?a)(\\S|\\x1c\\x1c)+X',
+    '(?-i:[^a-z])+A+X',
+    '(?-i:[^a-z])+a+',
+    'a+(?=a+b)c',
+    'a+(?=a+(?=a+(?=a+(?=a+(?=a+b)))))c',
+    '(?=a+(?=a+b))c',
+    '(?=a+b)a+c',
+    '(?=a+b)(?=a+c)',
+    'a+(?!foo)a+c',
+    'a+(?!a+b)c',
+    'a+(?=b*a+b)c',
+    'a+(?=a?)(?=a?)(?=a?)b',
+  ];
+  for (const pat of rejected) {
+    assert.throws(() => assertSafeRegexPattern(pat, 'test'), `Expected rejected pattern: ${pat}`);
+  }
+
+  const allowed = [
+    '(?:密码|密钥)+',
+    '你+好+',
+    '([^\\u4e00-\\u9fff]|你)+$',
+    '([^Σ]|σ)+$',
+    'a+ba+',
+    '\\w+\\s+\\w+',
+    'ignore\\s+(?:all\\s+)?(?:previous|prior|above)',
+    '(\\d|²)+$',
+    '[\\😀-\\🙏]',
+    '(?i)foo',
+    '(?-i:foo)',
+    '(?-i:(?:a|A))+',
+    '(?a:\\w+\\s+\\w+)',
+    '(?a)\\d+\\D+',
+    '(?a)(?u:\\W|一一)+',
+    '(?-i:[^a-z])+(?-i:a+)',
+    '(?!foo)bar',
+    '(?=\\b)\\w+',
+    '(?<!\\d)1[3-9]\\d{9}(?!\\d)',
+    'a+(?!foo)b',
+    'a+(?=b)b+',
+    '(?#comment)foo',
+    'a{,5}',
+    '(?<=a|b)c',
+  ];
+  for (const pat of allowed) {
+    assert.equal(assertSafeRegexPattern(pat, 'test'), pat);
+  }
+});
+
+
+test('shared: Unicode simple casefold and exact complements preserve legal multilingual patterns', async () => {
+  // Evaluate the private set algebra only in this test; the public package API stays unchanged.
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(new URL('../src/fence-config.mjs', import.meta.url), 'utf8');
+  const probe = await import(`data:text/javascript;base64,${Buffer.from(source + '\nexport { CASEFOLD_GROUPS, charSetFromCodePoint, charSetFromRange, charSetComplement, charSetUnion, charSetIntersects, NON_WORD_SET, DIGIT_SET };').toString('base64')}`);
+  const contains = (set, cp) => cp < 128
+    ? (set.ascii & (1n << BigInt(cp))) !== 0n
+    : set.ranges.some(([lo, hi]) => lo <= cp && cp <= hi);
+  // Every generated equivalence member must reach every other member, including
+  // the 27 Greek lower-case/title-case pairs whose full uppercase expands.
+  for (const group of probe.CASEFOLD_GROUPS) {
+    for (const cp of group) {
+      const set = probe.charSetFromCodePoint(cp);
+      for (const other of group) assert.equal(contains(set, other), true, `${cp.toString(16)} -> ${other.toString(16)}`);
+    }
+  }
+  const greek = probe.charSetFromCodePoint(0x1f80);
+  assert.equal(contains(greek, 0x1f88), true);
+  const wide = probe.charSetFromRange(0x100, 0x400);
+  assert.equal(contains(wide, 0x2c65), true);
+  assert.equal(contains(probe.charSetComplement(wide), 0x2c65), false);
+  const wordExceptE = probe.charSetComplement(probe.charSetUnion(probe.NON_WORD_SET, probe.charSetFromCodePoint(0xe9)));
+  for (const cp of [0x5f, 0x3b2, 0x4f60, 0x661]) assert.equal(contains(wordExceptE, cp), true);
+  for (const cp of [0xe9, 0xc9, 0x20, 0x1f600]) assert.equal(contains(wordExceptE, cp), false);
+  assert.equal(probe.charSetIntersects(wordExceptE, probe.DIGIT_SET), true);
+
+  const legal = [
+    String.raw`ignore\s+(?:all\s+)?(?:previous|prior|above)`,
+    String.raw`\w+\s+\w+`, '(?:密码|密钥)+', '你+好+',
+    String.raw`[^\u4e00-\u9fff]+`, String.raw`[^\Wé]+`,
+    '😀'.repeat(256),
+  ];
+  for (const pattern of legal) assert.doesNotThrow(() => assertSafeRegexPattern(pattern));
+  assert.throws(() => assertSafeRegexPattern('😀'.repeat(257)), /256 character limit/);
+  // Validator-only regression probes: no rejected pattern is evaluated by re.
+  for (const pattern of [
+    'σ+ς+x', 'β+ϐ+x', 'µ+μ+X', '(µa|μa)+$',
+    String.raw`([^\u4e00-\u9fff]|あ)+$`,
+    'a+' + 'a?'.repeat(15) + 'X',
+    'a?'.repeat(16) + '(?:a|aa)'.repeat(10) + 'X',
+    '(?:[ab]|a[ab])'.repeat(11) + '[ab]?'.repeat(16) + 'x',
+  ]) assert.throws(() => assertSafeRegexPattern(pattern), /Unsafe/);
+});
+
+test('Ordered stream events retain owned snapshots, order, Unicode boundaries and bounded storage', async () => {
+  const { OrderedStreamEvents } = await import('@aegis-core/shared');
+  const events = new OrderedStreamEvents();
+  const input = { type: 'metadata', nested: { value: 1 } };
+  events.enqueue(input, 2, 4096);
+  input.nested.value = 2;
+  const released = events.release('abcd');
+  assert.deepEqual(released.map(c => c.type), ['text', 'metadata', 'text']);
+  assert.equal(released[1].nested.value, 1);
+  assert.equal(released.filter(c => c.type === 'text').map(c => c.text).join(''), 'abcd');
+  assert.equal(events.bytes, 0);
+  events.enqueue({ type: 'metadata' }, 4, 4096);
+  events.remap('a old z', 'a newword z');
+  const rewritten = events.release('a newword z', true);
+  assert.equal(rewritten.filter(c => c.type === 'text').map(c => c.text).join(''), 'a newword z');
+  assert.ok(rewritten.filter(c => c.type === 'text').every(c => c.redacted));
+  events.enqueue({ type: 'metadata' }, 1, 4096);
+  const unicode = events.release('😀中');
+  assert.ok(unicode.filter(c => c.type === 'text').every(c => c.text.isWellFormed()));
+  assert.equal(unicode.filter(c => c.type === 'text').map(c => c.text).join(''), '😀中');
+  assert.throws(() => events.enqueue({ type: 'metadata', value: 'a'.repeat(128) }, 0, 100), RangeError);
+  for (let i = 0; i < 64; i += 1) events.enqueue({ type: 'metadata' }, 0, 4096);
+  assert.throws(() => events.enqueue({ type: 'metadata' }, 0, 4096), RangeError);
+  events.clear();
+  assert.equal(events.size, 0);
+  assert.equal(events.bytes, 0);
+
+  // Subpath export and atomic replaceLast rollback on failure
+  const { OrderedStreamEvents: DirectOrderedStreamEvents } = await import('@aegis-core/shared/stream-events');
+  assert.equal(DirectOrderedStreamEvents, OrderedStreamEvents);
+  events.enqueue({ type: 'image', id: 1 }, 2, 128);
+  const bytesBefore = events.bytes;
+  assert.equal(events.size, 1);
+  assert.throws(() => events.replaceLast({ type: 'image', id: 2, pad: 'x'.repeat(256) }, 128), RangeError);
+  assert.equal(events.size, 1);
+  assert.equal(events.bytes, bytesBefore);
+  assert.throws(() => events.replaceLast(undefined, 128), TypeError);
+  assert.equal(events.size, 1);
+  assert.equal(events.bytes, bytesBefore);
+  const replaced = events.replaceLast({ type: 'image', id: 3 }, 128);
+  assert.deepEqual(replaced, { type: 'image', id: 3 });
+  const afterReplace = events.release('abcd');
+  assert.deepEqual(afterReplace, [
+    { type: 'text', text: 'ab' },
+    { type: 'image', id: 3 },
+    { type: 'text', text: 'cd' },
+  ]);
+  assert.equal(events.size, 0);
+  assert.equal(events.bytes, 0);
+});
+
+test('shared: RFC 8215 local NAT64 64:ff9b:1::/48 is unconditionally blocked while 64:ff9b::/96 unwraps IPv4', () => {
+  assert.equal(classifyIpLiteral('64:ff9b:1:7f00:1::1.2.3.4'), 'blocked');
+  assert.equal(classifyIpLiteral('64:ff9b:1::1.2.3.4'), 'blocked');
+  assert.equal(classifyIpLiteral('64:ff9b:1::8.8.8.8'), 'blocked');
+  assert.throws(() => assertSafeTargetUrl('https://[64:ff9b:1:7f00:1::1.2.3.4]/'), /blocked|private|loopback/i);
+  assert.throws(
+    () => assertSafeTargetUrl('https://[64:ff9b:1:7f00:1::1.2.3.4]/', { allowPrivate: true }),
+    /blocked|private|loopback/i,
+  );
+  assert.equal(classifyIpLiteral('64:ff9b::127.0.0.1'), 'loopback');
+  assert.equal(classifyIpLiteral('64:ff9b::8.8.8.8'), 'public');
+});
+
+test('shared: modality extraction and fallback validation keep accepted data complete', () => {
+  const image = { type: 'image', mimeType: 'image/png', data: 'AA==' };
+  assert.equal(extractOpenAiModalityPackets(Array.from({ length: 64 }, () => image)).packets.length, 64);
+  assert.throws(() => extractOpenAiModalityPackets(Array.from({ length: 65 }, () => image)), /64/);
+  assert.throws(() => extractOpenAiModalityPackets([{ role: 'user', content: ['caption', ...Array.from({ length: 64 }, () => image)] }]), /64/);
+  assert.equal(extractOpenAiModalityPackets([{ role: 'user', content: ['caption', ...Array.from({ length: 63 }, () => image)] }]).packets.length, 64);
+  const combined = extractOpenAiModalityPackets({ text: ' header ', messages: [{ role: 'user', content: ' body ' }] });
+  assert.equal(combined.text, ' header \n body ');
+  assert.equal(combined.packets[0].inlineData, combined.text);
+  assert.throws(() => validateModerationConfig({ fallback: { chain: ['canary'] } }), /fallback/);
+  assert.throws(() => validateModerationConfig({ fallback: { chain: 'cloud' } }), /array/);
+  assert.throws(() => validateModerationConfig({ policyProfile: 'strict', fallback: { onAllFailedInput: 'escalate' } }), /Strict/);
+  assert.equal(validateModerationConfig({ policyProfile: 'strict', fallback: null }).fallback.onAllFailedInput, 'block');
+  assert.deepEqual(validateModerationConfig({ fallback: { chain: null } }).fallback.chain, ['local-guard']);
 });
