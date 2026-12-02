@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Stateful streaming holdback and overlap window manager for content:stream@1 incremental moderation.
+import { OrderedStreamEvents } from '@aegis-core/shared';
 
 function safeUtf16Boundary(text, desiredIndex) {
   if (desiredIndex <= 0) return 0;
@@ -14,8 +15,18 @@ function safeOverlapSlice(text, maxChars) {
   if (text.length <= maxChars) return text;
   let start = text.length - maxChars;
   const code = text.charCodeAt(start);
-  if (code >= 0xdc00 && code <= 0xdfff && start + 1 < text.length) start += 1;
+  if (code >= 0xdc00 && code <= 0xdfff && start + 1 <= text.length) start += 1;
   return text.slice(start);
+}
+
+const VERDICT_SEVERITY = { allow: 0, escalate: 1, redact: 2, block: 3 };
+
+function pickHigherVerdict(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  const sa = VERDICT_SEVERITY[a.decision] ?? 0;
+  const sb = VERDICT_SEVERITY[b.decision] ?? 0;
+  return sb > sa ? b : a;
 }
 
 function extractTextFromChunk(rawChunk) {
@@ -46,14 +57,18 @@ export class StreamInspectSession {
   #overlapChars;
   #holdbackChars;
   #maxPendingBytes;
+  #inspectStepChars;
   #redactPolicy;
   #pendingText = '';
   #overlapTail = '';
+  #redactedSpans = [];
+  #pendingRedactedFlag = false;
+  #uninspectedChars = 0;
   #seq = 0;
   #aborted = false;
   #abortResult = null;
   #finalized = false;
-  #sawChunks = false;
+  #events = new OrderedStreamEvents();
 
   constructor({
     streamId = '',
@@ -63,6 +78,7 @@ export class StreamInspectSession {
     overlapChars = 128,
     holdbackChars = 160,
     maxPendingBytes = 256 * 1024,
+    inspectStepChars = 32,
     redactPolicy = 'mask-continue',
   } = {}) {
     this.#streamId = String(streamId || '');
@@ -70,19 +86,62 @@ export class StreamInspectSession {
     this.#route = String(route || 'default');
     this.#model = String(model || '');
     this.#overlapChars = Math.max(16, Math.trunc(Number(overlapChars) || 128));
-    this.#holdbackChars = Math.max(0, Math.trunc(Number(holdbackChars) || 160));
+    const parsedHoldback = (
+      holdbackChars === null
+      || holdbackChars === undefined
+      || holdbackChars === ''
+      || typeof holdbackChars === 'boolean'
+    )
+      ? NaN
+      : Number(holdbackChars);
+    this.#holdbackChars = Number.isFinite(parsedHoldback) ? Math.max(0, Math.trunc(parsedHoldback)) : 160;
     this.#maxPendingBytes = Math.max(4096, Math.trunc(Number(maxPendingBytes) || (256 * 1024)));
+    this.#inspectStepChars = Math.max(1, Math.trunc(Number(inspectStepChars) || 32));
     this.#redactPolicy = redactPolicy === 'strict-block' ? 'strict-block' : 'mask-continue';
   }
 
   get isAborted() { return this.#aborted; }
   get isFinalized() { return this.#finalized; }
 
+  #recordRedactedSpan(start, end) {
+    if (end <= start) return;
+    const last = this.#redactedSpans[this.#redactedSpans.length - 1];
+    if (last && last[1] >= start) {
+      last[1] = Math.max(last[1], end);
+    } else {
+      this.#redactedSpans.push([start, end]);
+    }
+  }
+
+  #consumeRedactedPrefix(cut) {
+    const hadRedacted = this.#pendingRedactedFlag || this.#redactedSpans.some(([s, e]) => s < cut && e > 0);
+    this.#pendingRedactedFlag = false;
+    const next = [];
+    for (const [s, e] of this.#redactedSpans) {
+      const ns = Math.max(0, s - cut);
+      const ne = e - cut;
+      if (ne > 0) next.push([ns, ne]);
+    }
+    this.#redactedSpans = next;
+    return hadRedacted;
+  }
+
+  #consumeAllRedacted() {
+    const hadRedacted = this.#pendingRedactedFlag || this.#redactedSpans.length > 0;
+    this.#pendingRedactedFlag = false;
+    this.#redactedSpans = [];
+    return hadRedacted;
+  }
+
   abort(reason = 'Stream inspection cancelled.') {
     if (this.#aborted) return;
     this.#aborted = true;
     this.#pendingText = '';
     this.#overlapTail = '';
+    this.#events.clear();
+    this.#redactedSpans = [];
+    this.#pendingRedactedFlag = false;
+    this.#uninspectedChars = 0;
     this.#abortResult = {
       blocked: true,
       code: 'MODERATION_STREAM_BLOCKED',
@@ -91,88 +150,97 @@ export class StreamInspectSession {
     };
   }
 
+  drainPending() {
+    if (this.#aborted || this.#finalized) return [];
+    this.#finalized = true;
+    const pending = this.#pendingText.toWellFormed();
+    const wasRedacted = this.#consumeAllRedacted();
+    this.#pendingText = '';
+    this.#overlapTail = '';
+    this.#uninspectedChars = 0;
+    return this.#events.release(pending, wasRedacted);
+  }
+
   #latchBlock(result) {
     this.#aborted = true;
     this.#pendingText = '';
     this.#overlapTail = '';
+    this.#events.clear();
+    this.#redactedSpans = [];
+    this.#pendingRedactedFlag = false;
+    this.#uninspectedChars = 0;
     this.#abortResult = result;
     return result;
   }
 
+  #bufferLimitResult() {
+    return this.#latchBlock(toBlockResult({
+      protocolVersion: 2, decision: 'block', failClosed: true,
+      ruleId: 'MODERATION-STREAM-MAX-PENDING', categories: ['moderation.fail_closed'],
+      reason: 'Stream holdback buffer exceeded its configured limit.',
+    }));
+  }
+
+  #releasePrefix(cut, verdict) {
+    const released = this.#pendingText.slice(0, cut);
+    const wasRedacted = this.#consumeRedactedPrefix(cut);
+    this.#pendingText = this.#pendingText.slice(cut);
+    this.#overlapTail = safeOverlapSlice(this.#overlapTail + released, this.#overlapChars);
+    const releaseChunks = this.#events.release(released, wasRedacted);
+    return { blocked: false, heldBack: releaseChunks.length === 0 && (this.#pendingText.length > 0 || this.#events.size > 0), releaseChunks, verdict };
+  }
+
   async #inspectTextBuffer(stage, inspectFn) {
-    if (!this.#pendingText.length) {
-      return { blocked: false, releaseChunks: [], heldBack: false, verdict: null };
+    this.#uninspectedChars = 0;
+    let inspectable = this.#pendingText;
+    let deferredTail = '';
+    if (stage === 'stream_chunk' && /[\uD800-\uDBFF]$/.test(inspectable)) {
+      deferredTail = inspectable.slice(-1);
+      inspectable = inspectable.slice(0, -1);
     }
-    const windowText = this.#overlapTail + this.#pendingText;
+    inspectable = inspectable.toWellFormed();
+    this.#pendingText = inspectable + deferredTail;
+    if (!inspectable.length) {
+      return stage === 'stream_end'
+        ? this.#releasePrefix(0, null)
+        : { blocked: false, releaseChunks: [], heldBack: this.#pendingText.length > 0 || this.#events.size > 0, verdict: null };
+    }
+    const windowText = this.#overlapTail + inspectable;
     const seq = this.#seq++;
     const verdict = await inspectFn({
-      stage,
-      streamId: this.#streamId,
-      requestId: this.#requestId,
-      route: this.#route,
-      model: this.#model,
-      seq,
-      payload: {
-        text: windowText,
-        pendingLength: this.#pendingText.length,
-        overlapLength: this.#overlapTail.length,
-      },
+      stage, streamId: this.#streamId, requestId: this.#requestId,
+      route: this.#route, model: this.#model, seq,
+      payload: { text: windowText, pendingLength: inspectable.length, overlapLength: this.#overlapTail.length },
       modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: windowText }],
     });
-
-    if (verdict.decision === 'block') {
-      return this.#latchBlock(toBlockResult(verdict));
-    }
-
+    if (verdict.decision === 'block') return this.#latchBlock(toBlockResult(verdict));
     if (verdict.decision === 'redact') {
       if (this.#redactPolicy === 'strict-block') {
-        return this.#latchBlock(toBlockResult({
-          ...verdict,
-          decision: 'block',
+        return this.#latchBlock(toBlockResult({ ...verdict, decision: 'block',
           reason: verdict.reason || 'Redacted stream segment rejected under strict-block policy.',
         }, 'MODERATION-STREAM-STRICT-REDACT'));
       }
-      const rawRedacted = typeof verdict.redactedPayload === 'string' ? verdict.redactedPayload : '[REDACTED]';
-      let safeEmit = '[REDACTED]';
-      if (this.#overlapTail.length === 0) safeEmit = rawRedacted;
-      else if (rawRedacted.startsWith(this.#overlapTail)) safeEmit = rawRedacted.slice(this.#overlapTail.length);
-      this.#overlapTail = safeOverlapSlice(rawRedacted, this.#overlapChars);
-      this.#pendingText = '';
-      return {
-        blocked: false,
-        heldBack: false,
-        releaseChunks: safeEmit ? [{ type: 'text', text: safeEmit, redacted: true }] : [],
-        verdict,
-      };
+      const rawRedacted = (typeof verdict.redactedPayload === 'string' ? verdict.redactedPayload : '[REDACTED]').toWellFormed();
+      if (!rawRedacted.startsWith(this.#overlapTail)) {
+        return this.#latchBlock(toBlockResult({ ...verdict, decision: 'block', failClosed: true,
+          reason: 'Stream update would modify text that was already released.',
+        }, 'MODERATION-STREAM-OVERLAP-BLOCK'));
+      }
+      const nextPending = rawRedacted.slice(this.#overlapTail.length) + deferredTail;
+      this.#events.remap(this.#pendingText, nextPending);
+      this.#pendingText = nextPending;
+      this.#redactedSpans = nextPending.length ? [[0, nextPending.length]] : [];
+      this.#pendingRedactedFlag = true;
+      if (Buffer.byteLength(nextPending, 'utf8') + this.#events.bytes > this.#maxPendingBytes) return this.#bufferLimitResult();
     }
-
-    if (stage === 'stream_end') {
-      const flushed = this.#pendingText;
-      this.#overlapTail = safeOverlapSlice(this.#overlapTail + flushed, this.#overlapChars);
-      this.#pendingText = '';
-      return {
-        blocked: false,
-        heldBack: false,
-        releaseChunks: flushed ? [{ type: 'text', text: flushed }] : [],
-        verdict,
-      };
-    }
-
-    if (this.#pendingText.length <= this.#holdbackChars) {
-      return { blocked: false, heldBack: true, releaseChunks: [], verdict };
-    }
-
-    const cut = safeUtf16Boundary(this.#pendingText, this.#pendingText.length - this.#holdbackChars);
+    if (stage === 'stream_end') return this.#releasePrefix(this.#pendingText.length, verdict);
+    const maxRelease = Math.max(0, this.#pendingText.length - deferredTail.length);
+    const cut = safeUtf16Boundary(
+      this.#pendingText,
+      Math.min(maxRelease, Math.max(0, this.#pendingText.length - this.#holdbackChars)),
+    );
     if (cut <= 0) return { blocked: false, heldBack: true, releaseChunks: [], verdict };
-    const released = this.#pendingText.slice(0, cut);
-    this.#pendingText = this.#pendingText.slice(cut);
-    this.#overlapTail = safeOverlapSlice(this.#overlapTail + released, this.#overlapChars);
-    return {
-      blocked: false,
-      heldBack: this.#pendingText.length > 0,
-      releaseChunks: [{ type: 'text', text: released }],
-      verdict,
-    };
+    return this.#releasePrefix(cut, verdict);
   }
 
   async pushChunk(rawChunk, inspectFn) {
@@ -180,57 +248,65 @@ export class StreamInspectSession {
     if (this.#finalized) {
       return { blocked: true, code: 'MODERATION_STREAM_BLOCKED', rule: 'MODERATION-STREAM-ENDED', reason: 'Stream already finalized.' };
     }
-    this.#sawChunks = true;
 
     const text = extractTextFromChunk(rawChunk);
     if (text === null) {
-      const priorTextGate = await this.#inspectTextBuffer('stream_end', inspectFn);
-      if (priorTextGate.blocked) return priorTextGate;
-
+      let obj;
+      try {
+        obj = this.#events.enqueue(rawChunk, this.#pendingText.length, this.#maxPendingBytes, Buffer.byteLength(this.#pendingText, 'utf8'));
+      } catch {
+        return this.#bufferLimitResult();
+      }
       const seq = this.#seq++;
-      const obj = rawChunk && typeof rawChunk === 'object' ? rawChunk : { value: rawChunk };
-      const packet = obj.type === 'image' || obj.type === 'audio' || obj.type === 'video' || obj.type === 'document'
-        ? [{
-            modality: obj.type,
-            refKind: 'inline',
-            ...(typeof obj.mimeType === 'string' ? { mimeType: obj.mimeType } : {}),
-            ...(typeof obj.data === 'string' ? { inlineData: obj.data } : {}),
-          }]
-        : null;
+      const packets = [];
+      if (obj.type === 'image' || obj.type === 'audio' || obj.type === 'video' || obj.type === 'document') {
+        packets.push({
+          modality: obj.type,
+          refKind: 'inline',
+          ...(typeof obj.mimeType === 'string' ? { mimeType: obj.mimeType } : {}),
+          ...(typeof obj.data === 'string' ? { inlineData: obj.data } : {}),
+        });
+      }
+      if (typeof obj.text === 'string' && obj.text.length > 0) {
+        packets.push({
+          modality: 'text',
+          refKind: 'inline',
+          inlineData: obj.text,
+        });
+      }
       const chunkVerdict = await inspectFn({
-        stage: 'stream_chunk',
-        streamId: this.#streamId,
-        requestId: this.#requestId,
-        route: this.#route,
-        model: this.#model,
-        seq,
-        payload: obj,
-        modalityPackets: packet,
+        stage: 'stream_chunk', streamId: this.#streamId, requestId: this.#requestId,
+        route: this.#route, model: this.#model, seq, payload: obj, modalityPackets: packets.length > 0 ? packets : null,
       });
       if (chunkVerdict.decision === 'block') return this.#latchBlock(toBlockResult(chunkVerdict));
       if (chunkVerdict.decision === 'redact') {
-        if (this.#redactPolicy === 'strict-block') {
-          return this.#latchBlock(toBlockResult({ ...chunkVerdict, decision: 'block' }, 'MODERATION-STREAM-STRICT-REDACT'));
+        if (this.#redactPolicy === 'strict-block') return this.#latchBlock(toBlockResult({ ...chunkVerdict, decision: 'block' }, 'MODERATION-STREAM-STRICT-REDACT'));
+        try {
+          this.#events.replaceLast({
+            type: 'text',
+            text: (typeof chunkVerdict.redactedPayload === 'string' ? chunkVerdict.redactedPayload : '[REDACTED]').toWellFormed(),
+            redacted: true,
+          }, this.#maxPendingBytes, Buffer.byteLength(this.#pendingText, 'utf8'));
+        } catch {
+          return this.#bufferLimitResult();
         }
-        return {
-          blocked: false,
-          heldBack: false,
-          releaseChunks: [
-            ...priorTextGate.releaseChunks,
-            { type: 'text', text: typeof chunkVerdict.redactedPayload === 'string' ? chunkVerdict.redactedPayload : '[REDACTED]', redacted: true },
-          ],
-          verdict: chunkVerdict,
-        };
       }
-      return { blocked: false, heldBack: false, releaseChunks: [...priorTextGate.releaseChunks, obj], verdict: chunkVerdict };
+      // An event does not end the logical text stream. Its owned snapshot stays
+      // at the original text offset until the preceding text can be released.
+      const releaseChunks = this.#pendingText.length ? [] : this.#events.release('');
+      return { blocked: false, heldBack: releaseChunks.length === 0, releaseChunks, verdict: chunkVerdict };
     }
 
+    const incomingRedacted = Boolean(rawChunk && typeof rawChunk === 'object' && rawChunk.redacted === true);
     if (!text.length) {
+      if (incomingRedacted) this.#pendingRedactedFlag = true;
       return { blocked: false, heldBack: this.#pendingText.length > 0, releaseChunks: [], verdict: null };
     }
 
+    const prevLen = this.#pendingText.length;
     const nextPending = this.#pendingText + text;
-    if (Buffer.byteLength(nextPending, 'utf8') > this.#maxPendingBytes) {
+    const pendingBytes = Buffer.byteLength(nextPending, 'utf8');
+    if (pendingBytes + this.#events.bytes > this.#maxPendingBytes) {
       return this.#latchBlock({
         blocked: true,
         code: 'MODERATION_STREAM_BUFFER_OVERFLOW',
@@ -239,6 +315,15 @@ export class StreamInspectSession {
       });
     }
     this.#pendingText = nextPending;
+    if (incomingRedacted) {
+      this.#recordRedactedSpan(prevLen, nextPending.length);
+    }
+    this.#uninspectedChars += text.length;
+    const effectiveStep = this.#holdbackChars > 0 ? Math.min(this.#inspectStepChars, this.#holdbackChars) : 0;
+    const nearLimit = pendingBytes >= Math.floor(this.#maxPendingBytes * 0.75);
+    if (effectiveStep > 0 && this.#uninspectedChars < effectiveStep && !nearLimit) {
+      return { blocked: false, heldBack: true, releaseChunks: [], verdict: null };
+    }
     return this.#inspectTextBuffer('stream_chunk', inspectFn);
   }
 
@@ -250,13 +335,11 @@ export class StreamInspectSession {
     const tailGate = await this.#inspectTextBuffer('stream_end', inspectFn);
     if (tailGate.blocked) return tailGate;
 
-    const finalPackets = this.#sawChunks
-      ? extractNonTextResultPackets(rawFinalResult)
-      : extractAllFinalResultPackets(rawFinalResult);
+    const finalPackets = extractAllFinalResultPackets(rawFinalResult);
     let finalResult = rawFinalResult;
     let endVerdict = tailGate.verdict;
     if (finalPackets.length > 0) {
-      endVerdict = await inspectFn({
+      const packetVerdict = await inspectFn({
         stage: 'stream_end',
         streamId: this.#streamId,
         requestId: this.#requestId,
@@ -266,13 +349,14 @@ export class StreamInspectSession {
         payload: rawFinalResult,
         modalityPackets: finalPackets,
       });
-      if (endVerdict.decision === 'block') return this.#latchBlock(toBlockResult(endVerdict));
-      if (endVerdict.decision === 'redact') {
+      if (packetVerdict.decision === 'block') return this.#latchBlock(toBlockResult(packetVerdict));
+      if (packetVerdict.decision === 'redact') {
         if (this.#redactPolicy === 'strict-block') {
-          return this.#latchBlock(toBlockResult({ ...endVerdict, decision: 'block' }, 'MODERATION-STREAM-STRICT-REDACT'));
+          return this.#latchBlock(toBlockResult({ ...packetVerdict, decision: 'block' }, 'MODERATION-STREAM-STRICT-REDACT'));
         }
-        finalResult = applyInlineResultRedaction(rawFinalResult, endVerdict);
+        finalResult = applyInlineResultRedaction(rawFinalResult, packetVerdict);
       }
+      endVerdict = pickHigherVerdict(endVerdict, packetVerdict);
     }
 
     this.#overlapTail = '';
@@ -304,19 +388,29 @@ export function extractAllFinalResultPackets(result) {
   if (typeof result?.text === 'string' && result.text.trim()) textParts.push(result.text);
   if (Array.isArray(result?.content)) {
     for (const item of result.content) {
-      if (item && typeof item === 'object' && item.type === 'text' && typeof item.text === 'string') {
+      if (item && typeof item === 'object' && typeof item.text === 'string' && item.text.length > 0) {
         textParts.push(item.text);
       }
     }
   }
   if (Array.isArray(result?.choices)) {
     for (const choice of result.choices) {
-      if (typeof choice?.message?.content === 'string') textParts.push(choice.message.content);
+      const msgContent = choice?.message?.content;
+      if (typeof msgContent === 'string' && msgContent.length > 0) {
+        textParts.push(msgContent);
+      } else if (Array.isArray(msgContent)) {
+        for (const part of msgContent) {
+          if (part && typeof part === 'object' && typeof part.text === 'string' && part.text.length > 0) {
+            textParts.push(part.text);
+          }
+        }
+      }
     }
   }
-  const combined = textParts.join('\n').trim();
+  const combined = textParts.join('\n');
   if (combined) packets.unshift({ modality: 'text', refKind: 'inline', inlineData: combined });
-  return packets.slice(0, 64);
+  if (packets.length > 64) throw Object.assign(new RangeError('Final result exceeds 64 modality packets including text.'), { status: 400 });
+  return packets;
 }
 
 export function applyInlineResultRedaction(result, verdict) {

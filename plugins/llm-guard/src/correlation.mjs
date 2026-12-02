@@ -69,14 +69,25 @@ export function createInvocationCorrelationStore({
     return inputEntries.get(requestId) || null;
   }
 
+  function clearInput(requestId) {
+    if (typeof requestId !== 'string' || !requestId) return;
+    const item = inputEntries.get(requestId);
+    if (item) {
+      item.textDigest = '';
+      inputEntries.delete(requestId);
+    }
+  }
+
   function markStreamHandled(requestId) {
     if (typeof requestId !== 'string' || !requestId) return;
+    prune();
     evictOverflow(handledStreams, maxEntries);
     handledStreams.set(requestId, now());
   }
 
   function consumeStreamHandled(requestId) {
     if (typeof requestId !== 'string' || !requestId) return false;
+    prune();
     return handledStreams.delete(requestId);
   }
 
@@ -89,6 +100,7 @@ export function createInvocationCorrelationStore({
   return Object.freeze({
     recordInput,
     consumeInput,
+    clearInput,
     peekInput,
     markStreamHandled,
     consumeStreamHandled,

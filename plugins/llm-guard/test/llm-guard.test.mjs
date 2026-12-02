@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { apply as applyLlmGuard } from '../src/index.mjs';
+import { createInvocationCorrelationStore } from '../src/correlation.mjs';
 import { createModerationEngineClient } from '../src/service-manager.mjs';
-import { StreamInspectSession } from '../src/stream-session.mjs';
+import { StreamInspectSession, extractAllFinalResultPackets } from '../src/stream-session.mjs';
 
 test('llm-guard: out-of-process Python service verifies handshake, blocks prohibited payload, and redacts output', async () => {
   const client = createModerationEngineClient({ spawnService: true, timeoutMs: 10000 });
@@ -64,4 +66,663 @@ test('llm-guard: StreamInspectSession enforces holdback window and catches cross
   const c2 = await session.pushChunk({ type: 'text', text: 'PROHIBITED_PAYLOAD and more' }, inspectFn);
   assert.equal(c2.blocked, true);
   assert.equal(c2.rule, 'SPLIT-HIT');
+});
+
+test('llm-guard: StreamInspectSession preserves upstream redacted flag, keeps holdback tail on redact, handles cross-overlap redact, and batches short tokens', async () => {
+  // 1. Upstream rule-fence redacted: true preserved on corresponding releaseChunks only
+  const s1 = new StreamInspectSession({
+    streamId: 'str-up-redact',
+    requestId: 'req-up-redact',
+    overlapChars: 16,
+    holdbackChars: 10,
+    inspectStepChars: 32,
+  });
+  const allowFn = async () => ({ protocolVersion: 2, decision: 'allow', categories: [] });
+  const r1 = await s1.pushChunk({ type: 'text', text: '[REDACTED:PII] ', redacted: true }, allowFn);
+  assert.equal(r1.releaseChunks.length, 1);
+  assert.equal(r1.releaseChunks[0].redacted, true);
+  const r2 = await s1.pushChunk({ type: 'text', text: '0123456789abcdefghij' }, allowFn);
+  assert.equal(r2.releaseChunks.length, 1);
+  assert.equal(r2.releaseChunks[0].redacted, true); // still contained part of upstream redacted chunk
+  const r3 = await s1.pushChunk({ type: 'text', text: 'clean_tail_segment_12345' }, allowFn);
+  assert.equal(r3.releaseChunks.length, 1);
+  assert.equal(r3.releaseChunks[0].redacted, undefined); // subsequent clean chunk not falsely marked
+
+  // 2. Redact preserves holdbackChars tail so trailing partial secret does not leak
+  const s2 = new StreamInspectSession({
+    streamId: 'str-holdback-redact',
+    requestId: 'req-holdback-redact',
+    overlapChars: 32,
+    holdbackChars: 20,
+    redactPolicy: 'mask-continue',
+  });
+  const redactSecretFn = async ({ payload }) => {
+    const text = payload?.text || '';
+    const replaced = text.replace(/AKIA[0-9A-Z]{16}/g, '[REDACTED:AWS_KEY]');
+    if (replaced !== text) {
+      return { protocolVersion: 2, decision: 'redact', categories: ['security.sensitive_output'], redactedPayload: replaced };
+    }
+    return { protocolVersion: 2, decision: 'allow', categories: [] };
+  };
+  const h1 = await s2.pushChunk({ type: 'text', text: 'Key1 AKIAIOSFODNN7EXAMPLE and then next AKIA98765432' }, redactSecretFn);
+  assert.equal(h1.blocked, false);
+  const emitted1 = h1.releaseChunks.map(c => c.text).join('');
+  assert.ok(emitted1.includes('[REDACTED:AWS_KEY]'));
+  assert.equal(emitted1.includes('AKIA98765432'), false, 'Trailing half key must remain in holdback buffer');
+  const h2 = await s2.pushChunk({ type: 'text', text: '10ABCDEF done_safe_suffix_xyz' }, redactSecretFn);
+  const hEnd = await s2.finalize({ text: '' }, redactSecretFn);
+  const totalEmitted = [
+    ...h1.releaseChunks,
+    ...h2.releaseChunks,
+    ...hEnd.releaseChunks,
+  ].map(c => c.text).join('');
+  assert.equal(totalEmitted.includes('AKIAIOSFODNN7EXAMPLE'), false);
+  assert.equal(totalEmitted.includes('AKIA9876543210ABCDEF'), false);
+  assert.equal((totalEmitted.match(/\[REDACTED:AWS_KEY\]/g) || []).length, 2);
+  assert.ok(totalEmitted.includes('done_safe_suffix_xyz'));
+
+  // 3. Cross-overlapTail boundary redaction preserves safe trailing text
+  const s3 = new StreamInspectSession({
+    streamId: 'str-overlap-redact',
+    requestId: 'req-overlap-redact',
+    overlapChars: 32,
+    holdbackChars: 6,
+    redactPolicy: 'mask-continue',
+  });
+  const ov1 = await s3.pushChunk({ type: 'text', text: 'intro AKIAIOSFODNN' }, redactSecretFn);
+  assert.equal(ov1.blocked, false);
+  const ov2 = await s3.pushChunk({ type: 'text', text: '7EXAMPLE safe_trailing_words' }, redactSecretFn);
+  assert.equal(ov2.blocked, true);
+  assert.equal(ov2.verdict.failClosed, true);
+  const ovEnd = await s3.finalize({ text: '' }, redactSecretFn);
+  assert.equal(ovEnd.blocked, true);
+
+  // 4. Step-batched inspection avoids per-token RPC amplification inside holdback window
+  let inspectCalls = 0;
+  const s4 = new StreamInspectSession({
+    streamId: 'str-batch',
+    requestId: 'req-batch',
+    overlapChars: 32,
+    holdbackChars: 160,
+    inspectStepChars: 32,
+  });
+  const countingInspect = async () => {
+    inspectCalls += 1;
+    return { protocolVersion: 2, decision: 'allow', categories: [] };
+  };
+  for (let i = 0; i < 64; i += 1) {
+    const res = await s4.pushChunk({ type: 'text', text: 'a' }, countingInspect);
+    assert.equal(res.heldBack, true);
+    assert.equal(res.releaseChunks.length, 0);
+  }
+  assert.equal(inspectCalls, 2, '64 single-char tokens within holdbackChars should trigger 2 batched inspections');
+  const fin4 = await s4.finalize({ text: '' }, countingInspect);
+  assert.equal(fin4.releaseChunks.map(c => c.text).join(''), 'a'.repeat(64));
+});
+
+test('llm-guard: plugin lifecycle avoids correlation retention on block/abort, detaches stream signal listener, caps activeStreams, and avoids double final redaction', async () => {
+  // Correlation store prune inside markStreamHandled
+  let fakeNow = 1_000;
+  const corr = createInvocationCorrelationStore({ ttlMs: 100, now: () => fakeNow });
+  corr.recordInput('old-req', { textDigest: 'secret prompt' });
+  fakeNow = 1_500;
+  corr.markStreamHandled('stream-req');
+  assert.equal(corr.size(), 0, 'markStreamHandled must prune expired input digests');
+
+  // Minimal fake Cordis slots to test plugin hooks directly
+  const inspectHooks = { before: [], after: [] };
+  const streamHooks = { before: [], after: [] };
+  const disposers = [];
+  const fakeCtx = {
+    get(slot) {
+      if (slot === 'content:inspect@1') {
+        return { hook(phase, fn) { inspectHooks[phase].push(fn); } };
+      }
+      if (slot === 'content:stream@1') {
+        return { hook(phase, fn) { streamHooks[phase].push(fn); } };
+      }
+      return null;
+    },
+    effect(fn) {
+      disposers.push(fn());
+    },
+  };
+
+  const seenRequests = [];
+  await applyLlmGuard(fakeCtx, {
+    inlineConfig: {
+      mode: 'local-only',
+      defaultScope: 'combined',
+      streaming: { overlapChars: 32, holdbackChars: 24, maxPendingBytes: 65536, redactPolicy: 'mask-continue' },
+    },
+    preferInlineConfig: true,
+    inspectTransport: async ({ request }) => {
+      seenRequests.push(request);
+      const text = request.modalityPackets?.[0]?.inlineData || '';
+      if (text.includes('BLOCK_ME')) {
+        return { verdict: { protocolVersion: 2, decision: 'block', categories: ['policy.prohibited'], ruleId: 'TEST-BLOCK' } };
+      }
+      if (request.stage === 'stream_end' && text.includes('TAIL_SECRET')) {
+        return {
+          verdict: {
+            protocolVersion: 2,
+            decision: 'redact',
+            categories: ['security.sensitive_output'],
+            redactedPayload: text.replace('TAIL_SECRET', '[REDACTED]'),
+          },
+        };
+      }
+      return { verdict: { protocolVersion: 2, decision: 'allow', categories: [] } };
+    },
+  });
+
+  try {
+    const beforeInspect = inspectHooks.before[0];
+    const afterInspect = inspectHooks.after[0];
+    const afterStream = streamHooks.after[0];
+
+    // 1. Blocked input must NOT leave correlation digest behind for a subsequent after call
+    const blockedIn = await beforeInspect({ requestId: 'req-blk', route: '/v1/chat/completions', text: 'BLOCK_ME private text' });
+    assert.equal(blockedIn.blocked, true);
+    await afterInspect({ text: 'ok' }, { requestId: 'req-blk', route: '/v1/chat/completions' });
+    const afterBlkReq = seenRequests[seenRequests.length - 1];
+    assert.equal(afterBlkReq.stage, 'output', 'Blocked input must not have recorded correlation digest');
+    assert.equal(afterBlkReq.payload?.inputDigest, undefined);
+
+    // 2. Allowed input bound to AbortSignal clears correlation immediately on abort
+    const acInput = new AbortController();
+    const allowedIn = await beforeInspect({
+      requestId: 'req-abort',
+      route: '/v1/chat/completions',
+      text: 'sensitive prompt',
+      signal: acInput.signal,
+    });
+    assert.equal(allowedIn.blocked, undefined);
+    acInput.abort();
+    await afterInspect({ text: 'ok' }, { requestId: 'req-abort', route: '/v1/chat/completions' });
+    const afterAbortReq = seenRequests[seenRequests.length - 1];
+    assert.equal(afterAbortReq.stage, 'output', 'Aborted input signal must wipe correlated digest');
+    assert.equal(afterAbortReq.payload?.inputDigest, undefined);
+
+    // 3. stream_end detaches meta.signal listener AND does not overwrite full result with tail-only redactedPayload
+    let addedListeners = 0;
+    let removedListeners = 0;
+    const acStream = new AbortController();
+    const trackedSignal = {
+      get aborted() { return acStream.signal.aborted; },
+      addEventListener(type, fn, opts) {
+        if (type === 'abort') addedListeners += 1;
+        acStream.signal.addEventListener(type, fn, opts);
+      },
+      removeEventListener(type, fn) {
+        if (type === 'abort') removedListeners += 1;
+        acStream.signal.removeEventListener(type, fn);
+      },
+    };
+    await afterStream({ ok: true }, { phase: 'stream_start', streamId: 's-end-1', requestId: 'r-end-1', route: '/v1/chat/completions', signal: trackedSignal });
+    assert.equal(addedListeners, 1);
+    await afterStream({ type: 'text', text: 'prefix_long_enough_to_flush_before_tail_TAIL_SECRET' }, {
+      phase: 'stream_chunk',
+      streamId: 's-end-1',
+      requestId: 'r-end-1',
+      route: '/v1/chat/completions',
+      signal: trackedSignal,
+    });
+    const endOut = await afterStream({ result: { text: 'Full final text preserved' } }, {
+      phase: 'stream_end',
+      streamId: 's-end-1',
+      requestId: 'r-end-1',
+      route: '/v1/chat/completions',
+      signal: trackedSignal,
+    });
+    assert.equal(removedListeners, 1, 'stream_end must detach meta.signal abort listener');
+    assert.equal(endOut.redacted, true);
+    assert.equal(endOut.result.text, 'Full final text preserved', 'stream_end must not overwrite result with tail-only redactedPayload');
+
+    // 4. activeStreams caps at 256 by evicting oldest streams cleanly
+    let evictedRemovals = 0;
+    const makeTrackedSignal = () => {
+      const ac = new AbortController();
+      return {
+        get aborted() { return ac.signal.aborted; },
+        addEventListener(type, fn, opts) { ac.signal.addEventListener(type, fn, opts); },
+        removeEventListener(type, fn) {
+          if (type === 'abort') evictedRemovals += 1;
+          ac.signal.removeEventListener(type, fn);
+        },
+      };
+    };
+    for (let i = 0; i < 270; i += 1) {
+      await afterStream({ ok: true }, {
+        phase: 'stream_start',
+        streamId: `cap-${i}`,
+        requestId: `cap-req-${i}`,
+        route: '/v1/chat/completions',
+        signal: makeTrackedSignal(),
+      });
+    }
+    assert.equal(evictedRemovals, 14, 'Exceeding 256 activeStreams must evict oldest streams and detach their listeners');
+  } finally {
+    for (const dispose of disposers) await dispose();
+  }
+});
+
+test('llm-guard: StreamInspectSession batches 200x4-char chunks after holdbackChars and preserves UTF-16 surrogate integrity', async () => {
+  let inspectCalls = 0;
+  const session = new StreamInspectSession({
+    streamId: 'str-batch-800',
+    requestId: 'req-batch-800',
+    overlapChars: 64,
+    holdbackChars: 160,
+    inspectStepChars: 32,
+  });
+  const released = [];
+  const allowFn = async () => {
+    inspectCalls += 1;
+    return { protocolVersion: 2, decision: 'allow', categories: [] };
+  };
+  for (let i = 0; i < 200; i += 1) {
+    const res = await session.pushChunk({ type: 'text', text: 'abcd' }, allowFn);
+    assert.equal(res.blocked, false);
+    for (const chunk of res.releaseChunks) released.push(chunk.text);
+  }
+  assert.equal(inspectCalls, 25, '200x4-char chunks must batch at ~32-char steps (~25 calls, not 165)');
+  const endRes = await session.finalize({ text: '' }, allowFn);
+  assert.equal(endRes.blocked, false);
+  for (const chunk of endRes.releaseChunks) released.push(chunk.text);
+  assert.equal(released.join(''), 'abcd'.repeat(200));
+
+  // Emoji surrogate pair boundary in overlapTail + redact LCP must remain well-formed UTF-16
+  const emojiSession = new StreamInspectSession({
+    streamId: 'str-emoji',
+    requestId: 'req-emoji',
+    overlapChars: 8,
+    holdbackChars: 4,
+    redactPolicy: 'mask-continue',
+  });
+  const emojiInspect = async ({ payload }) => {
+    const text = payload?.text || '';
+    if (text.includes('😀TOKEN')) {
+      return {
+        protocolVersion: 2,
+        decision: 'redact',
+        categories: ['security.sensitive_output'],
+        redactedPayload: text.replace('😀TOKEN', '😁[R]'),
+      };
+    }
+    return { protocolVersion: 2, decision: 'allow', categories: [] };
+  };
+  const e1 = await emojiSession.pushChunk({ type: 'text', text: 'Hi 😀' }, emojiInspect);
+  const e2 = await emojiSession.pushChunk({ type: 'text', text: 'TOKEN end!' }, emojiInspect);
+  const eEnd = await emojiSession.finalize({ text: '' }, emojiInspect);
+  for (const c of [...e1.releaseChunks, ...e2.releaseChunks, ...eEnd.releaseChunks]) {
+    assert.equal(c.text.isWellFormed(), true, `Emitted chunk must be well-formed UTF-16: ${JSON.stringify(c.text)}`);
+  }
+});
+
+test('llm-guard: cross-plugin stream contract consumes upstream holdback/releaseChunks, flushes stream_end tail first, and preserves highest verdict', async () => {
+  const streamHooks = { before: [], after: [] };
+  const disposers = [];
+  const fakeCtx = {
+    get(slot) {
+      if (slot === 'content:stream@1') {
+        return { hook(phase, fn) { streamHooks[phase].push(fn); } };
+      }
+      return null;
+    },
+    effect(fn) { disposers.push(fn()); },
+  };
+
+  let inspectCalls = 0;
+  await applyLlmGuard(fakeCtx, {
+    inlineConfig: {
+      mode: 'local-only',
+      defaultScope: 'output-only',
+      streaming: { overlapChars: 32, holdbackChars: 16, maxPendingBytes: 65536, redactPolicy: 'mask-continue' },
+    },
+    preferInlineConfig: true,
+    inspectTransport: async ({ request }) => {
+      inspectCalls += 1;
+      const text = request.modalityPackets?.[0]?.inlineData || '';
+      if (text.includes('LLM_BLOCK_TAIL')) {
+        return { verdict: { protocolVersion: 2, decision: 'block', categories: ['policy.prohibited'], ruleId: 'LLM-TAIL-BLOCK' } };
+      }
+      return { verdict: { protocolVersion: 2, decision: 'allow', categories: [] } };
+    },
+  });
+
+  try {
+    const afterStream = streamHooks.after[0];
+    // Stream 1: upstream holds back on chunk 1, releases redacted chunk 2, flushes tail on stream_end
+    await afterStream({ ok: true }, { phase: 'stream_start', streamId: 'xp-1', requestId: 'xp-r1', route: '/v1/chat/completions' });
+    const cHeld = await afterStream(
+      { type: 'text', text: '', heldBack: true, releaseChunks: [], verdict: null },
+      { phase: 'stream_chunk', streamId: 'xp-1', requestId: 'xp-r1', route: '/v1/chat/completions' },
+    );
+    assert.equal(cHeld.heldBack, true);
+    assert.deepEqual(cHeld.releaseChunks, []);
+    assert.equal(inspectCalls, 0, 'Empty upstream heldBack chunk must not invoke llm-guard engine');
+
+    const fenceRedactVerdict = {
+      protocolVersion: 2,
+      decision: 'redact',
+      categories: ['pii.phone'],
+      ruleId: 'FENCE-PHONE',
+      redactedPayload: '[REDACTED:PHONE]',
+    };
+    const cRel = await afterStream(
+      {
+        type: 'text',
+        text: 'Phone [REDACTED:PHONE] and more text ',
+        redacted: true,
+        heldBack: false,
+        releaseChunks: [{ type: 'text', text: 'Phone [REDACTED:PHONE] and more text ', redacted: true }],
+        verdict: fenceRedactVerdict,
+      },
+      { phase: 'stream_chunk', streamId: 'xp-1', requestId: 'xp-r1', route: '/v1/chat/completions' },
+    );
+    assert.equal(cRel.redacted, true);
+    assert.equal(cRel.verdict?.decision, 'redact');
+    assert.equal(cRel.verdict?.ruleId, 'FENCE-PHONE');
+
+    const cEnd = await afterStream(
+      {
+        result: { text: 'done' },
+        text: 'flushed_tail_from_rule_fence',
+        redacted: false,
+        heldBack: false,
+        releaseChunks: [{ type: 'text', text: 'flushed_tail_from_rule_fence', redacted: false }],
+        verdict: { protocolVersion: 2, decision: 'allow', categories: [] },
+      },
+      { phase: 'stream_end', streamId: 'xp-1', requestId: 'xp-r1', route: '/v1/chat/completions' },
+    );
+    assert.equal(cEnd.blocked, undefined);
+    const allOut = [...cRel.releaseChunks, ...cEnd.releaseChunks].map(c => c.text).join('');
+    assert.equal(allOut, 'Phone [REDACTED:PHONE] and more text flushed_tail_from_rule_fence');
+
+    // Stream 2: upstream stream_end flushed tail triggers llm-guard block immediately
+    await afterStream({ ok: true }, { phase: 'stream_start', streamId: 'xp-2', requestId: 'xp-r2', route: '/v1/chat/completions' });
+    const blockedEnd = await afterStream(
+      {
+        result: { text: '' },
+        releaseChunks: [{ type: 'text', text: 'safe prefix then LLM_BLOCK_TAIL' }],
+        verdict: { protocolVersion: 2, decision: 'allow', categories: [] },
+      },
+      { phase: 'stream_end', streamId: 'xp-2', requestId: 'xp-r2', route: '/v1/chat/completions' },
+    );
+    assert.equal(blockedEnd.blocked, true);
+    assert.equal(blockedEnd.rule, 'LLM-TAIL-BLOCK');
+  } finally {
+    for (const dispose of disposers) await dispose();
+  }
+});
+
+test('llm-guard: ordered mixed streams, final result validation and Unicode transport remain consistent', async () => {
+  const seen = [];
+  const inspect = async ({ payload, modalityPackets }) => {
+    const text = modalityPackets?.filter(p => p.modality === 'text').map(p => p.inlineData).join('\\n') || '';
+    seen.push(text);
+    if (text.includes('olive tree')) return {
+      protocolVersion: 2, decision: 'redact', categories: ['policy.example'], ruleId: 'TEST-TREE',
+      redactedPayload: text.replaceAll('olive tree', 'oak'),
+    };
+    return { protocolVersion: 2, decision: 'allow', categories: [] };
+  };
+  const session = new StreamInspectSession();
+  const first = await session.pushChunk('olive ', inspect);
+  const event = { type: 'metadata', nested: { value: 1 } };
+  const middle = await session.pushChunk(event, inspect);
+  event.nested.value = 2;
+  const last = await session.pushChunk('tree end', inspect);
+  assert.equal(first.releaseChunks.length + middle.releaseChunks.length + last.releaseChunks.length, 0);
+  const final = await session.finalize({ text: 'separate olive tree result' }, inspect);
+  assert.equal(final.blocked, false);
+  assert.deepEqual(final.releaseChunks.map(c => c.type), ['text', 'metadata', 'text']);
+  assert.equal(final.releaseChunks.filter(c => c.type === 'text').map(c => c.text).join(''), 'oak end');
+  assert.equal(final.releaseChunks[1].nested.value, 1);
+  assert.equal(final.result.text, 'separate oak result');
+  assert.ok(seen.includes('separate olive tree result'));
+  const unicode = new StreamInspectSession({ holdbackChars: 16, inspectStepChars: 1 });
+  const pieces = [];
+  for (const text of ['中\ud800文 ', '\ud83d', '\ude00 尾\udc00']) {
+    const result = await unicode.pushChunk(text, inspect);
+    assert.equal(result.blocked, false);
+    pieces.push(...result.releaseChunks);
+  }
+  pieces.push(...(await unicode.finalize({}, inspect)).releaseChunks);
+  assert.equal(pieces.map(c => c.text).join(''), '中�文 😀 尾�');
+  assert.ok(pieces.every(c => c.text.isWellFormed()));
+  const bounded = new StreamInspectSession();
+  await bounded.pushChunk('ordinary prefix', inspect);
+  for (let i = 0; i < 64; i += 1) {
+    const r = await bounded.pushChunk({ type: 'metadata', index: i }, inspect);
+    assert.equal(r.blocked, false);
+    assert.equal(r.releaseChunks.length, 0);
+  }
+  const overflow = await bounded.pushChunk({ type: 'metadata' }, inspect);
+  assert.equal(overflow.blocked, true);
+  assert.equal(overflow.verdict.failClosed, true);
+});
+
+test('llm-guard: actual Python worker serializes accepted Unicode envelopes without disconnecting', async () => {
+  const client = createModerationEngineClient({ spawnService: true, timeoutMs: 8000 });
+  try {
+    const text = '中\ud800 AEGIS_MOD_REDACT_VALUE 😀 尾\udc00';
+    const result = await client.inspect({
+      protocolVersion: 2, stage: 'output', requestId: 'unicode-transport',
+      payload: { text }, modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: text }],
+    }, { mode: 'local-only', policyProfile: 'balanced' });
+    assert.ok(['redact', 'block'].includes(result.verdict.decision));
+    assert.notEqual(result.verdict.ruleId, 'MODERATION-ENGINE-UNAVAILABLE');
+    if (result.verdict.decision === 'redact') assert.ok(result.verdict.redactedPayload.includes('[REDACTED:SENSITIVE]'));
+    else assert.equal(result.verdict.failClosed, true);
+    assert.equal((await client.getHealth()).status, 'ok');
+  } finally { await client.close(); }
+});
+
+test('llm-guard: round3 perRouteOverrides canary, output modalityPackets, undefined stream_end result, hot-disable drain, and holdbackChars=0', async () => {
+  // 1. StreamInspectSession({ holdbackChars: 0 }) honors explicit 0 and protects dangling high surrogate
+  const zeroSession = new StreamInspectSession({ holdbackChars: 0, inspectStepChars: 1 });
+  const allowInspect = async () => ({ protocolVersion: 2, decision: 'allow', categories: [] });
+  const z1 = await zeroSession.pushChunk({ type: 'text', text: 'hello' }, allowInspect);
+  assert.equal(z1.heldBack, false);
+  assert.equal(z1.releaseChunks.map(c => c.text).join(''), 'hello');
+  const z2 = await zeroSession.pushChunk({ type: 'text', text: 'ok\ud83d' }, allowInspect);
+  assert.equal(z2.releaseChunks.map(c => c.text).join(''), 'ok', 'Dangling high surrogate must remain deferred even with holdbackChars=0');
+  assert.ok(z2.releaseChunks.every(c => c.text.isWellFormed()));
+  const z3 = await zeroSession.pushChunk({ type: 'text', text: '\ude00!' }, allowInspect);
+  assert.equal(z3.releaseChunks.map(c => c.text).join(''), '😀!');
+  assert.ok(z3.releaseChunks.every(c => c.text.isWellFormed()));
+
+  // 2. Plugin hooks: perRouteOverrides guard-plus-canary, output.modalityPackets, stream_end undefined result, heldBack consistency, hot-disable drain
+  const inspectHooks = { before: [], after: [] };
+  const streamHooks = { before: [], after: [] };
+  const disposers = [];
+  const fakeCtx = {
+    get(slot) {
+      if (slot === 'content:inspect@1') return { hook(phase, fn) { inspectHooks[phase].push(fn); } };
+      if (slot === 'content:stream@1') return { hook(phase, fn) { streamHooks[phase].push(fn); } };
+      return null;
+    },
+    effect(fn) { disposers.push(fn()); },
+  };
+
+  let currentConfig = {
+    enabled: true,
+    mode: 'local-only',
+    defaultScope: 'combined',
+    canary: { enabled: false, kind: 'http', endpoint: 'http://127.0.0.1:9002/canary', shadowMode: false },
+    perRouteOverrides: {
+      '/canary-route': { mode: 'guard-plus-canary', scope: 'input-only' },
+    },
+    streaming: { overlapChars: 32, holdbackChars: 24, maxPendingBytes: 65536, redactPolicy: 'mask-continue' },
+  };
+  const seenEnvelopes = [];
+  await applyLlmGuard(fakeCtx, {
+    readStoredConfig: () => currentConfig,
+    inspectTransport: async envelope => {
+      seenEnvelopes.push(envelope);
+      return { verdict: { protocolVersion: 2, decision: 'allow', categories: [] } };
+    },
+  });
+
+  try {
+    const beforeInspect = inspectHooks.before[0];
+    const afterInspect = inspectHooks.after[0];
+    const afterStream = streamHooks.after[0];
+
+    // 2a. perRouteOverrides guard-plus-canary sets canary.enabled = true
+    await beforeInspect({ requestId: 'r-ov', route: '/canary-route', text: 'hello' });
+    const ovEnv = seenEnvelopes[seenEnvelopes.length - 1];
+    assert.equal(ovEnv.config.mode, 'guard-plus-canary');
+    assert.equal(ovEnv.config.canary.enabled, true);
+
+    // 2b. after hook consumes output.modalityPackets (SVG/media + text alongside object payload)
+    const svgPkt = { modality: 'image', refKind: 'inline', mimeType: 'image/svg+xml', inlineData: 'PHN2Zz48L3N2Zz4=' };
+    const textPkt = { modality: 'text', refKind: 'inline', inlineData: 'EXTRA_OUTPUT_TEXT' };
+    await afterInspect(
+      { response: { harmless: true }, modalityPackets: [textPkt, svgPkt] },
+      { requestId: 'r-out-media', route: '/v1/inspect' },
+    );
+    const outEnv = seenEnvelopes[seenEnvelopes.length - 1];
+    assert.equal(outEnv.request.modalityPackets.length, 2);
+    assert.equal(outEnv.request.modalityPackets[0].inlineData, 'EXTRA_OUTPUT_TEXT');
+    assert.equal(outEnv.request.modalityPackets[1].mimeType, 'image/svg+xml');
+
+    // 2b-ii. Exact text dedup without overly broad prefix heuristics:
+    // already-rewritten identical text is deduped, while same-prefix distinct text is NEVER dropped
+    await afterInspect(
+      {
+        response: { text: 'a [REDACTED:AWS_KEY]' },
+        redacted: true,
+        modalityPackets: [
+          { modality: 'text', refKind: 'inline', inlineData: 'a [REDACTED:AWS_KEY]' },
+          { modality: 'text', refKind: 'inline', inlineData: 'a AEGIS_MOD_PROHIBITED_PAYLOAD' },
+          svgPkt,
+        ],
+      },
+      { requestId: 'r-out-redacted-mix', route: '/v1/inspect' },
+    );
+    const outRedactedEnv = seenEnvelopes[seenEnvelopes.length - 1];
+    const outRedactedTexts = outRedactedEnv.request.modalityPackets
+      .filter(p => p.modality === 'text')
+      .map(p => p.inlineData);
+    assert.deepEqual(outRedactedTexts, ['a [REDACTED:AWS_KEY]', 'a AEGIS_MOD_PROHIBITED_PAYLOAD']);
+    assert.equal(outRedactedEnv.request.modalityPackets.filter(p => p.modality === 'image').length, 1);
+
+    // 2c. Multi-item releaseChunks: releasing first item and holding back second returns heldBack: false; stream_end with result: undefined preserves undefined
+    await afterStream({ ok: true }, { phase: 'stream_start', streamId: 's-multi', requestId: 'r-multi', route: '/v1/chat/completions' });
+    const multiOut = await afterStream(
+      {
+        heldBack: false,
+        releaseChunks: [
+          { type: 'text', text: '01234567890123456789012345678901' }, // 32 chars -> releases 8, holds 24
+          { type: 'text', text: 'abc' }, // 3 chars -> held back
+        ],
+        verdict: { protocolVersion: 2, decision: 'allow', categories: [] },
+      },
+      { phase: 'stream_chunk', streamId: 's-multi', requestId: 'r-multi', route: '/v1/chat/completions' },
+    );
+    assert.ok(multiOut.releaseChunks.length > 0);
+    assert.equal(multiOut.heldBack, false, 'heldBack must be false whenever releaseChunks is non-empty');
+
+    const beforeEndCount = seenEnvelopes.length;
+    const endUndefined = await afterStream(
+      {
+        result: undefined,
+        text: 'tail_end',
+        releaseChunks: [{ type: 'text', text: 'tail_end' }],
+        verdict: { protocolVersion: 2, decision: 'allow', categories: [] },
+      },
+      { phase: 'stream_end', streamId: 's-multi', requestId: 'r-multi', route: '/v1/chat/completions' },
+    );
+    assert.equal(endUndefined.result, undefined, 'Explicit result: undefined must not fall back to rule-fence envelope');
+    // Only ONE finalize inspection for the flushed tail (no duplicate inspection of envelope text!)
+    assert.equal(seenEnvelopes.length - beforeEndCount, 1);
+
+    // 2d. Hot-disabling mid-stream drains held-back text in order and cleans up abort listener
+    let removedAbort = 0;
+    const ac = new AbortController();
+    const trackedSignal = {
+      get aborted() { return ac.signal.aborted; },
+      addEventListener(type, fn, opts) { ac.signal.addEventListener(type, fn, opts); },
+      removeEventListener(type, fn) {
+        if (type === 'abort') removedAbort += 1;
+        ac.signal.removeEventListener(type, fn);
+      },
+    };
+    await afterStream({ ok: true }, { phase: 'stream_start', streamId: 's-hot', requestId: 'r-hot', route: '/v1/chat/completions', signal: trackedSignal });
+    const held1 = await afterStream({ type: 'text', text: 'FIRST_HELD_' }, { phase: 'stream_chunk', streamId: 's-hot', requestId: 'r-hot', route: '/v1/chat/completions', signal: trackedSignal });
+    assert.equal(held1.heldBack, true);
+    assert.equal(held1.releaseChunks.length, 0);
+
+    // Hot-disable llm-guard mid-stream
+    currentConfig = { ...currentConfig, enabled: false };
+    const drained2 = await afterStream({ type: 'text', text: 'SECOND_' }, { phase: 'stream_chunk', streamId: 's-hot', requestId: 'r-hot', route: '/v1/chat/completions', signal: trackedSignal });
+    assert.equal(drained2.heldBack, false);
+    assert.equal(drained2.releaseChunks.map(c => c.text).join(''), 'FIRST_HELD_SECOND_');
+    assert.equal(removedAbort, 1, 'Hot-disable drain must detach meta.signal abort listener');
+  } finally {
+    for (const dispose of disposers) await dispose();
+  }
+});
+
+test('llm-guard: round4 media stream chunks and final result items attach non-empty .text captions', async () => {
+  const seenPackets = [];
+  const inspect = async ({ modalityPackets }) => {
+    seenPackets.push(modalityPackets);
+    const joinedText = (modalityPackets || [])
+      .filter(p => p.modality === 'text')
+      .map(p => p.inlineData)
+      .join('\n');
+    if (joinedText.includes('AEGIS_MOD_PROHIBITED_PAYLOAD')) {
+      return { protocolVersion: 2, decision: 'block', categories: ['policy.prohibited'], ruleId: 'MOD-RULE-PROHIBITED-KEYWORD' };
+    }
+    return { protocolVersion: 2, decision: 'allow', categories: [] };
+  };
+
+  const svgB64 = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><text>harmless</text></svg>').toString('base64');
+  const docB64 = Buffer.from('harmless document body').toString('base64');
+
+  // 1. Media chunk with empty text does NOT attach a spurious text packet
+  const sEmpty = new StreamInspectSession({ holdbackChars: 16 });
+  const rEmpty = await sEmpty.pushChunk(
+    { type: 'image', mimeType: 'image/svg+xml', data: svgB64, text: '' },
+    inspect,
+  );
+  assert.equal(rEmpty.blocked, false);
+  assert.equal(seenPackets[0].length, 1);
+  assert.equal(seenPackets[0][0].modality, 'image');
+
+  // 2. SVG chunk with prohibited .text caption attaches both image + text packets and blocks
+  const sSvg = new StreamInspectSession({ holdbackChars: 16 });
+  const rSvg = await sSvg.pushChunk(
+    { type: 'image', mimeType: 'image/svg+xml', data: svgB64, text: 'AEGIS_MOD_PROHIBITED_PAYLOAD' },
+    inspect,
+  );
+  assert.equal(rSvg.blocked, true);
+  assert.equal(rSvg.rule, 'MOD-RULE-PROHIBITED-KEYWORD');
+  assert.deepEqual(seenPackets[1].map(p => p.modality), ['image', 'text']);
+  assert.equal(seenPackets[1][1].inlineData, 'AEGIS_MOD_PROHIBITED_PAYLOAD');
+
+  // 3. Document chunk with prohibited .text caption attaches both document + text packets and blocks
+  const sDoc = new StreamInspectSession({ holdbackChars: 16 });
+  const rDoc = await sDoc.pushChunk(
+    { type: 'document', mimeType: 'text/plain', data: docB64, text: 'AEGIS_MOD_PROHIBITED_PAYLOAD' },
+    inspect,
+  );
+  assert.equal(rDoc.blocked, true);
+  assert.deepEqual(seenPackets[2].map(p => p.modality), ['document', 'text']);
+  assert.equal(seenPackets[2][1].inlineData, 'AEGIS_MOD_PROHIBITED_PAYLOAD');
+
+  // 4. extractAllFinalResultPackets collects .text from non-text content[] items too
+  const finalPackets = extractAllFinalResultPackets({
+    content: [
+      { type: 'image', mimeType: 'image/svg+xml', data: svgB64, text: 'CAPTION_TEXT' },
+      { type: 'document', mimeType: 'text/plain', data: docB64, text: 'DOC_CAPTION' },
+    ],
+  });
+  assert.equal(finalPackets[0].modality, 'text');
+  assert.equal(finalPackets[0].inlineData, 'CAPTION_TEXT\nDOC_CAPTION');
+  assert.deepEqual(finalPackets.slice(1).map(p => p.modality), ['image', 'document']);
 });

@@ -15,7 +15,6 @@ import {
 import { createInvocationCorrelationStore } from './correlation.mjs';
 import {
   StreamInspectSession,
-  applyInlineResultRedaction,
   extractAllFinalResultPackets,
 } from './stream-session.mjs';
 import { createModerationEngineClient } from './service-manager.mjs';
@@ -33,7 +32,40 @@ export { createModerationEngineClient } from './service-manager.mjs';
 export const name = 'plugin-llm-guard';
 
 const MAX_RECENT_EVENTS = 12;
+const MAX_ACTIVE_STREAMS = 256;
 const MAX_CORRELATION_DIGEST_CHARS = 8 * 1024;
+const VERDICT_SEVERITY = { allow: 0, escalate: 1, redact: 2, block: 3 };
+
+function pickHigherVerdict(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  const sa = VERDICT_SEVERITY[a.decision] ?? 0;
+  const sb = VERDICT_SEVERITY[b.decision] ?? 0;
+  return sb > sa ? b : a;
+}
+
+function inactiveStreamResult() {
+  const verdict = {
+    protocolVersion: 2, decision: 'block', failClosed: true,
+    categories: ['moderation.fail_closed'], ruleId: 'MODERATION-STREAM-STATE',
+    reason: 'Stream is not active.',
+  };
+  return { blocked: true, code: 'MODERATION_FAIL_CLOSED', rule: verdict.ruleId, reason: verdict.reason, verdict };
+}
+
+function normalizeStreamChunkItem(rawItem) {
+  if (rawItem && typeof rawItem === 'object') {
+    if (rawItem.type && rawItem.type !== 'text' && rawItem.type !== 'delta') {
+      return rawItem;
+    }
+    return {
+      type: 'text',
+      text: typeof rawItem.text === 'string' ? rawItem.text : '',
+      ...(rawItem.redacted === true ? { redacted: true } : {}),
+    };
+  }
+  return { type: 'text', text: typeof rawItem === 'string' ? rawItem : '' };
+}
 const CANARY_INJECTION_RULES = new Set([
   'CANARY-DELIMITER-BREAK', 'CANARY-FAKE-TOOL-CALL', 'CANARY-COMPLIED-OVERRIDE', 'CANARY-UNSAFE-COMPLIANCE',
 ]);
@@ -59,15 +91,55 @@ function summarizeText(value, limit = MAX_CORRELATION_DIGEST_CHARS) {
 
 function collectInputPackets(input) {
   if (Array.isArray(input?.modalityPackets) && input.modalityPackets.length > 0) {
-    return input.modalityPackets.slice(0, 64);
+    return input.modalityPackets;
   }
   const text = typeof input?.text === 'string' ? input.text : summarizeText(input?.payload);
   return text ? [{ modality: 'text', refKind: 'inline', inlineData: text }] : [];
 }
 
+function scopedModerationConfig(config, policy) {
+  return {
+    ...config,
+    mode: policy.mode,
+    policyProfile: policy.policyProfile,
+    ...(policy.mode === 'guard-plus-canary' ? {
+      canary: { ...(config.canary || {}), enabled: true },
+    } : {}),
+    ...(policy.policyProfile === 'strict' ? {
+      fallback: { ...config.fallback, onAllFailedInput: 'block', onAllFailedOutput: 'block' },
+    } : {}),
+  };
+}
+
 function collectOutputPackets(output) {
   const target = output?.response ?? output;
-  return extractAllFinalResultPackets(target);
+  const extracted = extractAllFinalResultPackets(target);
+  const explicitRaw = Array.isArray(output?.modalityPackets) && output.modalityPackets.length > 0
+    ? output.modalityPackets
+    : (Array.isArray(output?.response?.modalityPackets) && output.response.modalityPackets.length > 0
+      ? output.response.modalityPackets
+      : null);
+  if (!explicitRaw) return extracted;
+
+  const seenText = new Set(
+    extracted
+      .filter(p => p.modality === 'text' && typeof p.inlineData === 'string' && p.inlineData.length > 0)
+      .map(p => p.inlineData),
+  );
+  const merged = [...extracted];
+  for (const pkt of explicitRaw) {
+    if (!pkt || typeof pkt !== 'object') continue;
+    if (pkt.modality === 'text') {
+      const inlineData = typeof pkt.inlineData === 'string' ? pkt.inlineData : '';
+      if (inlineData && seenText.has(inlineData)) continue;
+      if (inlineData) seenText.add(inlineData);
+    }
+    merged.push(pkt);
+  }
+  if (merged.length > 64) {
+    throw Object.assign(new RangeError('Output exceeds 64 modality packets.'), { status: 400 });
+  }
+  return merged;
 }
 
 export async function apply(ctx, cfg = {}) {
@@ -87,7 +159,26 @@ export async function apply(ctx, cfg = {}) {
   });
 
   const correlation = createInvocationCorrelationStore();
+  const correlationAbortCleanups = new Map();
   const activeStreams = new Map();
+
+  function detachCorrelationAbort(requestId) {
+    if (typeof requestId !== 'string' || !requestId) return;
+    const cleanup = correlationAbortCleanups.get(requestId);
+    if (cleanup) {
+      correlationAbortCleanups.delete(requestId);
+      cleanup();
+    }
+  }
+
+  function removeActiveStream(streamId) {
+    const entry = activeStreams.get(streamId);
+    if (!entry) return null;
+    activeStreams.delete(streamId);
+    entry.cleanup?.();
+    return entry.session;
+  }
+
   const stats = {
     inspectedInput: 0,
     inspectedOutput: 0,
@@ -181,18 +272,37 @@ export async function apply(ctx, cfg = {}) {
       const policy = resolveRouteModerationPolicy(config, input.route);
       if (!policy.enabled || policy.exempt) return input;
 
-      const scopedConfig = { ...config, mode: policy.mode, policyProfile: policy.policyProfile };
+      const scopedConfig = scopedModerationConfig(config, policy);
       const packets = collectInputPackets(input);
       const digestText = typeof input.text === 'string' ? input.text : summarizeText(input.payload);
 
-      if (policy.scope === 'combined') {
+      const recordCorrelatedInput = () => {
+        if (policy.scope !== 'combined' || typeof input.requestId !== 'string' || !input.requestId) return;
+        if (input.signal?.aborted) return;
+        detachCorrelationAbort(input.requestId);
+        while (correlationAbortCleanups.size >= MAX_ACTIVE_STREAMS) {
+          const oldestReqId = correlationAbortCleanups.keys().next().value;
+          if (oldestReqId === undefined) break;
+          detachCorrelationAbort(oldestReqId);
+        }
         correlation.recordInput(input.requestId, {
           route: input.route || 'default',
           model: input.model || '',
           textDigest: digestText,
           modalityCount: packets.length,
         });
-      }
+        if (input.signal && typeof input.signal.addEventListener === 'function') {
+          const onAbort = () => {
+            correlationAbortCleanups.delete(input.requestId);
+            correlation.clearInput(input.requestId);
+          };
+          input.signal.addEventListener('abort', onAbort, { once: true });
+          correlationAbortCleanups.set(input.requestId, () => {
+            input.signal.removeEventListener('abort', onAbort);
+          });
+        }
+      };
+
       if (policy.scope === 'output-only' && !input.forceStage) return input;
 
       const req = buildContentInspectRequest({
@@ -210,9 +320,11 @@ export async function apply(ctx, cfg = {}) {
         alertContext: input.alertContext,
       });
       if (verdict.decision === 'allow') {
+        recordCorrelatedInput();
         return { ...input, inputVerdict: verdict, inputTelemetry: telemetry };
       }
       if (verdict.decision === 'escalate') {
+        recordCorrelatedInput();
         return {
           ...input,
           escalated: true,
@@ -234,20 +346,24 @@ export async function apply(ctx, cfg = {}) {
 
     inspectSlot.hook('after', async (output, input) => {
       if (correlation.consumeStreamHandled(input.requestId)) {
-        correlation.consumeInput(input.requestId);
+        detachCorrelationAbort(input.requestId);
+        correlation.clearInput(input.requestId);
         return output;
       }
       if (output?.blocked === true || input.skipOutput === true) {
-        correlation.consumeInput(input.requestId);
+        detachCorrelationAbort(input.requestId);
+        correlation.clearInput(input.requestId);
         return output;
       }
       const config = getConfig();
       const policy = resolveRouteModerationPolicy(config, input.route);
       if (!policy.enabled || policy.exempt || (policy.scope === 'input-only' && !input.forceStage)) {
-        correlation.consumeInput(input.requestId);
+        detachCorrelationAbort(input.requestId);
+        correlation.clearInput(input.requestId);
         return output;
       }
-      const scopedConfig = { ...config, mode: policy.mode, policyProfile: policy.policyProfile };
+      const scopedConfig = scopedModerationConfig(config, policy);
+      detachCorrelationAbort(input.requestId);
       const correlatedInput = policy.scope === 'combined' ? correlation.consumeInput(input.requestId) : null;
       const stage = input.forceStage === 'combined' || (policy.scope === 'combined' && correlatedInput) ? 'combined' : 'output';
       const packets = collectOutputPackets(output);
@@ -307,12 +423,69 @@ export async function apply(ctx, cfg = {}) {
     streamSlot.hook('before', async meta => meta, { order: 50 });
 
     streamSlot.hook('after', async (output, meta) => {
-      if (output?.blocked === true) return output;
+      if (output?.blocked === true) {
+        if (meta.streamId) {
+          const removed = removeActiveStream(meta.streamId);
+          removed?.abort('Stream blocked by upstream guard.');
+        }
+        if (meta.requestId) {
+          detachCorrelationAbort(meta.requestId);
+          correlation.clearInput(meta.requestId);
+        }
+        return output;
+      }
       const config = getConfig();
       const policy = resolveRouteModerationPolicy(config, meta.route);
-      if (!policy.enabled || policy.exempt || policy.scope === 'input-only') return output;
+      if (!policy.enabled || policy.exempt || policy.scope === 'input-only') {
+        const existingSession = meta.streamId ? removeActiveStream(meta.streamId) : null;
+        if (existingSession) {
+          if (meta.requestId) {
+            correlation.markStreamHandled(meta.requestId);
+            detachCorrelationAbort(meta.requestId);
+            correlation.clearInput(meta.requestId);
+          }
+          if (meta.signal?.aborted) {
+            existingSession.abort('Content stream aborted before completion.');
+            return inactiveStreamResult();
+          }
+          const drained = existingSession.drainPending();
+          if (meta.phase === 'stream_chunk') {
+            const incoming = output && typeof output === 'object' && Array.isArray(output.releaseChunks)
+              ? output.releaseChunks
+              : (output?.heldBack === true ? [] : [output]);
+            const releaseChunks = [...drained, ...incoming].filter(Boolean);
+            const anyRedacted = Boolean(output?.redacted === true || releaseChunks.some(c => c?.redacted === true));
+            return {
+              heldBack: releaseChunks.length === 0,
+              releaseChunks,
+              verdict: output?.verdict || null,
+              ...(anyRedacted ? { redacted: true } : {}),
+            };
+          }
+          if (meta.phase === 'stream_end') {
+            const rawResult = output && typeof output === 'object' && Object.hasOwn(output, 'result') ? output.result : output;
+            const incoming = output && typeof output === 'object' && Array.isArray(output.releaseChunks)
+              ? output.releaseChunks
+              : (typeof output?.text === 'string' && output.text.length > 0
+                ? [{ type: 'text', text: output.text, ...(output.redacted === true ? { redacted: true } : {}) }]
+                : []);
+            const releaseChunks = [...drained, ...incoming].filter(Boolean);
+            const anyRedacted = Boolean(output?.redacted === true || releaseChunks.some(c => c?.redacted === true));
+            return {
+              releaseChunks,
+              result: rawResult,
+              verdict: output?.verdict || null,
+              ...(anyRedacted ? { redacted: true } : {}),
+            };
+          }
+        } else if (meta.phase === 'stream_end' && meta.requestId) {
+          detachCorrelationAbort(meta.requestId);
+          correlation.clearInput(meta.requestId);
+        }
+        return output;
+      }
 
-      const scopedConfig = { ...config, mode: policy.mode, policyProfile: policy.policyProfile };
+      const scopedConfig = scopedModerationConfig(config, policy);
       const runStreamInspect = async ({ stage, streamId, requestId, route, model, seq, payload, modalityPackets }) => {
         const correlated = policy.scope === 'combined' ? correlation.peekInput(requestId) : null;
         const req = buildContentInspectRequest({
@@ -336,6 +509,14 @@ export async function apply(ctx, cfg = {}) {
       };
 
       if (meta.phase === 'stream_start') {
+        if (activeStreams.has(meta.streamId)) {
+          removeActiveStream(meta.streamId)?.abort('Replaced duplicate stream session.');
+        }
+        while (activeStreams.size >= MAX_ACTIVE_STREAMS) {
+          const oldestId = activeStreams.keys().next().value;
+          if (oldestId === undefined) break;
+          removeActiveStream(oldestId)?.abort('Evicted oldest active stream session due to capacity limit.');
+        }
         const session = new StreamInspectSession({
           streamId: meta.streamId,
           requestId: meta.requestId,
@@ -346,46 +527,154 @@ export async function apply(ctx, cfg = {}) {
           maxPendingBytes: scopedConfig.streaming.maxPendingBytes,
           redactPolicy: scopedConfig.streaming.redactPolicy,
         });
-        activeStreams.set(meta.streamId, session);
-        if (meta.signal) {
-          meta.signal.addEventListener('abort', () => {
+        let cleanup = null;
+        if (meta.signal && typeof meta.signal.addEventListener === 'function') {
+          if (meta.signal.aborted) {
             session.abort('Content stream aborted before completion.');
-            activeStreams.delete(meta.streamId);
-          }, { once: true });
+            detachCorrelationAbort(meta.requestId);
+            correlation.clearInput(meta.requestId);
+            return {
+              blocked: true,
+              code: 'MODERATION_STREAM_BLOCKED',
+              rule: 'MODERATION-STREAM-ABORTED',
+              reason: 'Content stream aborted before completion.',
+            };
+          }
+          const onAbort = () => {
+            const removed = removeActiveStream(meta.streamId);
+            removed?.abort('Content stream aborted before completion.');
+            detachCorrelationAbort(meta.requestId);
+            correlation.clearInput(meta.requestId);
+          };
+          meta.signal.addEventListener('abort', onAbort, { once: true });
+          cleanup = () => meta.signal.removeEventListener('abort', onAbort);
         }
+        activeStreams.set(meta.streamId, { session, cleanup });
         return output;
       }
 
       if (meta.phase === 'stream_chunk') {
-        const session = activeStreams.get(meta.streamId);
-        if (!session) return output;
-        const res = await session.pushChunk(output, runStreamInspect);
+        const entry = activeStreams.get(meta.streamId);
+        if (!entry || meta.signal?.aborted) return inactiveStreamResult();
+        if (output?.heldBack === true && !Array.isArray(output.releaseChunks)) {
+          return { ...output, text: '', releaseChunks: [] };
+        }
+        const upstreamVerdict = output && typeof output === 'object' ? (output.verdict || null) : null;
+        if (output && typeof output === 'object' && Array.isArray(output.releaseChunks)) {
+          if (output.releaseChunks.length === 0) {
+            return {
+              ...output,
+              heldBack: true,
+              releaseChunks: [],
+              verdict: upstreamVerdict,
+            };
+          }
+          const released = [];
+          let bestVerdict = upstreamVerdict;
+          for (const rawItem of output.releaseChunks) {
+            const res = await entry.session.pushChunk(normalizeStreamChunkItem(rawItem), runStreamInspect);
+            if (res.blocked) {
+              removeActiveStream(meta.streamId);
+              correlation.markStreamHandled(meta.requestId);
+              detachCorrelationAbort(meta.requestId);
+              correlation.clearInput(meta.requestId);
+              return { blocked: true, code: res.code, rule: res.rule, reason: res.reason, verdict: res.verdict };
+            }
+            bestVerdict = pickHigherVerdict(bestVerdict, res.verdict);
+            if (Array.isArray(res.releaseChunks) && res.releaseChunks.length > 0) {
+              released.push(...res.releaseChunks);
+            }
+          }
+          const anyRedacted = Boolean(
+            output.redacted === true
+            || bestVerdict?.decision === 'redact'
+            || released.some(c => c?.redacted === true)
+          );
+          return {
+            heldBack: released.length === 0,
+            releaseChunks: released,
+            verdict: bestVerdict,
+            ...(anyRedacted ? { redacted: true } : {}),
+          };
+        }
+
+        const chunkToPush = normalizeStreamChunkItem(output);
+        const res = await entry.session.pushChunk(chunkToPush, runStreamInspect);
         if (res.blocked) {
-          activeStreams.delete(meta.streamId);
+          removeActiveStream(meta.streamId);
           correlation.markStreamHandled(meta.requestId);
+          detachCorrelationAbort(meta.requestId);
+          correlation.clearInput(meta.requestId);
           return { blocked: true, code: res.code, rule: res.rule, reason: res.reason, verdict: res.verdict };
         }
-        return { heldBack: res.heldBack, releaseChunks: res.releaseChunks, verdict: res.verdict };
+        const bestVerdict = pickHigherVerdict(upstreamVerdict, res.verdict);
+        const anyRedacted = Boolean(
+          output?.redacted === true
+          || bestVerdict?.decision === 'redact'
+          || res.releaseChunks?.some(c => c?.redacted === true)
+        );
+        return {
+          heldBack: res.heldBack,
+          releaseChunks: res.releaseChunks,
+          verdict: bestVerdict,
+          ...(anyRedacted ? { redacted: true } : {}),
+        };
       }
 
       if (meta.phase === 'stream_end') {
-        const session = activeStreams.get(meta.streamId);
-        activeStreams.delete(meta.streamId);
+        const session = removeActiveStream(meta.streamId);
         correlation.markStreamHandled(meta.requestId);
-        if (!session) return output;
-        const rawResult = output && typeof output === 'object' ? (output.result ?? output) : output;
-        const res = await session.finalize(rawResult, runStreamInspect);
-        if (res.blocked) {
-          return { blocked: true, code: res.code, rule: res.rule, reason: res.reason, verdict: res.verdict };
-        }
-        if (res.verdict?.decision === 'redact' && res.result !== undefined) {
+        try {
+          if (!session || meta.signal?.aborted) return inactiveStreamResult();
+          const rawResult = output && typeof output === 'object' && Object.hasOwn(output, 'result') ? output.result : output;
+          const upstreamVerdict = output && typeof output === 'object' ? (output.verdict || null) : null;
+          let bestVerdict = upstreamVerdict;
+          const combinedReleaseChunks = [];
+
+          let upstreamTailItems = [];
+          if (output && typeof output === 'object') {
+            if (Array.isArray(output.releaseChunks) && output.releaseChunks.length > 0) {
+              upstreamTailItems = output.releaseChunks;
+            } else if (typeof output.text === 'string' && output.text.length > 0) {
+              upstreamTailItems = [{ type: 'text', text: output.text, ...(output.redacted === true ? { redacted: true } : {}) }];
+            }
+          }
+
+          for (const rawItem of upstreamTailItems) {
+            const pushRes = await session.pushChunk(normalizeStreamChunkItem(rawItem), runStreamInspect);
+            if (pushRes.blocked) {
+              return { blocked: true, code: pushRes.code, rule: pushRes.rule, reason: pushRes.reason, verdict: pushRes.verdict };
+            }
+            bestVerdict = pickHigherVerdict(bestVerdict, pushRes.verdict);
+            if (Array.isArray(pushRes.releaseChunks) && pushRes.releaseChunks.length > 0) {
+              combinedReleaseChunks.push(...pushRes.releaseChunks);
+            }
+          }
+
+          const res = await session.finalize(rawResult, runStreamInspect);
+          if (res.blocked) {
+            return { blocked: true, code: res.code, rule: res.rule, reason: res.reason, verdict: res.verdict };
+          }
+          bestVerdict = pickHigherVerdict(bestVerdict, res.verdict);
+          if (Array.isArray(res.releaseChunks) && res.releaseChunks.length > 0) {
+            combinedReleaseChunks.push(...res.releaseChunks);
+          }
+
+          const anyRedacted = Boolean(
+            output?.redacted === true
+            || bestVerdict?.decision === 'redact'
+            || combinedReleaseChunks.some(c => c?.redacted === true)
+          );
           return {
-            releaseChunks: res.releaseChunks,
-            result: applyInlineResultRedaction(res.result, res.verdict),
-            verdict: res.verdict,
+            releaseChunks: combinedReleaseChunks,
+            result: res.result,
+            verdict: bestVerdict,
+            ...(anyRedacted ? { redacted: true } : {}),
           };
+        } finally {
+          detachCorrelationAbort(meta.requestId);
+          correlation.clearInput(meta.requestId);
         }
-        return { releaseChunks: res.releaseChunks, result: res.result, verdict: res.verdict };
       }
 
       return output;
@@ -442,8 +731,12 @@ export async function apply(ctx, cfg = {}) {
   }
 
   ctx.effect(() => async () => {
-    for (const session of activeStreams.values()) session.abort('LLM guard plugin unloading.');
-    activeStreams.clear();
+    for (const streamId of [...activeStreams.keys()]) {
+      removeActiveStream(streamId)?.abort('LLM guard plugin unloading.');
+    }
+    for (const reqId of [...correlationAbortCleanups.keys()]) {
+      detachCorrelationAbort(reqId);
+    }
     correlation.dispose();
     if (!cfg.client && typeof client.close === 'function') await client.close();
   }, 'llm-guard:close');
