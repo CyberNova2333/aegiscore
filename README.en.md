@@ -15,9 +15,10 @@
 - **Two-Stage Out-of-Process Fail-Closed Pipeline**
   1. **Stage 1 · Rule Fence (`@aegis-core/plugin-rule-fence`, `order: 10`)**: Deterministic offline Python loopback worker with zero model dependencies — detects cloud API secrets (AWS, OpenAI, GitHub, PEM, Slack, DB URIs), PII (GB 11643-1999 checksum IDs, Luhn payment cards, mobile numbers), prompt-injection signatures, destructive commands, plus custom keywords, regex blocks, redaction rules, and allowlists.
   2. **Stage 2 · Multimodal LLM Guard (`@aegis-core/plugin-llm-guard`, `order: 50`)**: Isolated Python loopback engine supporting Local Guard classifiers (Llama Guard 3, ShieldGemma, Ollama), Zero-Tool Canary Inducement Probes, Cloud safety providers (OpenAI-compatible, HTTPS Webhook, Aliyun Green 2.0, Tencent TMS/IMS/AMS, Baidu AIP), gray-zone hybrid tiering, and offline JSONL comparative evaluation.
-- **Full Gateway Modes**
+- **Full Gateway Modes & Observability**
   - **Standalone Moderation APIs**: `POST /v1/inspect`, `POST /v1/inspect/stream`, and OpenAI-compatible `POST /v1/moderations`.
-  - **OpenAI-Compatible Text Reverse Proxy**: `POST /v1/chat/completions` supporting non-streaming filtering/redaction and real-time SSE holdback buffers that abort upstream streams immediately upon mid-stream violations (`finish_reason: "content_filter"`).
+  - **OpenAI-Compatible Reverse Proxy**: `POST /v1/chat/completions` supporting non-streaming filtering/redaction and real-time SSE holdback buffers (`streaming.holdbackChars` with `perRouteOverrides` and opt-in `deduplicateUpstreamHoldback` TTFB optimization) that abort upstream streams immediately upon mid-stream violations (`finish_reason: "content_filter"`). `proxy-contract.mjs` also provides `normalizeChatCompletionRequest(..., { allowMultimodalInputs: true })` for strict allowlisted inline raster images.
+  - **Metrics & Worker Self-Healing**: Admin-authenticated `GET /v1/metrics` reports pipeline latency quantiles (`p50`/`p95`/`p99`), request counters, and worker health in JSON or Prometheus text format (`?format=prometheus`). Node service managers enforce `AEGIS_WORKER_MAX_RSS_MB` (default `512`) and cleanly recycle idle Python workers exceeding the RSS ceiling.
   - **Node.js SDK**: Embed directly via `startAegisDaemon` and `createModerationDispatchPipeline`.
 - **Automated Global / Per-Channel / Per-Conversation Threshold Alerting**
   - Built-in `node:sqlite` sliding-window alarm engine supporting customizable time windows (`10s`–`24h`), hit thresholds, anti-storm cooldowns, and targeted overrides for global traffic, specific channels (`channelRules`), and specific conversations (`conversationRules`).
@@ -34,7 +35,7 @@
 
 - **Node.js** `>= 24`
 - **pnpm** `12.x`
-- **Python** `>= 3.10` (standard library only for core engines and tests)
+- **Python** `>= 3.10` (standard library only for core engines and tests; optional extras in `pyproject.toml`: `pip install -e ".[media]"` for `Pillow` image decoding, `".[regex]"` for linear-time `google-re2`, or `".[all]"`. Set `AEGIS_SANDBOX_PDF_EXTRACT=1` to opt into isolated `-B -I` subprocess PDF extraction)
 
 ---
 
@@ -62,10 +63,12 @@ pnpm run start -- --state-dir ~/.aegis-core --require-frozen-rpm
 ## Verification & Testing
 
 ```bash
-pnpm run check      # Node.js syntax check + Python py_compile across workspace
+pnpm run check      # Node.js syntax check, Unicode regex table sync & Python py_compile
 pnpm run layering   # Mechanical static architecture layering guard
-pnpm test           # Full Node.js integration & Python unit test suites
-pnpm run eval       # Offline JSONL policy evaluator
+pnpm test           # Full Node.js integration & Python unit test suites (incl. Cloud Golden Fixtures)
+pnpm run eval       # 60-sample offline JSONL policy evaluator
+pnpm run test:ci && pnpm run build:console  # CI-equivalent suite + deterministic console bundle
+python3 -B scripts/smoke-cloud-providers.py --dry-run  # Cloud provider live smoke script (safe skip without secrets)
 ```
 
 ---
@@ -76,7 +79,7 @@ Licensed under the standard **GNU Affero General Public License v3.0 (`AGPL-3.0-
 
 ### Gateway authentication and startup
 
-Production application requests require a configured GATEWAY_API_KEY. A separate GATEWAY_ADMIN_API_KEY in the gateway-admin namespace protects status and alert queries. Unauthenticated access is restricted to explicit loopback preview. The gateway rejects requests before moderation plugins finish mounting, and bounds concurrent application requests (default 32).
+Production application requests require a configured GATEWAY_API_KEY. A separate GATEWAY_ADMIN_API_KEY in the gateway-admin namespace protects `/v1/status`, `/v1/alerts`, and `/v1/metrics` (JSON and `?format=prometheus`). Unauthenticated access is restricted to explicit loopback preview. The gateway rejects requests before moderation plugins finish mounting, and bounds concurrent application requests (default 32). When binding wildcard addresses (`0.0.0.0` / `::`), `startAegisDaemon` dynamically expands loopback and local interface IPs into `blockedOrigins` to prevent self-proxy SSRF.
 
 
 ### Text proxy security profile

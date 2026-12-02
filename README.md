@@ -16,7 +16,8 @@
   2. **Stage 2 · 多模态 LLM 审查引擎 (`@aegis-core/plugin-llm-guard`, `order: 50`)**：独立 Python 环回进程，支持本地护栏模型（Llama Guard 3 / ShieldGemma / Ollama）、Zero-Tool 金丝雀防诱导探针（Canary Probe）、多云端内容安全 API（OpenAI 兼容、自定义 HTTPS Webhook、阿里云内容安全 2.0、腾讯云 TMS/IMS/AMS、百度智能云）与灰区混合分层路由。
 - **全功能网关接入模式**
   - **独立审查 API**：`POST /v1/inspect`、`POST /v1/inspect/stream`、OpenAI 兼容 `POST /v1/moderations`。
-  - **OpenAI 兼容文本反向代理**：`POST /v1/chat/completions`（非流式自动脱敏/阻断；流式 SSE 滑动扣留窗口实时审查，发现跨分片违规立即中止上游并下发 `finish_reason: "content_filter"`，避免违规尾部泄漏）。
+  - **OpenAI 兼容文本反向代理**：`POST /v1/chat/completions`（非流式自动脱敏/阻断；流式 SSE 滑动扣留窗口支持 `holdbackChars` 路由级覆盖与 `deduplicateUpstreamHoldback` 双插件首字节延迟优化，发现跨分片违规立即中止上游并下发 `finish_reason: "content_filter"`，避免违规尾部泄漏）；`proxy-contract.mjs` 同时提供显式 `normalizeChatCompletionRequest(..., { allowMultimodalInputs: true })` 受控内联光栅图白名单能力。
+  - **可观测性与 Worker 看门狗自愈**：管理员端点 `GET /v1/metrics` 输出请求延迟 `p50/p95/p99` 分位数与 Worker 状态，支持 `?format=prometheus` 导出；Node 服务管理器按 `AEGIS_WORKER_MAX_RSS_MB`（默认 `512`）在空闲期自动平滑回收超限 Python Worker。
   - **Node.js 嵌入式 SDK**：直接引入 `@aegis-core/gateway` 的 `startAegisDaemon` / `createModerationDispatchPipeline`。
 - **全局 / 指定渠道 / 指定会话自动阈值告警**
   - 基于 `node:sqlite` 滑动时间窗统计所有命中决策（`block` / `escalate` / 可选 `redact`），支持分别配置**全局规则**、**指定渠道规则 (`channelRules`)** 与**指定会话规则 (`conversationRules`)**，每条规则可独立设定**统计时间窗（10 秒～24 小时）**、**触发阈值**、**防风暴冷却期**与定向通知目标。
@@ -64,7 +65,7 @@ Client / App
 
 - **Node.js** `>= 24`（内置 `node:sqlite` 与 `node:test`）
 - **pnpm** `12.x`
-- **Python** `>= 3.10`（纯标准库即可运行引擎与单元测试）
+- **Python** `>= 3.10`（纯标准库即可运行核心引擎与单元测试；可选依赖见 `pyproject.toml`：`pip install -e ".[media]"` 启用 `Pillow` 深度图片解码，`".[regex]"` 启用 `google-re2` 线性正则后端，`".[all]"` 安装全部可选增强组件；另支持 `AEGIS_SANDBOX_PDF_EXTRACT=1` 启用独立 `-B -I` 子进程 PDF 提取沙箱）
 
 ---
 
@@ -121,7 +122,7 @@ pnpm run start -- --state-dir ~/.aegis-core --require-frozen-rpm
 **安全边界：** 当前 `/v1/chat/completions` 仅接受明确白名单内的文本消息、单响应选项和受限生成参数，不支持工具调用、图片/音视频内容、任意协议扩展字段。无法审核的字段和内容类型会被拒绝；上游 JSON 只返回经审查的标准文本及有限结构化元数据。SSE 按事件顺序完成审核后释放，累计输入限制 8 MiB、单事件 256 KiB、最多 8192 个数据事件，且必须正常收到结束标记；网络或审查异常不伪造正常完成。客户端网关认证凭据绝不透传至上游；原 `forwardAuthHeader` 配置统一归一为 false，需单独配置上游凭据。独立审查 API 的多模态覆盖仍需进一步验收，不能以文本代理通过代替图片审核验收。
 
 
-在控制台「LLM 审查策略」中配置上游 `upstreamProxy.baseUrl`（例如 `https://api.openai.com/v1` 或本机 `http://127.0.0.1:11434/v1` 并勾选允许环回），并在「插件密钥库」的 `gateway-upstream` 下写入 `UPSTREAM_API_KEY`，并配置独立的 `GATEWAY_API_KEY` 作为业务调用凭据。正式模式未配置凭据时拒绝业务请求；`gateway-admin` 命名空间下的 `GATEWAY_ADMIN_API_KEY` 独立保护状态与告警查询，不能与业务密钥相同。仅显式本机预览允许无密钥访问。
+在控制台「LLM 审查策略」中配置上游 `upstreamProxy.baseUrl`（例如 `https://api.openai.com/v1` 或本机 `http://127.0.0.1:11434/v1` 并勾选允许环回），并在「插件密钥库」的 `gateway-upstream` 下写入 `UPSTREAM_API_KEY`，并配置独立的 `GATEWAY_API_KEY` 作为业务调用凭据。正式模式未配置凭据时拒绝业务请求；`gateway-admin` 命名空间下的 `GATEWAY_ADMIN_API_KEY` 独立保护 `/v1/status`、`/v1/alerts` 与 `/v1/metrics`（JSON / Prometheus），不能与业务密钥相同。仅显式本机预览允许无密钥访问。
 
 随后只需把任意 OpenAI SDK 的 `baseURL` 指向 `http://127.0.0.1:18800/v1`：
 
@@ -164,11 +165,18 @@ pnpm run check
 # 机械化分层架构守卫测试
 pnpm run layering
 
-# 运行全部 Node.js 集成测试与 Python 单元测试
+# 运行全部 Node.js 集成测试与 Python 单元测试（含 Fail-Closed 与 Cloud Golden Fixtures）
 pnpm test
 
-# 运行离线基准评测器（Local Guard / Canary 回归对比）
+# CI 等价全量测试（无 Pillow 时仅跳过可选图像用例）与确定性前端构建校验
+pnpm run test:ci
+pnpm run build:console && git diff --exit-code packages/console/dist/
+
+# 运行 60 样本离线基准评测器（Local Guard / Canary 回归对比）
 pnpm run eval
+
+# 云端审查接口真实联调冒烟脚本（无环境变量凭据时默认安全跳过）
+python3 -B scripts/smoke-cloud-providers.py --dry-run
 ```
 
 ---
