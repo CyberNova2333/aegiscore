@@ -37,33 +37,40 @@ async function main() {
   const host = parseArg('--host', '127.0.0.1');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aegis-core-preview-'));
-  try { fs.chmodSync(tmpDir, 0o700); } catch {}
+  let daemon = null;
+  try {
+    try { fs.chmodSync(tmpDir, 0o700); } catch {}
 
-  writeModerationConfigSync(tmpDir, DEFAULT_MODERATION_CONFIG, { requirePrivateState: true });
-  writeFenceConfigSync(tmpDir, DEFAULT_FENCE_CONFIG, { requirePrivateState: true });
-  writeAlertConfigSync(tmpDir, DEFAULT_ALERT_CONFIG, { requirePrivateState: true });
-  appendSanitizedAuditLog(tmpDir, 'preview_boot', {
-    mode: 'local-only',
-    stage1: 'rule-fence',
-    stage2: 'llm-guard',
-  });
+    writeModerationConfigSync(tmpDir, DEFAULT_MODERATION_CONFIG, { requirePrivateState: true });
+    writeFenceConfigSync(tmpDir, DEFAULT_FENCE_CONFIG, { requirePrivateState: true });
+    writeAlertConfigSync(tmpDir, DEFAULT_ALERT_CONFIG, { requirePrivateState: true });
+    appendSanitizedAuditLog(tmpDir, 'preview_boot', {
+      mode: 'local-only',
+      stage1: 'rule-fence',
+      stage2: 'llm-guard',
+    });
 
-  const daemon = await startAegisDaemon({
-    rootDir: ROOT_DIR,
-    stateDir: tmpDir,
-    requirePrivateState: true,
-    gatewayHost: host,
-    gatewayPort,
-    enableGatewayHttp: true,
-    allowUnauthenticatedLoopback: true,
-    enableRuleFence: true,
-    enableLlmGuard: true,
-    consoleConfig: {
-      host,
-      port: consolePort,
-      previewAutoSession: true,
-    },
-  });
+    daemon = await startAegisDaemon({
+      rootDir: ROOT_DIR,
+      stateDir: tmpDir,
+      requirePrivateState: true,
+      gatewayHost: host,
+      gatewayPort,
+      enableGatewayHttp: true,
+      allowUnauthenticatedLoopback: true,
+      enableRuleFence: true,
+      enableLlmGuard: true,
+      consoleConfig: {
+        host,
+        port: consolePort,
+        previewAutoSession: true,
+      },
+    });
+  } catch (err) {
+    try { await daemon?.stop?.(); } catch {}
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    throw err;
+  }
 
   const payload = {
     ok: true,

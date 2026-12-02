@@ -46,21 +46,28 @@ function printHelp() {
     --gateway-host <host>          网关监听地址 (默认 127.0.0.1)
     --gateway-port <port>          网关监听端口 (默认 ${DEFAULT_GATEWAY_PORT})
     --console-port <port>          控制台环回端口 (默认 ${DEFAULT_CONSOLE_PORT})
-    --no-console                   禁用本地 Web 控制台
+    --no-console                   禁用本地 Web 控制台 (无头模式可通过环境变量注入 API 密钥)
     --no-rule-fence                禁用 Stage 1 离线规则围栏
     --no-llm-guard                 禁用 Stage 2 多模态 LLM 审查引擎
     --require-frozen-rpm           强制校验根目录下冻结的 rpm.json
+
+  无头模式 / 环境变量（优先于本地密钥库，不落盘）:
+    AEGIS_STATE_DIR                默认状态目录
+    AEGIS_GATEWAY_API_KEY          网关普通调用鉴权密钥 (Authorization: Bearer ...)
+    AEGIS_GATEWAY_ADMIN_API_KEY    管理查询接口鉴权密钥 (/v1/status, /v1/alerts，须与普通密钥不同)
+    AEGIS_UPSTREAM_API_KEY         转发至上游 LLM 的 Bearer 密钥
 
   aegis-core auth init             签发一次性控制台初始化配置码 (10 分钟有效)
     --state-dir <path>
 
   aegis-core ollama <subcmd>       本机 / 局域网 Ollama 模型管理
-    status [--endpoint URL]
+    status [--endpoint URL] [--allow-private]
     start  [--endpoint URL]
-    pull   --model <tag> [--endpoint URL]
-    test   --model <tag> [--endpoint URL]
+    pull   --model <tag> [--endpoint URL] [--allow-private] [--no-wait]
+                                   默认阻塞等待拉取完成并在 stderr 输出进度与最终错误
+    test   --model <tag> [--endpoint URL] [--allow-private]
 
-  aegis-core generate-rpm [--verify]
+  aegis-core generate-rpm [--verify] [--out <path>]
                                    生成或校验冻结的 rpm.json
 
   aegis-core eval [args...]        运行离线 JSONL 基准对比评测器 (eval_runner)
@@ -74,6 +81,9 @@ async function cmdStart(args) {
   const gatewayPort = Number(getFlag(args, '--gateway-port', String(DEFAULT_GATEWAY_PORT)));
   const consolePort = Number(getFlag(args, '--console-port', String(DEFAULT_CONSOLE_PORT)));
   const noConsole = hasFlag(args, '--no-console');
+  const gatewayApiKey = process.env.AEGIS_GATEWAY_API_KEY?.trim() || null;
+  const gatewayAdminApiKey = process.env.AEGIS_GATEWAY_ADMIN_API_KEY?.trim() || null;
+  const upstreamApiKey = process.env.AEGIS_UPSTREAM_API_KEY?.trim() || null;
 
   const daemon = await startAegisDaemon({
     rootDir: ROOT_DIR,
@@ -83,6 +93,9 @@ async function cmdStart(args) {
     gatewayHost,
     gatewayPort,
     enableGatewayHttp: true,
+    gatewayApiKey,
+    gatewayAdminApiKey,
+    upstreamApiKey,
     enableRuleFence: !hasFlag(args, '--no-rule-fence'),
     enableLlmGuard: !hasFlag(args, '--no-llm-guard'),
     consoleConfig: noConsole ? null : { host: '127.0.0.1', port: consolePort },
@@ -144,7 +157,34 @@ async function cmdOllama(args) {
   }
   if (sub === 'pull') {
     if (!model) throw new Error('--model <tag> is required.');
-    console.log(JSON.stringify(await ctrl.pull({ endpoint, model, allowPrivateNetwork }), null, 2));
+    const wait = !hasFlag(rest, '--no-wait');
+    let lastStage = '';
+    let lastPercent = -1;
+    if (wait) {
+      console.error(`[ollama pull] 正在从 ${endpoint} 拉取模型 ${model}，请稍候…`);
+    }
+    const res = await ctrl.pull({
+      endpoint,
+      model,
+      allowPrivateNetwork,
+      wait,
+      onProgress: wait
+        ? job => {
+            const pct = Number.isFinite(job.percent) ? job.percent : -1;
+            if (job.stage !== lastStage || (pct >= 0 && pct !== lastPercent && (pct === 100 || pct - lastPercent >= 10))) {
+              lastStage = job.stage;
+              lastPercent = pct;
+              const pctLabel = pct >= 0 ? ` (${pct}%)` : '';
+              console.error(`[ollama pull] ${job.model}: ${job.stage}${pctLabel}`);
+            }
+          }
+        : null,
+    });
+    console.log(JSON.stringify(
+      wait ? res : { ...res, hint: '已以 --no-wait 异步发起拉取请求；若 CLI 立即退出将中断未完成连接，建议省略 --no-wait。' },
+      null,
+      2,
+    ));
     return;
   }
   if (sub === 'test') {
