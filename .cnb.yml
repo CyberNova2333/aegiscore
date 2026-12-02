@@ -1,0 +1,97 @@
+# CNB 云原生构建质检流水线配置
+# 文档参考：
+# - 语法手册：https://docs.cnb.cool/zh/build/grammar.md
+# - 构建节点：https://docs.cnb.cool/zh/build/build-node.md
+# - 触发规则：https://docs.cnb.cool/zh/build/trigger-rule.md
+
+.check-workspace: &check-workspace
+  name: Node 24 分层、全量单测、离线基线与构建一致性校验
+  image: node:24-bookworm-slim
+  script: |
+    set -eu
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 git ca-certificates >/dev/null
+    if ! command -v pnpm >/dev/null 2>&1; then
+      npm install -g pnpm@12.22.0
+    fi
+    pnpm install --frozen-lockfile
+    python3 -B -c "import tomllib, pathlib; tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))"
+    pnpm run check
+    pnpm run layering
+    pnpm run test:ci
+    node scripts/aegis-cli.mjs eval | node --input-type=module -e '
+      import fs from "node:fs";
+      const data = JSON.parse(fs.readFileSync(0, "utf8"));
+      const local = data.modes && data.modes["local-only"];
+      if (!local || local.f1 !== 1 || local.fpr !== 0) {
+        console.error("Unexpected eval metrics:", data);
+        process.exit(1);
+      }
+      const diff = data.baselineDiff || {};
+      if (
+        (diff.allowToBlock || []).length ||
+        (diff.blockToAllow || []).length ||
+        (diff.added || []).length ||
+        (diff.removed || []).length
+      ) {
+        console.error("Non-empty baselineDiff:", diff);
+        process.exit(1);
+      }
+      console.log("Eval OK:", { sampleCount: data.sampleCount, f1: local.f1, fpr: local.fpr });
+    '
+    pnpm run build:console
+    git diff --exit-code packages/console/dist/
+
+.check-python-media: &check-python-media
+  name: Python 3.12 含 Pillow 全量媒体校验 (0 skipped)
+  image: python:3.12-slim
+  script: |
+    set -eu
+    pip install --no-cache-dir "Pillow>=10.0.0"
+    python3 -B - <<'EOF'
+    import sys
+    import unittest
+
+    loader = unittest.TestLoader()
+    suite = loader.discover("plugins/llm-guard/test", pattern="*_suite.py")
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if not result.wasSuccessful() or result.skipped:
+        print(
+            f"Expected 0 failures/errors/skipped with Pillow installed, got "
+            f"failures={len(result.failures)}, errors={len(result.errors)}, skipped={len(result.skipped)}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    EOF
+    python3 -B -m unittest discover -s plugins/rule-fence/test -p '*_suite.py' -v
+
+main:
+  push:
+    - name: 主分支推送自动化质检
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 4
+      lock:
+        key: ci_main_push
+        cancel-in-progress: true
+      stages:
+        - *check-workspace
+        - *check-python-media
+
+  pull_request:
+    - name: PR 自动化质检
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 4
+      stages:
+        - *check-workspace
+        - *check-python-media
+
+  web_trigger_check:
+    - name: 手动运行全量质检
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 4
+      stages:
+        - *check-workspace
+        - *check-python-media

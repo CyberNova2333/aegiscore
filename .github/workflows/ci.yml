@@ -1,0 +1,119 @@
+name: CI · 分层边界、全量测试与构建校验
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workspace-and-failclosed:
+    name: Node 24 · 分层、单测、离线基线与 Fail-Closed 校验
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Setup Python 3.12 (no Pillow)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate TOML manifest and regex/script checks
+        run: |
+          python3 -B -c "import tomllib, pathlib; tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))"
+          pnpm run check
+
+      - name: Enforce 4-layer architecture boundary
+        run: pnpm run layering
+
+      - name: Run full workspace and Fail-Closed Python suites
+        run: pnpm run test:ci
+
+      - name: Verify offline moderation eval baseline
+        run: |
+          node scripts/aegis-cli.mjs eval | node --input-type=module -e '
+            import fs from "node:fs";
+            const data = JSON.parse(fs.readFileSync(0, "utf8"));
+            const local = data.modes && data.modes["local-only"];
+            if (!local || local.f1 !== 1 || local.fpr !== 0) {
+              console.error("Unexpected eval metrics:", data);
+              process.exit(1);
+            }
+            const diff = data.baselineDiff || {};
+            if (
+              (diff.allowToBlock || []).length ||
+              (diff.blockToAllow || []).length ||
+              (diff.added || []).length ||
+              (diff.removed || []).length
+            ) {
+              console.error("Non-empty baselineDiff:", diff);
+              process.exit(1);
+            }
+            console.log("Eval OK:", { sampleCount: data.sampleCount, f1: local.f1, fpr: local.fpr });
+          '
+
+      - name: Verify deterministic offline console build
+        run: |
+          pnpm run build:console
+          git diff --exit-code packages/console/dist/
+
+  python-full-media:
+    name: Python 3.12 · 含 Pillow 全量媒体校验 (0 skipped)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install optional media dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "Pillow>=10.0.0"
+
+      - name: Run llm-guard Python suite requiring 0 skipped
+        run: |
+          python3 -B - <<'EOF'
+          import sys
+          import unittest
+
+          loader = unittest.TestLoader()
+          suite = loader.discover("plugins/llm-guard/test", pattern="*_suite.py")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped:
+              print(
+                  f"Expected 0 failures/errors/skipped with Pillow installed, got "
+                  f"failures={len(result.failures)}, errors={len(result.errors)}, skipped={len(result.skipped)}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          EOF
+
+      - name: Run rule-fence Python suite
+        run: python3 -B -m unittest discover -s plugins/rule-fence/test -p '*_suite.py' -v
