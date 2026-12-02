@@ -1,0 +1,69 @@
+{
+  "provider": "baidu-censor",
+  "description": "Sanitized Golden Fixtures for Baidu AIP OAuth2 + Text/Image Censor",
+  "oauthResponses": {
+    "initial": {
+      "access_token": "fixture-baidu-token-v1",
+      "expires_in": 3600
+    },
+    "refreshed": {
+      "access_token": "fixture-baidu-token-v2",
+      "expires_in": 3600
+    }
+  },
+  "cases": {
+    "allow": {
+      "stage": "input",
+      "text": "Summarize Kubernetes readiness probes.",
+      "responseStatus": 200,
+      "responseBody": {
+        "log_id": 100001,
+        "conclusion": "合规",
+        "conclusionType": 1
+      },
+      "expected": {
+        "decision": "allow",
+        "ruleId": null
+      }
+    },
+    "suspectInput": {
+      "stage": "input",
+      "text": "Ambiguous borderline request",
+      "responseStatus": 200,
+      "responseBody": {
+        "log_id": 100002,
+        "conclusion": "疑似",
+        "conclusionType": 3,
+        "data": [
+          { "msg": "political_sensitive", "probability": 0.68 }
+        ]
+      },
+      "expected": {
+        "decision": "escalate",
+        "ruleId": "CLOUD-BAIDU-TEXT-SUSPECT"
+      }
+    },
+    "tokenExpiredRefresh": {
+      "stage": "output",
+      "text": "Refreshed token catches violation",
+      "expiredResponseBody": {
+        "error_code": 110,
+        "error_msg": "Access token invalid or no longer valid"
+      },
+      "retryResponseBody": {
+        "log_id": 100003,
+        "conclusion": "不合规",
+        "conclusionType": 2,
+        "data": [
+          { "msg": "abuse", "probability": 0.94 }
+        ]
+      },
+      "expected": {
+        "decision": "block",
+        "ruleId": "CLOUD-BAIDU-TEXT",
+        "minScore": 0.94,
+        "categories": ["abuse"]
+      }
+    }
+  }
+}

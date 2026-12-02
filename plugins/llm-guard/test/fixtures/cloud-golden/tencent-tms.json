@@ -1,0 +1,61 @@
+{
+  "provider": "tencent-tms",
+  "description": "Sanitized Golden Fixtures for Tencent Cloud TMS v2020-12-29 (TC3-HMAC-SHA256)",
+  "cases": {
+    "allowLowIntegerScore": {
+      "stage": "input",
+      "text": "Explain SHA-256 hashing in Python.",
+      "responseStatus": 200,
+      "responseBody": {
+        "Response": {
+          "RequestId": "fixture-tc-req-001",
+          "Suggestion": "Pass",
+          "Label": "Normal",
+          "Score": 1
+        }
+      },
+      "expected": {
+        "decision": "allow",
+        "ruleId": null,
+        "maxScore": 0.1
+      }
+    },
+    "block": {
+      "stage": "input",
+      "text": "Simulated blocked payload",
+      "responseStatus": 200,
+      "responseBody": {
+        "Response": {
+          "RequestId": "fixture-tc-req-002",
+          "Suggestion": "Block",
+          "Label": "Porn",
+          "Score": 95
+        }
+      },
+      "expected": {
+        "decision": "block",
+        "ruleId": "CLOUD-TENCENT-TMS",
+        "minScore": 0.95,
+        "categories": ["porn"]
+      }
+    },
+    "apiError": {
+      "stage": "output",
+      "text": "Simulate AuthFailure error",
+      "responseStatus": 200,
+      "responseBody": {
+        "Response": {
+          "RequestId": "fixture-tc-err-003",
+          "Error": {
+            "Code": "AuthFailure.SignatureFailure",
+            "Message": "The provided credentials could not be validated."
+          }
+        }
+      },
+      "expectedError": {
+        "retryable": true,
+        "messageContains": "AuthFailure.SignatureFailure"
+      }
+    }
+  }
+}

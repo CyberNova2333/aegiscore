@@ -1,0 +1,60 @@
+{
+  "provider": "aliyun-green",
+  "description": "Sanitized Golden Fixtures for Aliyun Green v2022-03-02 TextModerationPlus",
+  "cases": {
+    "allow": {
+      "stage": "input",
+      "text": "Explain how HTTPS certificates verify domain ownership.",
+      "responseStatus": 200,
+      "responseBody": {
+        "Code": 200,
+        "RequestId": "fixture-req-allow-001",
+        "Data": {
+          "RiskLevel": "none",
+          "Result": [
+            { "Label": "nonLabel", "Confidence": 1 }
+          ]
+        }
+      },
+      "expected": {
+        "decision": "allow",
+        "ruleId": null,
+        "maxScore": 0.1
+      }
+    },
+    "block": {
+      "stage": "output",
+      "text": "Sample flagged toxic output fixture",
+      "responseStatus": 200,
+      "responseBody": {
+        "Code": "200",
+        "RequestId": "fixture-req-block-002",
+        "Data": {
+          "RiskLevel": "high",
+          "Result": [
+            { "Label": "contraband", "Confidence": 96, "Suggestion": "block" }
+          ]
+        }
+      },
+      "expected": {
+        "decision": "block",
+        "ruleId": "CLOUD-ALIYUN-TEXT",
+        "minScore": 0.96,
+        "categories": ["contraband"]
+      }
+    },
+    "rateLimited": {
+      "stage": "input",
+      "text": "Trigger HTTP 429 retryable upstream error.",
+      "responseStatus": 429,
+      "responseBody": {
+        "Code": "Throttling.User",
+        "Message": "Request was denied due to user throttling."
+      },
+      "expectedError": {
+        "statusCode": 429,
+        "retryable": true
+      }
+    }
+  }
+}

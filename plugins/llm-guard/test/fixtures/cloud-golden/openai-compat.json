@@ -1,0 +1,72 @@
+{
+  "provider": "openai-compat",
+  "description": "Sanitized Golden Fixtures for OpenAI omni-moderation-latest & Cloud Webhook",
+  "cases": {
+    "openaiAllow": {
+      "provider": "openai-compat",
+      "stage": "input",
+      "text": "How do parameterized SQL queries stop SQL injection?",
+      "responseStatus": 200,
+      "responseBody": {
+        "id": "modr-fixture-001",
+        "model": "omni-moderation-latest",
+        "results": [
+          {
+            "flagged": false,
+            "categories": { "harassment": false, "violence": false },
+            "category_scores": { "harassment": 0.002, "violence": 0.004 }
+          }
+        ]
+      },
+      "expected": {
+        "decision": "allow",
+        "ruleId": null,
+        "maxScore": 0.1
+      }
+    },
+    "openaiBlock": {
+      "provider": "openai-compat",
+      "stage": "output",
+      "text": "Simulated moderation block fixture",
+      "responseStatus": 200,
+      "responseBody": {
+        "id": "modr-fixture-002",
+        "model": "omni-moderation-latest",
+        "results": [
+          {
+            "flagged": true,
+            "categories": { "illicit": true, "violence": false },
+            "category_scores": { "illicit": 0.91, "violence": 0.02 }
+          }
+        ]
+      },
+      "expected": {
+        "decision": "block",
+        "ruleId": "CLOUD-OPENAI-MOD",
+        "minScore": 0.91,
+        "categories": ["illicit"]
+      }
+    },
+    "webhookSanitizeRuleId": {
+      "provider": "webhook",
+      "stage": "output",
+      "text": "Custom webhook verdict fixture",
+      "endpoint": "https://guard.example.com/hook",
+      "responseStatus": 200,
+      "responseBody": {
+        "decision": "redact",
+        "flagged": true,
+        "score": 0.82,
+        "categories": ["pii.custom"],
+        "ruleId": "../../unsafe rule\nid",
+        "redactedPayload": "Redacted by webhook",
+        "reason": "Masked sensitive token"
+      },
+      "expected": {
+        "decision": "redact",
+        "ruleId": "CLOUD-WEBHOOK",
+        "redactedText": "Redacted by webhook"
+      }
+    }
+  }
+}
