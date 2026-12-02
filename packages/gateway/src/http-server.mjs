@@ -52,6 +52,64 @@ function sendJson(res, status, data, extraHeaders = {}) {
   res.end(raw);
 }
 
+function sendText(res, status, text, contentType = 'text/plain; charset=utf-8', extraHeaders = {}) {
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
+  const raw = Buffer.from(String(text || ''), 'utf8');
+  res.writeHead(status, {
+    'Content-Type': contentType,
+    'Content-Length': String(raw.length),
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
+  });
+  res.end(raw);
+}
+
+function renderPrometheusMetrics({ uptimeSec, inFlight, maxInFlightRequests, telemetry, workers }) {
+  const num = val => (Number.isFinite(Number(val)) ? Number(val) : 0);
+  const lines = [
+    '# HELP aegis_gateway_uptime_seconds Gateway HTTP server uptime in seconds.',
+    '# TYPE aegis_gateway_uptime_seconds gauge',
+    `aegis_gateway_uptime_seconds ${num(uptimeSec)}`,
+    '# HELP aegis_gateway_inflight_requests Current in-flight requests admitted by the gateway.',
+    '# TYPE aegis_gateway_inflight_requests gauge',
+    `aegis_gateway_inflight_requests ${num(inFlight)}`,
+    '# HELP aegis_gateway_max_inflight_requests Configured maximum concurrent requests.',
+    '# TYPE aegis_gateway_max_inflight_requests gauge',
+    `aegis_gateway_max_inflight_requests ${num(maxInFlightRequests)}`,
+    '# HELP aegis_moderation_requests_total Total moderation requests dispatched.',
+    '# TYPE aegis_moderation_requests_total counter',
+    `aegis_moderation_requests_total ${num(telemetry?.totalRequests)}`,
+    '# HELP aegis_moderation_decisions_total Total moderation outcomes by decision.',
+    '# TYPE aegis_moderation_decisions_total counter',
+    `aegis_moderation_decisions_total{decision="allow"} ${num(telemetry?.allowed)}`,
+    `aegis_moderation_decisions_total{decision="block"} ${num(telemetry?.blocked)}`,
+    `aegis_moderation_decisions_total{decision="redact"} ${num(telemetry?.redacted)}`,
+    `aegis_moderation_decisions_total{decision="escalate"} ${num(telemetry?.escalated)}`,
+    '# HELP aegis_moderation_stream_sessions_total Total streaming moderation sessions started.',
+    '# TYPE aegis_moderation_stream_sessions_total counter',
+    `aegis_moderation_stream_sessions_total ${num(telemetry?.streamSessions)}`,
+    '# HELP aegis_moderation_latency_ms Moderation pipeline request latency quantiles in milliseconds.',
+    '# TYPE aegis_moderation_latency_ms gauge',
+    `aegis_moderation_latency_ms{quantile="0.5"} ${num(telemetry?.latencyMs?.p50)}`,
+    `aegis_moderation_latency_ms{quantile="0.95"} ${num(telemetry?.latencyMs?.p95)}`,
+    `aegis_moderation_latency_ms{quantile="0.99"} ${num(telemetry?.latencyMs?.p99)}`,
+    '# HELP aegis_worker_rss_bytes Last observed RSS memory usage of out-of-process workers in bytes.',
+    '# TYPE aegis_worker_rss_bytes gauge',
+    '# HELP aegis_worker_recycles_total Total idle RSS watchdog worker recycles.',
+    '# TYPE aegis_worker_recycles_total counter',
+    '# HELP aegis_worker_running Whether the out-of-process worker child process is running (1/0).',
+    '# TYPE aegis_worker_running gauge',
+  ];
+  for (const [rawName, wm] of Object.entries(workers || {})) {
+    const label = String(rawName || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_');
+    lines.push(`aegis_worker_rss_bytes{worker="${label}"} ${num(wm?.lastWorkerRssBytes)}`);
+    lines.push(`aegis_worker_recycles_total{worker="${label}"} ${num(wm?.recycleCount)}`);
+    lines.push(`aegis_worker_running{worker="${label}"} ${wm?.running ? 1 : 0}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 async function readJsonBody(req, { maxBytes = MAX_REQUEST_BYTES, timeoutMs = 15000 } = {}) {
   const chunks = [];
   let bytes = 0;
@@ -369,10 +427,12 @@ export async function createAegisHttpServer({
   getStatusMeta = () => ({}),
   getInjectionAlerts = () => ({ activeCount: 0, items: [] }),
   getAlertDeliveries = () => [],
+  getWorkerMetrics = () => ({}),
 } = {}) {
   if (!dispatch) throw new Error('createAegisHttpServer requires a moderation dispatch pipeline.');
   let boundPort = port;
   let activeRequests = 0;
+  const startedAt = Date.now();
   if (!Number.isInteger(maxInFlightRequests) || maxInFlightRequests < 1 || maxInFlightRequests > 1024) throw new RangeError("Invalid maximum concurrent requests.");
   if (allowUnauthenticatedLoopback && !isLoopbackHost(host)) throw new Error("Unauthenticated preview is restricted to loopback.");
 
@@ -401,7 +461,7 @@ export async function createAegisHttpServer({
       }
 
       if (!isReady()) return sendJson(res, 503, { error: { message: 'Moderation service is not ready.', type: 'service_unavailable' } });
-      const adminRoute = req.method === 'GET' && ['/v1/status', '/v1/alerts'].includes(pathname);
+      const adminRoute = req.method === 'GET' && ['/v1/status', '/v1/alerts', '/v1/metrics'].includes(pathname);
       if (!authorizeApiKey(req, adminRoute)) {
         return sendJson(res, 401, { error: { message: 'Invalid or missing gateway API key.', type: 'authentication_error' } });
       }
@@ -427,6 +487,29 @@ export async function createAegisHttpServer({
           status: 'ok',
           alerts: getInjectionAlerts(),
           deliveries: getAlertDeliveries(),
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/metrics') {
+        const telemetry = dispatch.getTelemetry();
+        const workers = getWorkerMetrics() || {};
+        const uptimeSec = Math.round(((Date.now() - startedAt) / 1000) * 1000) / 1000;
+        if (reqUrl.searchParams.get('format') === 'prometheus') {
+          return sendText(
+            res,
+            200,
+            renderPrometheusMetrics({ uptimeSec, inFlight: activeRequests, maxInFlightRequests, telemetry, workers }),
+            'text/plain; version=0.0.4; charset=utf-8',
+          );
+        }
+        return sendJson(res, 200, {
+          status: 'ok',
+          service: 'aegis-core',
+          uptimeSec,
+          inFlight: activeRequests,
+          maxInFlightRequests,
+          telemetry,
+          workers,
         });
       }
 

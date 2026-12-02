@@ -350,10 +350,15 @@ export async function apply(ctx, cfg = {}) {
     timeoutMs: cfg.timeoutMs,
     serviceToken: cfg.serviceToken || null,
     inspectTransport: cfg.inspectTransport || null,
+    maxWorkerRssBytes: cfg.maxWorkerRssBytes,
+    rssCheckIntervalMs: cfg.rssCheckIntervalMs,
   });
 
   if (typeof cfg.onRegisterRegexValidator === 'function') {
     cfg.onRegisterRegexValidator((patterns, opts) => client.validateRegexes(patterns, opts));
+  }
+  if (typeof cfg.onRegisterMetricsProvider === 'function' && typeof client.getMetrics === 'function') {
+    cfg.onRegisterMetricsProvider(() => client.getMetrics());
   }
 
   const stats = {
@@ -1152,6 +1157,9 @@ export async function apply(ctx, cfg = {}) {
     }
     if (typeof cfg.onRegisterRegexValidator === 'function') {
       try { cfg.onRegisterRegexValidator(null); } catch {}
+    }
+    if (typeof cfg.onRegisterMetricsProvider === 'function') {
+      try { cfg.onRegisterMetricsProvider(null); } catch {}
     }
     if (!cfg.client && typeof client.close === 'function') {
       await client.close();

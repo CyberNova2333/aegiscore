@@ -7,7 +7,15 @@ import { sha256Hex } from './host-safety.mjs';
 export { ContentBlockedError };
 
 const MAX_RECENT_TELEMETRY = 40;
+const MAX_LATENCY_SAMPLES = 512;
 const VERDICT_SEVERITY = Object.freeze({ allow: 0, escalate: 1, redact: 2, block: 3 });
+
+function percentile(samples, pct) {
+  if (!Array.isArray(samples) || samples.length === 0) return 0;
+  const sorted = samples.slice().sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(pct * sorted.length) - 1));
+  return Math.round(sorted[idx] * 1000) / 1000;
+}
 const STREAM_CONTROL_KEYS = new Set([
   'blocked',
   'heldBack',
@@ -67,6 +75,7 @@ export function createModerationDispatchPipeline({
     if (!isReady()) throw Object.assign(new Error("Moderation service is not ready."), { status: 503 });
   }
   const inflight = new Map();
+  const latencyRing = [];
   const telemetry = {
     totalRequests: 0,
     allowed: 0,
@@ -96,6 +105,12 @@ export function createModerationDispatchPipeline({
   }
 
   function pushTelemetry(entry) {
+    if (Number.isFinite(entry?.latencyMs) && entry.latencyMs >= 0) {
+      latencyRing.push(entry.latencyMs);
+      if (latencyRing.length > MAX_LATENCY_SAMPLES) {
+        latencyRing.shift();
+      }
+    }
     telemetry.recent.unshift({
       time: new Date().toISOString(),
       ...entry,
@@ -684,6 +699,12 @@ export function createModerationDispatchPipeline({
       escalated: telemetry.escalated,
       streamSessions: telemetry.streamSessions,
       inflight: inflight.size,
+      latencyMs: {
+        samples: latencyRing.length,
+        p50: percentile(latencyRing, 0.5),
+        p95: percentile(latencyRing, 0.95),
+        p99: percentile(latencyRing, 0.99),
+      },
       recent: telemetry.recent.slice(0, 20),
     }),
   });

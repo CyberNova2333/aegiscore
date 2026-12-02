@@ -716,3 +716,58 @@ test('rule-fence: non-text stream chunks with text, output modalityPackets, and 
     await env.dispose();
   }
 });
+
+test('rule-fence: worker /api/status exposes metrics and RSS watchdog recycles idle worker cleanly', async () => {
+  const client = createRuleFenceClient({
+    spawnService: true,
+    timeoutMs: 8000,
+    maxWorkerRssBytes: 1,
+    rssCheckIntervalMs: 0,
+  });
+  try {
+    await client.ensureRunning();
+    const res1 = await client.inspect({
+      protocolVersion: 2,
+      stage: 'input',
+      requestId: 'rf-rss-1',
+      route: '/v1/chat/completions',
+      payload: { text: 'hello safe' },
+      modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: 'hello safe' }],
+    }, { enabled: true });
+    assert.equal(res1.verdict.decision, 'allow');
+
+    const health = await client.getHealth();
+    assert.equal(health.status, 'ok');
+    assert.ok(health.metrics.rssBytes > 0);
+    assert.ok(health.metrics.requestsTotal >= 1);
+    assert.ok(health.metrics.p50LatencyMs >= 0);
+    const firstPid = health.metrics.pid;
+
+    const memCheck = await client.checkWorkerMemory();
+    assert.equal(memCheck.checked, true);
+    assert.equal(memCheck.recycled, true);
+    assert.equal(memCheck.deferred, false);
+    assert.ok(memCheck.rssBytes > 1);
+
+    const metricsBeforeRespawn = client.getMetrics();
+    assert.equal(metricsBeforeRespawn.recycleCount, 1);
+    assert.equal(metricsBeforeRespawn.running, false);
+
+    // Next inspect must transparently respawn a fresh worker with a new PID.
+    const res2 = await client.inspect({
+      protocolVersion: 2,
+      stage: 'input',
+      requestId: 'rf-rss-2',
+      route: '/v1/chat/completions',
+      payload: { text: 'hello safe again' },
+      modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: 'hello safe again' }],
+    }, { enabled: true });
+    assert.equal(res2.verdict.decision, 'allow');
+    const health2 = await client.getHealth();
+    assert.notEqual(health2.metrics.pid, firstPid);
+    assert.equal(client.getMetrics().recycleCount, 1);
+    assert.equal(client.getMetrics().running, true);
+  } finally {
+    await client.close();
+  }
+});

@@ -159,7 +159,12 @@ export async function apply(ctx, cfg = {}) {
     serviceToken: cfg.serviceToken || null,
     secretsFacade,
     inspectTransport: cfg.inspectTransport || null,
+    maxWorkerRssBytes: cfg.maxWorkerRssBytes,
+    rssCheckIntervalMs: cfg.rssCheckIntervalMs,
   });
+  if (typeof cfg.onRegisterMetricsProvider === 'function' && typeof client.getMetrics === 'function') {
+    cfg.onRegisterMetricsProvider(() => client.getMetrics());
+  }
 
   const correlation = createInvocationCorrelationStore();
   const correlationAbortCleanups = new Map();
@@ -752,6 +757,9 @@ export async function apply(ctx, cfg = {}) {
       detachCorrelationAbort(reqId);
     }
     correlation.dispose();
+    if (typeof cfg.onRegisterMetricsProvider === 'function') {
+      try { cfg.onRegisterMetricsProvider(null); } catch {}
+    }
     if (!cfg.client && typeof client.close === 'function') await client.close();
   }, 'llm-guard:close');
 }

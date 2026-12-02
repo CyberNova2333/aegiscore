@@ -135,6 +135,7 @@ export async function startAegisDaemon({
   let consoleServerUrl = null;
   let alertSecretsFacade = null;
   let validateRuleFenceRegexes = null;
+  const workerMetricsProviders = new Map();
 
   const getEffectiveBlockedOrigins = () => [
     ...new Set([
@@ -355,6 +356,7 @@ export async function startAegisDaemon({
         }),
         getInjectionAlerts: () => injectionAlerts.list(),
         getAlertDeliveries: () => injectionAlerts.listDeliveries({ limit: 30 }),
+        getWorkerMetrics: () => Object.fromEntries([...workerMetricsProviders.entries()].map(([k, fn]) => [k, fn()])),
         onModerationAlert: event => recordAlertHitSafe(event),
         record,
       },
@@ -396,6 +398,10 @@ export async function startAegisDaemon({
           onRegisterRegexValidator: fn => {
             validateRuleFenceRegexes = typeof fn === 'function' ? fn : null;
           },
+          onRegisterMetricsProvider: fn => {
+            if (typeof fn === 'function') workerMetricsProviders.set('rule-fence', fn);
+            else workerMetricsProviders.delete('rule-fence');
+          },
           ...(ruleFence && typeof ruleFence === 'object' ? ruleFence : {}),
         },
         trust: { signed: true, trustLevel: 'official', autoApproveTrusted: true },
@@ -419,6 +425,10 @@ export async function startAegisDaemon({
             fallback: null,
             requirePrivateState,
           }),
+          onRegisterMetricsProvider: fn => {
+            if (typeof fn === 'function') workerMetricsProviders.set('llm-guard', fn);
+            else workerMetricsProviders.delete('llm-guard');
+          },
           ...(llmGuard && typeof llmGuard === 'object' ? llmGuard : {}),
         },
         trust: { signed: true, trustLevel: 'official', autoApproveTrusted: true },

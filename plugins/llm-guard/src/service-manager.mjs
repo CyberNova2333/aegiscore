@@ -11,6 +11,22 @@ import {
 
 const PLUGIN_ROOT = path.resolve(import.meta.dirname, '..');
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_WORKER_RSS_BYTES = 512 * 1024 * 1024;
+
+function resolveDefaultMaxWorkerRssBytes() {
+  const raw = process.env.AEGIS_WORKER_MAX_RSS_MB;
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const mb = Number(raw);
+    if (Number.isFinite(mb) && mb >= 0) return Math.trunc(mb * 1024 * 1024);
+  }
+  return DEFAULT_MAX_WORKER_RSS_BYTES;
+}
+
+function normalizeMaxWorkerRssBytes(raw) {
+  if (raw === undefined || raw === null) return resolveDefaultMaxWorkerRssBytes();
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : resolveDefaultMaxWorkerRssBytes();
+}
 
 const PROVIDER_SECRET_KEYS = Object.freeze({
   'openai-compat': Object.freeze(['OPENAI_API_KEY']),
@@ -178,17 +194,50 @@ export function createModerationEngineClient({
   serviceToken = null,
   secretsFacade = null,
   inspectTransport = null,
+  maxWorkerRssBytes = undefined,
+  rssCheckIntervalMs = 30000,
 } = {}) {
   const safeHost = assertLoopbackHost(host);
   const boundedTimeoutMs = normalizeTimeoutMs(timeoutMs, 15000);
+  const effectiveMaxRssBytes = normalizeMaxWorkerRssBytes(maxWorkerRssBytes);
+  const effectiveCheckIntervalMs = Number.isFinite(Number(rssCheckIntervalMs)) && Number(rssCheckIntervalMs) > 0
+    ? Math.max(50, Math.trunc(Number(rssCheckIntervalMs)))
+    : 0;
   let activeBaseUrl = baseUrl ? assertLoopbackUrl(baseUrl) : null;
   let child = null;
   let starting = null;
+  let recycling = null;
   let closed = false;
   let activeToken = typeof serviceToken === 'string' && serviceToken ? serviceToken : null;
+  let inFlightCount = 0;
+  let recycleCount = 0;
+  let lastWorkerRssBytes = 0;
+  let lastWorkerPid = null;
+  let pendingRecycle = false;
+
+  async function recycleIdleChild() {
+    if (recycling) return recycling;
+    if (closed || !spawnService || !child || inFlightCount > 0) return false;
+    const proc = child;
+    pendingRecycle = false;
+    child = null;
+    activeBaseUrl = null;
+    if (spawnService) activeToken = null;
+    recycleCount += 1;
+    recycling = (async () => {
+      await terminateChildProcess(proc);
+      return true;
+    })().finally(() => {
+      recycling = null;
+    });
+    return recycling;
+  }
 
   async function ensureRunning({ signal } = {}) {
     if (typeof inspectTransport === 'function') return 'in-process://mock-transport';
+    if (closed) throw new Error('LLM moderation engine client is closed.');
+    if (signal?.aborted) throw new Error('LLM moderation request cancelled.');
+    if (recycling) await recycling.catch(() => {});
     if (closed) throw new Error('LLM moderation engine client is closed.');
     if (signal?.aborted) throw new Error('LLM moderation request cancelled.');
     if (activeBaseUrl && !spawnService) return activeBaseUrl;
@@ -216,6 +265,7 @@ export function createModerationEngineClient({
           },
         );
         child = proc;
+        lastWorkerPid = proc.pid ?? lastWorkerPid;
         activeToken = spawnToken;
         let exited = false;
         let spawnErr = null;
@@ -226,6 +276,7 @@ export function createModerationEngineClient({
           exited = true;
           if (child === proc) {
             child = null;
+            pendingRecycle = false;
             if (spawnService) { activeBaseUrl = null; activeToken = null; }
           }
         });
@@ -294,6 +345,7 @@ export function createModerationEngineClient({
 
   async function inspect(inspectRequest, config, { signal } = {}) {
     const stage = inspectRequest?.stage || 'input';
+    inFlightCount += 1;
     try {
       const auth = resolveScopedAuthCredentials(secretsFacade, config);
       const body = { request: inspectRequest, config, auth };
@@ -343,6 +395,11 @@ export function createModerationEngineClient({
         ),
         telemetry: { engineUsed: 'fail-closed', fallbackUsed: false },
       };
+    } finally {
+      inFlightCount = Math.max(0, inFlightCount - 1);
+      if (pendingRecycle && inFlightCount === 0 && !closed && !recycling) {
+        void recycleIdleChild().catch(() => {});
+      }
     }
   }
 
@@ -357,12 +414,65 @@ export function createModerationEngineClient({
     }
   }
 
+  async function checkWorkerMemory({ signal } = {}) {
+    if (!spawnService || closed || typeof inspectTransport === 'function' || !activeBaseUrl || !child || effectiveMaxRssBytes <= 0) {
+      return { checked: false, recycled: false, deferred: false, rssBytes: lastWorkerRssBytes };
+    }
+    const probeUrl = activeBaseUrl;
+    const probeToken = activeToken;
+    try {
+      const res = await httpJsonRequest(probeUrl, '/api/status', { timeoutMs: 1200, signal, token: probeToken });
+      if (res.status !== 200 || !res.data || closed || activeBaseUrl !== probeUrl) {
+        return { checked: false, recycled: false, deferred: false, rssBytes: lastWorkerRssBytes };
+      }
+      const rssBytes = Number(res.data?.metrics?.rssBytes) || 0;
+      const pid = Number(res.data?.metrics?.pid) || lastWorkerPid;
+      lastWorkerRssBytes = rssBytes;
+      lastWorkerPid = pid;
+      if (rssBytes > effectiveMaxRssBytes) {
+        pendingRecycle = true;
+        if (inFlightCount === 0) {
+          const recycled = await recycleIdleChild();
+          return { checked: true, recycled, deferred: false, rssBytes };
+        }
+        return { checked: true, recycled: false, deferred: true, rssBytes };
+      }
+      return { checked: true, recycled: false, deferred: false, rssBytes };
+    } catch {
+      return { checked: false, recycled: false, deferred: false, rssBytes: lastWorkerRssBytes };
+    }
+  }
+
+  function getMetrics() {
+    return {
+      running: Boolean(child && child.exitCode === null && child.signalCode === null),
+      pid: child?.pid ?? lastWorkerPid,
+      inFlight: inFlightCount,
+      recycleCount,
+      pendingRecycle,
+      lastWorkerRssBytes,
+      maxWorkerRssBytes: effectiveMaxRssBytes,
+    };
+  }
+
+  const watchdogTimer = (spawnService && effectiveMaxRssBytes > 0 && effectiveCheckIntervalMs > 0)
+    ? setInterval(() => {
+        if (!closed && child && activeBaseUrl) {
+          void checkWorkerMemory().catch(() => {});
+        }
+      }, effectiveCheckIntervalMs)
+    : null;
+  watchdogTimer?.unref?.();
+
   async function close() {
     closed = true;
+    if (watchdogTimer) clearInterval(watchdogTimer);
     if (starting) await starting.catch(() => {});
+    if (recycling) await recycling.catch(() => {});
     const proc = child;
     child = null;
     activeBaseUrl = null;
+    pendingRecycle = false;
     if (spawnService) activeToken = null;
     await terminateChildProcess(proc);
   }
@@ -371,6 +481,8 @@ export function createModerationEngineClient({
     ensureRunning,
     inspect,
     getHealth,
+    checkWorkerMemory,
+    getMetrics,
     close,
     isClosed: () => closed,
     getBaseUrl: () => activeBaseUrl,

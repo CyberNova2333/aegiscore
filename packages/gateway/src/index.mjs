@@ -107,6 +107,7 @@ export async function apply(ctx, config = {}) {
       getStatusMeta: () => config.getStatusMeta?.() || {},
       getInjectionAlerts: () => config.getInjectionAlerts?.() || { activeCount: 0, items: [] },
       getAlertDeliveries: () => config.getAlertDeliveries?.() || [],
+      getWorkerMetrics: () => config.getWorkerMetrics?.() || {},
     });
   }
 

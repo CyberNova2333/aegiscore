@@ -4,16 +4,25 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import signal
 import socket
+import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict
+from typing import Any, Dict, Tuple
+
+try:
+    import resource
+except ImportError:
+    resource = None
 
 from .detector import evaluate_fence, validate_regex_patterns
 
@@ -34,6 +43,37 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+def _read_rss_bytes() -> Tuple[int, int]:
+    peak_rss = 0
+    if resource is not None:
+        try:
+            raw = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            if raw > 0:
+                peak_rss = raw if sys.platform == "darwin" else raw * 1024
+        except OSError:
+            peak_rss = 0
+    rss = peak_rss
+    try:
+        with open("/proc/self/statm", "r", encoding="utf-8") as fh:
+            parts = fh.read().split()
+        if len(parts) >= 2:
+            pages = int(parts[1])
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_size > 0:
+                rss = pages * page_size
+    except (OSError, ValueError):
+        pass
+    return rss, peak_rss
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int(math.ceil(pct * len(ordered))) - 1))
+    return round(ordered[idx], 3)
+
+
 class FenceHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -44,7 +84,46 @@ class FenceHTTPServer(ThreadingHTTPServer):
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         self._concurrency_sem = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
+        self._started_at = time.monotonic()
+        self._metrics_lock = threading.Lock()
+        self._in_flight = 0
+        self._requests_total = 0
+        self._errors_total = 0
+        self._latencies_ms: collections.deque[float] = collections.deque(maxlen=256)
         super().__init__(address, handler)
+
+    def begin_post(self) -> float:
+        with self._metrics_lock:
+            self._in_flight += 1
+            self._requests_total += 1
+        return time.monotonic()
+
+    def end_post(self, started: float, *, error: bool = False) -> None:
+        elapsed_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+        with self._metrics_lock:
+            self._in_flight = max(0, self._in_flight - 1)
+            if error:
+                self._errors_total += 1
+            self._latencies_ms.append(elapsed_ms)
+
+    def get_metrics(self) -> Dict[str, Any]:
+        rss_bytes, peak_rss_bytes = _read_rss_bytes()
+        with self._metrics_lock:
+            latencies = list(self._latencies_ms)
+            in_flight = self._in_flight
+            requests_total = self._requests_total
+            errors_total = self._errors_total
+        return {
+            "pid": os.getpid(),
+            "uptimeSec": round(max(0.0, time.monotonic() - self._started_at), 3),
+            "rssBytes": rss_bytes,
+            "peakRssBytes": peak_rss_bytes,
+            "inFlight": in_flight,
+            "requestsTotal": requests_total,
+            "errorsTotal": errors_total,
+            "p50LatencyMs": _percentile(latencies, 0.50),
+            "p95LatencyMs": _percentile(latencies, 0.95),
+        }
 
     def process_request(self, request, client_address):
         if not self._concurrency_sem.acquire(blocking=False):
@@ -105,6 +184,7 @@ def _make_handler():
             return
 
         def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
+            self._last_status = code
             # JSON escapes preserve every code point, including lone UTF-16
             # surrogates accepted by JSON parsers, without breaking the socket.
             raw = json.dumps(payload, ensure_ascii=True).encode("utf-8")
@@ -123,7 +203,12 @@ def _make_handler():
 
         def do_GET(self) -> None:
             if self.path.split("?", 1)[0] == "/api/status":
-                resp: Dict[str, Any] = {"status": "ok", "engine": "rule-fence", "protocolVersion": 2}
+                resp: Dict[str, Any] = {
+                    "status": "ok",
+                    "engine": "rule-fence",
+                    "protocolVersion": 2,
+                    "metrics": self.server.get_metrics(),
+                }
                 challenge = self.headers.get("X-Aegis-Challenge", "")
                 if challenge and SERVICE_TOKEN and len(challenge) <= 128:
                     resp["token_proof"] = hmac.new(
@@ -136,57 +221,66 @@ def _make_handler():
             self._send_json(404, {"error": "not_found"})
 
         def do_POST(self) -> None:
-            route = self.path.split("?", 1)[0]
-            if route not in ("/api/inspect", "/api/validate-regex"):
-                self._send_json(404, {"error": "not_found"})
-                return
-            if not self._authorize():
-                self._send_json(401, {"error": "unauthorized"})
-                return
+            self._last_status = 500
+            started = self.server.begin_post()
+            had_error = False
             try:
-                content_len = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                self._send_json(400, {"error": "invalid_content_length"})
-                return
-            if content_len <= 0 or content_len > MAX_BODY_BYTES:
-                self._send_json(413, {"error": "payload_too_large"})
-                return
-            try:
-                raw_bytes = self.rfile.read(content_len)
-                body = json.loads(raw_bytes.decode("utf-8"))
-            except (TimeoutError, socket.timeout, OSError):
-                self.close_connection = True
-                return
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                self._send_json(400, {"error": "invalid_json"})
-                return
-            if not isinstance(body, dict):
-                self._send_json(400, {"error": "invalid_body"})
-                return
-
-            if route == "/api/validate-regex":
-                patterns = body.get("patterns")
-                if not isinstance(patterns, list):
-                    self._send_json(400, {"error": "patterns must be a list"})
+                route = self.path.split("?", 1)[0]
+                if route not in ("/api/inspect", "/api/validate-regex"):
+                    self._send_json(404, {"error": "not_found"})
                     return
-                if len(patterns) > MAX_VALIDATE_PATTERNS:
-                    self._send_json(400, {"error": f"patterns cannot exceed {MAX_VALIDATE_PATTERNS} entries"})
+                if not self._authorize():
+                    self._send_json(401, {"error": "unauthorized"})
                     return
-                ok, err = validate_regex_patterns(patterns)
-                self._send_json(200 if ok else 400, {"ok": ok, **({"error": err} if err else {})})
-                return
+                try:
+                    content_len = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(400, {"error": "invalid_content_length"})
+                    return
+                if content_len <= 0 or content_len > MAX_BODY_BYTES:
+                    self._send_json(413, {"error": "payload_too_large"})
+                    return
+                try:
+                    raw_bytes = self.rfile.read(content_len)
+                    body = json.loads(raw_bytes.decode("utf-8"))
+                except (TimeoutError, socket.timeout, OSError):
+                    self.close_connection = True
+                    return
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_json(400, {"error": "invalid_json"})
+                    return
+                if not isinstance(body, dict):
+                    self._send_json(400, {"error": "invalid_body"})
+                    return
 
-            req_obj = body.get("request")
-            cfg_obj = body.get("config")
-            if not isinstance(req_obj, dict) or not isinstance(cfg_obj, dict):
-                self._send_json(400, {"error": "invalid_inspect_envelope"})
-                return
+                if route == "/api/validate-regex":
+                    patterns = body.get("patterns")
+                    if not isinstance(patterns, list):
+                        self._send_json(400, {"error": "patterns must be a list"})
+                        return
+                    if len(patterns) > MAX_VALIDATE_PATTERNS:
+                        self._send_json(400, {"error": f"patterns cannot exceed {MAX_VALIDATE_PATTERNS} entries"})
+                        return
+                    ok, err = validate_regex_patterns(patterns)
+                    self._send_json(200 if ok else 400, {"ok": ok, **({"error": err} if err else {})})
+                    return
 
-            text = _extract_text(req_obj)
-            stage = str(req_obj.get("stage") or "input")
-            request_id = str(req_obj.get("requestId") or "")
-            result = evaluate_fence(text, stage=stage, config=cfg_obj, request_id=request_id)
-            self._send_json(200, result)
+                req_obj = body.get("request")
+                cfg_obj = body.get("config")
+                if not isinstance(req_obj, dict) or not isinstance(cfg_obj, dict):
+                    self._send_json(400, {"error": "invalid_inspect_envelope"})
+                    return
+
+                text = _extract_text(req_obj)
+                stage = str(req_obj.get("stage") or "input")
+                request_id = str(req_obj.get("requestId") or "")
+                result = evaluate_fence(text, stage=stage, config=cfg_obj, request_id=request_id)
+                self._send_json(200, result)
+            except BaseException:
+                had_error = True
+                raise
+            finally:
+                self.server.end_post(started, error=had_error or self._last_status >= 400)
 
     return FenceHandler
 

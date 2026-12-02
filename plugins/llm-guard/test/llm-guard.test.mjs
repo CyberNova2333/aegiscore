@@ -726,3 +726,55 @@ test('llm-guard: round4 media stream chunks and final result items attach non-em
   assert.equal(finalPackets[0].inlineData, 'CAPTION_TEXT\nDOC_CAPTION');
   assert.deepEqual(finalPackets.slice(1).map(p => p.modality), ['image', 'document']);
 });
+
+test('llm-guard: worker /api/status exposes metrics and RSS watchdog recycles idle worker cleanly', async () => {
+  const client = createModerationEngineClient({
+    spawnService: true,
+    timeoutMs: 10000,
+    maxWorkerRssBytes: 1,
+    rssCheckIntervalMs: 0,
+  });
+  try {
+    await client.ensureRunning();
+    const res1 = await client.inspect({
+      protocolVersion: 2,
+      stage: 'input',
+      requestId: 'lg-rss-1',
+      route: '/v1/inspect',
+      payload: { text: 'safe input text' },
+      modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: 'safe input text' }],
+    }, { mode: 'local-only', policyProfile: 'balanced' });
+    assert.equal(res1.verdict.decision, 'allow');
+
+    const health = await client.getHealth();
+    assert.equal(health.status, 'ok');
+    assert.ok(health.metrics.rssBytes > 0);
+    assert.ok(health.metrics.requestsTotal >= 1);
+    assert.ok(health.metrics.p50LatencyMs >= 0);
+    const firstPid = health.metrics.pid;
+
+    const memCheck = await client.checkWorkerMemory();
+    assert.equal(memCheck.checked, true);
+    assert.equal(memCheck.recycled, true);
+    assert.equal(memCheck.deferred, false);
+    assert.ok(memCheck.rssBytes > 1);
+    assert.equal(client.getMetrics().recycleCount, 1);
+    assert.equal(client.getMetrics().running, false);
+
+    const res2 = await client.inspect({
+      protocolVersion: 2,
+      stage: 'input',
+      requestId: 'lg-rss-2',
+      route: '/v1/inspect',
+      payload: { text: 'safe input text two' },
+      modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: 'safe input text two' }],
+    }, { mode: 'local-only', policyProfile: 'balanced' });
+    assert.equal(res2.verdict.decision, 'allow');
+    const health2 = await client.getHealth();
+    assert.notEqual(health2.metrics.pid, firstPid);
+    assert.equal(client.getMetrics().recycleCount, 1);
+    assert.equal(client.getMetrics().running, true);
+  } finally {
+    await client.close();
+  }
+});

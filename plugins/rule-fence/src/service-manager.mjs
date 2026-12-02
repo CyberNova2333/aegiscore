@@ -13,6 +13,22 @@ import {
 const PLUGIN_ROOT = path.resolve(import.meta.dirname, '..');
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_STDOUT_BUF_CHARS = 16 * 1024;
+const DEFAULT_MAX_WORKER_RSS_BYTES = 512 * 1024 * 1024;
+
+function resolveDefaultMaxWorkerRssBytes() {
+  const raw = process.env.AEGIS_WORKER_MAX_RSS_MB;
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const mb = Number(raw);
+    if (Number.isFinite(mb) && mb >= 0) return Math.trunc(mb * 1024 * 1024);
+  }
+  return DEFAULT_MAX_WORKER_RSS_BYTES;
+}
+
+function normalizeMaxWorkerRssBytes(raw) {
+  if (raw === undefined || raw === null) return resolveDefaultMaxWorkerRssBytes();
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : resolveDefaultMaxWorkerRssBytes();
+}
 
 function formatLoopbackHostForUrl(host) {
   const bare = String(host || '').trim().replace(/^\[|\]$/g, '');
@@ -145,16 +161,49 @@ export function createRuleFenceClient({
   timeoutMs = 8000,
   serviceToken = null,
   inspectTransport = null,
+  maxWorkerRssBytes = undefined,
+  rssCheckIntervalMs = 30000,
 } = {}) {
   const safeHost = assertLoopbackHost(host);
+  const effectiveMaxRssBytes = normalizeMaxWorkerRssBytes(maxWorkerRssBytes);
+  const effectiveCheckIntervalMs = Number.isFinite(Number(rssCheckIntervalMs)) && Number(rssCheckIntervalMs) > 0
+    ? Math.max(50, Math.trunc(Number(rssCheckIntervalMs)))
+    : 0;
   let activeBaseUrl = baseUrl ? assertLoopbackUrl(baseUrl) : null;
   let child = null;
   let starting = null;
+  let recycling = null;
   let closed = false;
   let activeToken = typeof serviceToken === 'string' && serviceToken ? serviceToken : null;
+  let inFlightCount = 0;
+  let recycleCount = 0;
+  let lastWorkerRssBytes = 0;
+  let lastWorkerPid = null;
+  let pendingRecycle = false;
+
+  async function recycleIdleChild() {
+    if (recycling) return recycling;
+    if (closed || !spawnService || !child || inFlightCount > 0) return false;
+    const proc = child;
+    pendingRecycle = false;
+    child = null;
+    activeBaseUrl = null;
+    if (spawnService) activeToken = null;
+    recycleCount += 1;
+    recycling = (async () => {
+      await terminateChild(proc);
+      return true;
+    })().finally(() => {
+      recycling = null;
+    });
+    return recycling;
+  }
 
   async function ensureRunning({ signal } = {}) {
     if (typeof inspectTransport === 'function') return 'in-process://mock-fence';
+    if (closed) throw new Error('Rule-fence client is closed.');
+    if (signal?.aborted) throw new Error('Rule-fence request cancelled.');
+    if (recycling) await recycling.catch(() => {});
     if (closed) throw new Error('Rule-fence client is closed.');
     if (signal?.aborted) throw new Error('Rule-fence request cancelled.');
     if (activeBaseUrl && !spawnService) return activeBaseUrl;
@@ -176,6 +225,7 @@ export function createRuleFenceClient({
           },
         );
         child = proc;
+        lastWorkerPid = proc.pid ?? lastWorkerPid;
         activeToken = spawnToken;
         let exited = false;
         let readyPort = 0;
@@ -185,6 +235,7 @@ export function createRuleFenceClient({
           exited = true;
           if (child === proc) {
             child = null;
+            pendingRecycle = false;
             if (spawnService) { activeBaseUrl = null; activeToken = null; }
           }
         });
@@ -245,6 +296,7 @@ export function createRuleFenceClient({
 
   async function inspect(inspectRequest, config, { signal } = {}) {
     const stage = inspectRequest?.stage || 'input';
+    inFlightCount += 1;
     try {
       const body = { request: inspectRequest, config };
       if (typeof inspectTransport === 'function') {
@@ -286,6 +338,11 @@ export function createRuleFenceClient({
         }, { stage }),
         telemetry: { engineUsed: 'rule-fence-fail-closed', fallbackUsed: false },
       };
+    } finally {
+      inFlightCount = Math.max(0, inFlightCount - 1);
+      if (pendingRecycle && inFlightCount === 0 && !closed && !recycling) {
+        void recycleIdleChild().catch(() => {});
+      }
     }
   }
 
@@ -309,40 +366,112 @@ export function createRuleFenceClient({
       }
       return { ok: true };
     }
+    inFlightCount += 1;
     let url;
     let res;
     try {
-      url = await ensureRunning({ signal });
-      res = await httpJsonRequest(url, '/api/validate-regex', {
-        method: 'POST',
-        body: { patterns },
-        timeoutMs: 3000,
-        signal,
-        token: activeToken,
-      });
-    } catch (err) {
-      const unavailable = new Error(err?.message || 'Rule-fence engine unavailable.');
+      try {
+        url = await ensureRunning({ signal });
+        res = await httpJsonRequest(url, '/api/validate-regex', {
+          method: 'POST',
+          body: { patterns },
+          timeoutMs: 3000,
+          signal,
+          token: activeToken,
+        });
+      } catch (err) {
+        const unavailable = new Error(err?.message || 'Rule-fence engine unavailable.');
+        unavailable.status = 503;
+        unavailable.cause = err;
+        throw unavailable;
+      }
+      if (res.status === 200 && res.data?.ok === true) return { ok: true };
+      if (res.status >= 400 && res.status < 500) {
+        const bad = new Error(res.data?.error || 'Invalid Python regular expression pattern.');
+        bad.status = 400;
+        throw bad;
+      }
+      const unavailable = new Error(res.data?.error || `Rule-fence validation failed with HTTP ${res.status}.`);
       unavailable.status = 503;
-      unavailable.cause = err;
       throw unavailable;
+    } finally {
+      inFlightCount = Math.max(0, inFlightCount - 1);
+      if (pendingRecycle && inFlightCount === 0 && !closed && !recycling) {
+        void recycleIdleChild().catch(() => {});
+      }
     }
-    if (res.status === 200 && res.data?.ok === true) return { ok: true };
-    if (res.status >= 400 && res.status < 500) {
-      const bad = new Error(res.data?.error || 'Invalid Python regular expression pattern.');
-      bad.status = 400;
-      throw bad;
-    }
-    const unavailable = new Error(res.data?.error || `Rule-fence validation failed with HTTP ${res.status}.`);
-    unavailable.status = 503;
-    throw unavailable;
   }
+
+  async function getHealth({ signal } = {}) {
+    if (typeof inspectTransport === 'function') return { status: 'ok', engine: 'rule-fence', mode: 'mock-transport' };
+    if (!activeBaseUrl || closed) return null;
+    try {
+      const res = await httpJsonRequest(activeBaseUrl, '/api/status', { timeoutMs: 1200, signal, token: activeToken });
+      return res.status === 200 ? res.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function checkWorkerMemory({ signal } = {}) {
+    if (!spawnService || closed || typeof inspectTransport === 'function' || !activeBaseUrl || !child || effectiveMaxRssBytes <= 0) {
+      return { checked: false, recycled: false, deferred: false, rssBytes: lastWorkerRssBytes };
+    }
+    const probeUrl = activeBaseUrl;
+    const probeToken = activeToken;
+    try {
+      const res = await httpJsonRequest(probeUrl, '/api/status', { timeoutMs: 1200, signal, token: probeToken });
+      if (res.status !== 200 || !res.data || closed || activeBaseUrl !== probeUrl) {
+        return { checked: false, recycled: false, deferred: false, rssBytes: lastWorkerRssBytes };
+      }
+      const rssBytes = Number(res.data?.metrics?.rssBytes) || 0;
+      const pid = Number(res.data?.metrics?.pid) || lastWorkerPid;
+      lastWorkerRssBytes = rssBytes;
+      lastWorkerPid = pid;
+      if (rssBytes > effectiveMaxRssBytes) {
+        pendingRecycle = true;
+        if (inFlightCount === 0) {
+          const recycled = await recycleIdleChild();
+          return { checked: true, recycled, deferred: false, rssBytes };
+        }
+        return { checked: true, recycled: false, deferred: true, rssBytes };
+      }
+      return { checked: true, recycled: false, deferred: false, rssBytes };
+    } catch {
+      return { checked: false, recycled: false, deferred: false, rssBytes: lastWorkerRssBytes };
+    }
+  }
+
+  function getMetrics() {
+    return {
+      running: Boolean(child && child.exitCode === null && child.signalCode === null),
+      pid: child?.pid ?? lastWorkerPid,
+      inFlight: inFlightCount,
+      recycleCount,
+      pendingRecycle,
+      lastWorkerRssBytes,
+      maxWorkerRssBytes: effectiveMaxRssBytes,
+    };
+  }
+
+  const watchdogTimer = (spawnService && effectiveMaxRssBytes > 0 && effectiveCheckIntervalMs > 0)
+    ? setInterval(() => {
+        if (!closed && child && activeBaseUrl) {
+          void checkWorkerMemory().catch(() => {});
+        }
+      }, effectiveCheckIntervalMs)
+    : null;
+  watchdogTimer?.unref?.();
 
   async function close() {
     closed = true;
+    if (watchdogTimer) clearInterval(watchdogTimer);
     if (starting) await starting.catch(() => {});
+    if (recycling) await recycling.catch(() => {});
     const proc = child;
     child = null;
     activeBaseUrl = null;
+    pendingRecycle = false;
     if (spawnService) activeToken = null;
     await terminateChild(proc);
   }
@@ -351,6 +480,9 @@ export function createRuleFenceClient({
     ensureRunning,
     inspect,
     validateRegexes,
+    getHealth,
+    checkWorkerMemory,
+    getMetrics,
     close,
     isClosed: () => closed,
   });

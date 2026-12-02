@@ -1371,3 +1371,75 @@ test('dual-plugin deduplicateUpstreamHoldback reduces TTFB from ~320 to ~160 cha
   assert.equal(withoutDedup.secretText, 'Prefix: [REDACTED:AWS_KEY] and [REDACTED:PHONE] end');
   assert.equal(withDedup.secretText, 'Prefix: [REDACTED:AWS_KEY] and [REDACTED:PHONE] end');
 });
+
+test('GET /v1/metrics enforces admin auth and serves structured JSON and Prometheus exposition format', { timeout: 20_000 }, async () => {
+  const stateDir = makeTempStateDir('aegis-metrics-');
+  const daemon = await startAegisDaemon({
+    rootDir: ROOT_DIR,
+    stateDir,
+    requirePrivateState: true,
+    gatewayHost: '127.0.0.1',
+    gatewayPort: 0,
+    gatewayApiKey: 'metrics-user-key',
+    gatewayAdminApiKey: 'metrics-admin-key',
+    enableRuleFence: true,
+    enableLlmGuard: true,
+    consoleConfig: null,
+    inlineFenceConfig: { enabled: true },
+    inlineModerationConfig: { mode: 'local-only', policyProfile: 'balanced' },
+  });
+  try {
+    // Reject normal gateway user key and missing key with 401.
+    const unauth = await fetch(daemon.gatewayServer.url + '/v1/metrics');
+    assert.equal(unauth.status, 401);
+    const wrongKey = await fetch(daemon.gatewayServer.url + '/v1/metrics', {
+      headers: { Authorization: 'Bearer metrics-user-key' },
+    });
+    assert.equal(wrongKey.status, 401);
+
+    // Run one real moderation request to populate latency & worker metrics.
+    const inspectResp = await fetch(daemon.gatewayServer.url + '/v1/inspect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer metrics-user-key' },
+      body: JSON.stringify({ stage: 'input', text: 'safe telemetry probe text' }),
+    });
+    assert.equal(inspectResp.status, 200);
+
+    // Admin JSON metrics
+    const jsonResp = await fetch(daemon.gatewayServer.url + '/v1/metrics', {
+      headers: { Authorization: 'Bearer metrics-admin-key' },
+    });
+    assert.equal(jsonResp.status, 200);
+    const jsonData = await jsonResp.json();
+    assert.equal(jsonData.status, 'ok');
+    assert.equal(jsonData.service, 'aegis-core');
+    assert.equal(typeof jsonData.uptimeSec, 'number');
+    assert.equal(typeof jsonData.inFlight, 'number');
+    assert.equal(typeof jsonData.maxInFlightRequests, 'number');
+    assert.ok(jsonData.telemetry.totalRequests >= 1);
+    assert.ok(jsonData.telemetry.latencyMs.samples >= 1);
+    assert.equal(typeof jsonData.telemetry.latencyMs.p50, 'number');
+    assert.equal(typeof jsonData.telemetry.latencyMs.p95, 'number');
+    assert.equal(typeof jsonData.telemetry.latencyMs.p99, 'number');
+    assert.ok(jsonData.workers['rule-fence']);
+    assert.ok(jsonData.workers['llm-guard']);
+    assert.equal(jsonData.workers['rule-fence'].running, true);
+    assert.equal(jsonData.workers['llm-guard'].running, true);
+
+    // Admin Prometheus exposition text
+    const promResp = await fetch(daemon.gatewayServer.url + '/v1/metrics?format=prometheus', {
+      headers: { Authorization: 'Bearer metrics-admin-key' },
+    });
+    assert.equal(promResp.status, 200);
+    assert.match(promResp.headers.get('content-type') || '', /text\/plain;\s*version=0\.0\.4/i);
+    const promText = await promResp.text();
+    assert.match(promText, /# TYPE aegis_moderation_requests_total counter/);
+    assert.match(promText, /aegis_moderation_requests_total [1-9]\d*/);
+    assert.match(promText, /aegis_moderation_latency_ms\{quantile="0\.95"\} \d+(\.\d+)?/);
+    assert.match(promText, /aegis_worker_recycles_total\{worker="rule-fence"\} \d+/);
+    assert.match(promText, /aegis_worker_recycles_total\{worker="llm-guard"\} \d+/);
+  } finally {
+    await daemon.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
