@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import base64
 import json
+import os
 import socket
+import subprocess
 import struct
 import sys
 import threading
@@ -9,10 +11,13 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
+
+from engine import doc_sandbox
 
 from engine.backends import cloud_baidu
 from engine.backends.cloud_baidu import clear_baidu_token_cache
@@ -1953,6 +1958,63 @@ class EngineTransportRegressionSuite(unittest.TestCase):
             _extract_packet_text({"text": "foo"}, [SanitizedPacket(modality="text", ref_kind="inline", inline_text="foo\nbar")]),
             "foo\nbar",
         )
+
+    def test_sandboxed_pdf_extraction_defaults_fail_closed_and_supports_opt_in_sandbox(self):
+        pdf_b64 = base64.b64encode(b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n").decode("ascii")
+        packet = [{"modality": "document", "refKind": "inline", "mimeType": "application/pdf", "inlineData": pdf_b64}]
+        media_cfg = {"maxImageBytes": 1024 * 1024, "maxImagePixels": 1_000_000, "maxTextDocumentBytes": 256 * 1024}
+
+        # Default disabled keeps strict Fail-Closed behavior.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AEGIS_SANDBOX_PDF_EXTRACT", None)
+            with self.assertRaises(MediaValidationError) as ctx_off:
+                sanitize_modality_packets(packet, media_cfg=media_cfg, allow_remote_cloud=False)
+            self.assertEqual(ctx_off.exception.rule_id, "MODALITY-DEPENDENCY-MISSING")
+
+        # Real isolated subprocess run without pypdf fails closed cleanly.
+        with mock.patch.dict(os.environ, {"AEGIS_SANDBOX_PDF_EXTRACT": "1"}):
+            with self.assertRaises(MediaValidationError) as ctx_real:
+                sanitize_modality_packets(packet, media_cfg=media_cfg, allow_remote_cloud=False)
+            self.assertEqual(ctx_real.exception.rule_id, "MODALITY-DEPENDENCY-MISSING")
+
+            # Simulated subprocess timeout also fails closed.
+            with mock.patch.object(doc_sandbox.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd="pdf", timeout=3.0)):
+                with self.assertRaises(MediaValidationError) as ctx_timeout:
+                    sanitize_modality_packets(packet, media_cfg=media_cfg, allow_remote_cloud=False)
+                self.assertIn("timed out", str(ctx_timeout.exception))
+
+            # Valid extracted text from sandbox feeds policy moderation cleanly.
+            fake_proc = subprocess.CompletedProcess(
+                args=["python3"],
+                returncode=0,
+                stdout=json.dumps({"ok": True, "text": "Extracted safe PDF text."}).encode("utf-8"),
+                stderr=b"",
+            )
+            with mock.patch.object(doc_sandbox.subprocess, "run", return_value=fake_proc):
+                sanitized = sanitize_modality_packets(packet, media_cfg=media_cfg, allow_remote_cloud=False)
+                self.assertEqual(sanitized[0].extracted_text, "Extracted safe PDF text.")
+
+            # Extracted prohibited marker from sandboxed PDF triggers block.
+            bad_proc = subprocess.CompletedProcess(
+                args=["python3"],
+                returncode=0,
+                stdout=json.dumps({"ok": True, "text": "Contains AEGIS_MOD_PROHIBITED_PAYLOAD"}).encode("utf-8"),
+                stderr=b"",
+            )
+            with mock.patch.object(doc_sandbox.subprocess, "run", return_value=bad_proc):
+                res = evaluate_inspection(
+                    inspect_request={
+                        "protocolVersion": 2,
+                        "stage": "input",
+                        "requestId": "pdf-sandbox-block",
+                        "route": "/v1/inspect",
+                        "payload": {"text": ""},
+                        "modalityPackets": packet,
+                    },
+                    config={"mode": "local-only", "policyProfile": "strict"},
+                )
+                self.assertEqual(res["verdict"]["decision"], "block")
+                self.assertEqual(res["verdict"]["ruleId"], "MOD-RULE-PROHIBITED-KEYWORD")
 
 
 if __name__ == "__main__":

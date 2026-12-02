@@ -19,24 +19,75 @@ const requestKeys = new Set(['model', 'messages', 'stream', 'n', 'temperature', 
   'max_completion_tokens', 'frequency_penalty', 'presence_penalty', 'seed']);
 const messageKeys = new Set(['role', 'content']);
 const textPartKeys = new Set(['type', 'text']);
+const imagePartKeys = new Set(['type', 'image_url']);
+const imageUrlKeys = new Set(['url', 'detail']);
+const imageDetailValues = new Set(['auto', 'low', 'high']);
+const RASTER_DATA_URL_RE = /^data:image\/(png|jpeg|gif|webp);base64,([A-Za-z0-9+/]+={0,2})$/i;
 
-export function normalizeTextChatRequest(raw) {
+function estimateBase64Bytes(b64) {
+  if (!b64 || b64.length % 4 !== 0) return -1;
+  const padding = b64.endsWith('==') ? 2 : (b64.endsWith('=') ? 1 : 0);
+  return Math.floor((b64.length * 3) / 4) - padding;
+}
+
+export function normalizeChatCompletionRequest(raw, options = {}) {
+  const allowMultimodalInputs = options?.allowMultimodalInputs === true;
+  const maxImageParts = Number.isInteger(options?.maxImageParts) && options.maxImageParts > 0
+    ? Math.min(16, options.maxImageParts)
+    : 4;
+  const maxDataUrlBytes = Number.isInteger(options?.maxDataUrlBytes) && options.maxDataUrlBytes > 0
+    ? Math.min(16 * 1024 * 1024, options.maxDataUrlBytes)
+    : (4 * 1024 * 1024);
+
   keysOnly(raw, requestKeys, 'Unsupported chat request field.');
   if (typeof raw.model !== 'string' || !modelId.test(raw.model)) invalid('Invalid model identifier.');
   if (!Array.isArray(raw.messages) || raw.messages.length < 1 || raw.messages.length > 128) invalid('Invalid chat message count.');
+  let totalImages = 0;
   const messages = raw.messages.map(m => {
     keysOnly(m, messageKeys, 'Unsupported chat message field.');
     if (!roles.has(m.role)) invalid('Unsupported chat message role.');
     let content = m.content;
     if (Array.isArray(content)) {
       if (!content.length || content.length > 64) invalid('Invalid content part count.');
-      content = content.map(part => {
-        keysOnly(part, textPartKeys, 'Unsupported chat content part; the current proxy profile supports text only.');
-        if (part.type !== 'text' || typeof part.text !== 'string') invalid('Unsupported chat content part.');
-        return part.text;
-      }).join('\n');
+      const normalizedParts = [];
+      let hasImage = false;
+      for (const part of content) {
+        if (!object(part) || typeof part.type !== 'string') invalid('Unsupported chat content part.');
+        if (part.type === 'text') {
+          keysOnly(part, textPartKeys, 'Unsupported chat content part; text parts may only include type and text.');
+          if (typeof part.text !== 'string' || !part.text.isWellFormed()) invalid('Invalid chat text.');
+          normalizedParts.push({ type: 'text', text: part.text });
+          continue;
+        }
+        if (allowMultimodalInputs && part.type === 'image_url') {
+          keysOnly(part, imagePartKeys, 'Unsupported image_url content part field.');
+          keysOnly(part.image_url, imageUrlKeys, 'Unsupported image_url payload field.');
+          if (typeof part.image_url.url !== 'string') invalid('Invalid image_url value.');
+          const match = RASTER_DATA_URL_RE.exec(part.image_url.url.trim());
+          if (!match) invalid('Only inline raster data:image/(png|jpeg|gif|webp);base64 URLs are allowed.');
+          const decodedBytes = estimateBase64Bytes(match[2]);
+          if (decodedBytes <= 0 || decodedBytes > maxDataUrlBytes) invalid('Inline image data URL size is invalid or exceeds limit.');
+          if (part.image_url.detail !== undefined && !imageDetailValues.has(part.image_url.detail)) {
+            invalid('Unsupported image_url detail value.');
+          }
+          totalImages += 1;
+          if (totalImages > maxImageParts) invalid(`Exceeded maximum inline image parts (${maxImageParts}).`);
+          hasImage = true;
+          const cleanImageUrl = { url: part.image_url.url.trim() };
+          if (part.image_url.detail !== undefined) cleanImageUrl.detail = part.image_url.detail;
+          normalizedParts.push({ type: 'image_url', image_url: cleanImageUrl });
+          continue;
+        }
+        invalid(
+          allowMultimodalInputs
+            ? 'Unsupported chat content part.'
+            : 'Unsupported chat content part; the current proxy profile supports text only.',
+        );
+      }
+      content = hasImage ? normalizedParts : normalizedParts.map(p => p.text).join('\n');
+    } else if (typeof content !== 'string' || !content.isWellFormed()) {
+      invalid('Invalid chat text.');
     }
-    if (typeof content !== 'string' || !content.isWellFormed()) invalid('Invalid chat text.');
     return { role: m.role, content };
   });
   if (raw.stream !== undefined && typeof raw.stream !== 'boolean') invalid('Invalid stream flag.');
@@ -54,6 +105,10 @@ export function normalizeTextChatRequest(raw) {
     result[key] = raw[key];
   }
   return result;
+}
+
+export function normalizeTextChatRequest(raw) {
+  return normalizeChatCompletionRequest(raw, { allowMultimodalInputs: false });
 }
 
 function hasUnsupportedFields(value, allowed) {

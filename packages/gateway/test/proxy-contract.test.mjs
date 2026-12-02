@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  normalizeChatCompletionRequest,
   normalizeModelsListResponse,
   normalizeTextChatRequest,
   normalizeTextChatResponse,
@@ -70,4 +71,45 @@ test('models list contract reconstructs response from allowlisted fields only', 
 
 test('legacy authorization forwarding is normalized off', () => {
   assert.equal(validateModerationConfig({ upstreamProxy: { forwardAuthHeader: true } }).upstreamProxy.forwardAuthHeader, false);
+});
+
+test('multimodal proxy opt-in allowlists inline raster images and rejects remote/svg/oversized parts', () => {
+  const pngUrl = 'data:image/png;base64,iVBORw0KGgo=';
+  const mmReq = {
+    model: 'vision-model',
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Describe this icon.' },
+        { type: 'image_url', image_url: { url: pngUrl, detail: 'low' } },
+      ],
+    }],
+  };
+
+  // Default profile rejects multimodal image_url parts.
+  assert.throws(() => normalizeChatCompletionRequest(mmReq), { status: 400 });
+
+  // Opt-in reconstructs allowlisted inline raster parts cleanly.
+  const normalized = normalizeChatCompletionRequest(mmReq, { allowMultimodalInputs: true, maxDataUrlBytes: 128 });
+  assert.equal(normalized.messages[0].content.length, 2);
+  assert.deepEqual(normalized.messages[0].content[1], {
+    type: 'image_url',
+    image_url: { url: pngUrl, detail: 'low' },
+  });
+
+  // Remote URLs, SVG data URIs, bad detail, oversized payloads, maxImageParts, and extra fields stay blocked.
+  const rejects = [
+    { ...mmReq, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.invalid/a.png' } }] }] },
+    { ...mmReq, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/svg+xml;base64,PHN2Zz4=' } }] }] },
+    { ...mmReq, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: pngUrl, detail: 'extreme' } }] }] },
+    { ...mmReq, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: pngUrl, extra: 1 } }] }] },
+    { ...mmReq, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${'A'.repeat(256)}` } }] }] },
+    { ...mmReq, messages: [{ role: 'user', content: Array.from({ length: 3 }, () => ({ type: 'image_url', image_url: { url: pngUrl } })) }] },
+  ];
+  for (const bad of rejects) {
+    assert.throws(
+      () => normalizeChatCompletionRequest(bad, { allowMultimodalInputs: true, maxImageParts: 2, maxDataUrlBytes: 64 }),
+      { status: 400 },
+    );
+  }
 });

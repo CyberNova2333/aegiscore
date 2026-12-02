@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import os
 import re
 import struct
 import threading
@@ -12,6 +13,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any, Dict, List, Optional
+
+from .doc_sandbox import SandboxExtractionError, extract_pdf_text_sandboxed
 
 
 class MediaValidationError(ValueError):
@@ -370,8 +373,27 @@ def _inspect_image_magic_and_dims(raw: bytes, max_pixels: int, caps: Dict[str, b
     return w, h
 
 
+def _sandbox_pdf_extract_enabled() -> bool:
+    return os.environ.get("AEGIS_SANDBOX_PDF_EXTRACT", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _extract_document_text(raw: bytes, mime_type: Optional[str], max_doc_bytes: int) -> str:
     mime_lower = (mime_type or "").strip().lower()
+    if (raw.startswith(b"%PDF-") or mime_lower == "application/pdf") and _sandbox_pdf_extract_enabled():
+        if len(raw) > max_doc_bytes:
+            raise MediaValidationError(
+                f"Text document exceeds {max_doc_bytes} byte moderation limit.",
+                rule_id="MODERATION-MEDIA-SIZE-LIMIT",
+                fail_closed=True,
+            )
+        try:
+            return extract_pdf_text_sandboxed(raw, max_bytes=max_doc_bytes)
+        except SandboxExtractionError as exc:
+            raise MediaValidationError(
+                str(exc),
+                rule_id="MODALITY-DEPENDENCY-MISSING",
+                fail_closed=True,
+            ) from exc
     is_binary_mime = mime_lower in _BINARY_DOC_MIMES or mime_lower.startswith("application/vnd.")
     is_binary_magic = any(raw.startswith(magic) for magic in _BINARY_DOC_MAGICS)
     if is_binary_mime or is_binary_magic or b"\x00" in raw:
