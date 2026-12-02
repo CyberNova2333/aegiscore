@@ -355,6 +355,7 @@
     status: null,
     moderationConfig: null,
     fenceConfig: null,
+    fenceValidationError: null,
     alertConfig: null,
     alertDraft: null,
     newChannelRule: { channelId: "", threshold: 3, windowSeconds: 300, cooldownSeconds: 180, severity: "high", targetIdsText: "" },
@@ -446,7 +447,10 @@
     ]);
     if (statusRes.status === "fulfilled") state.status = statusRes.value;
     if (modRes.status === "fulfilled") state.moderationConfig = modRes.value.config;
-    if (fenceRes.status === "fulfilled") state.fenceConfig = fenceRes.value.config;
+    if (fenceRes.status === "fulfilled") {
+      state.fenceConfig = fenceRes.value.config;
+      state.fenceValidationError = fenceRes.value.validationError || null;
+    }
     if (alertRes.status === "fulfilled") {
       state.alertConfig = alertRes.value.config;
       if (!state.alertDraft) state.alertDraft = JSON.parse(JSON.stringify(alertRes.value.config));
@@ -806,8 +810,12 @@
     };
     const modCfg = state.moderationConfig || {};
     const fenceCfg = state.fenceConfig || {};
+    const alertCfg = state.alertConfig || null;
     const alerts = snap.injectionAlerts || { activeCount: 0, items: [] };
     const kernel = snap.kernel || { roots: [], units: [], rpmHash: null };
+    const alertWinSec = alertCfg?.defaultConversationRule?.windowSeconds ?? alertCfg?.globalRule?.windowSeconds ?? 600;
+    const alertWinLabel = alertWinSec % 3600 === 0 ? `${alertWinSec / 3600}h` : alertWinSec % 60 === 0 ? `${alertWinSec / 60}m` : `${alertWinSec}s`;
+    const alertSubText = alertCfg?.enabled === false ? "\u81EA\u52A8\u544A\u8B66\u5DF2\u505C\u7528" : `\u4F1A\u8BDD ${alertCfg?.defaultConversationRule?.threshold ?? modCfg.injectionAlerts?.conversationThreshold ?? 2} / \u6E20\u9053 ${alertCfg?.defaultChannelRule?.threshold ?? modCfg.injectionAlerts?.channelThreshold ?? 3} / \u5168\u5C40 ${alertCfg?.globalRule?.threshold ?? modCfg.injectionAlerts?.globalThreshold ?? 10}`;
     const statsRow = el(
       "div",
       { className: "ag-stats-grid" },
@@ -835,9 +843,9 @@
       el(
         "div",
         { className: "ag-stat" },
-        el("div", { className: "ag-stat-label" }, "\u6D3B\u8DC3\u6CE8\u5165\u544A\u8B66 (10m)"),
+        el("div", { className: "ag-stat-label" }, `\u6D3B\u8DC3\u81EA\u52A8\u544A\u8B66 (${alertWinLabel})`),
         el("div", { className: "ag-stat-val", style: { color: (alerts.activeCount || 0) > 0 ? "var(--ag-danger)" : "var(--ag-ok)" } }, String(alerts.activeCount ?? 0)),
-        el("div", { className: "ag-stat-sub" }, `\u6ED1\u52A8\u7A97\u53E3\u9608\u503C ${modCfg.injectionAlerts?.conversationThreshold ?? 2}`)
+        el("div", { className: "ag-stat-sub" }, alertSubText)
       )
     );
     const pipelineCard = el(
@@ -933,7 +941,7 @@
         )
       )
     );
-    const logs = Array.isArray(snap.auditLogs) ? snap.auditLogs.slice(-20).reverse() : [];
+    const logs = Array.isArray(snap.auditLogs) ? snap.auditLogs.slice(0, 20) : [];
     const auditCard = el(
       "div",
       { className: "ag-card" },
@@ -977,7 +985,7 @@
             ...logs.map((item) => el(
               "tr",
               {},
-              el("td", { className: "ag-mono" }, formatIsoTime(item.ts || item.timestamp || item.at)),
+              el("td", { className: "ag-mono" }, formatIsoTime(item.time || item.ts || item.timestamp || item.at)),
               el("td", {}, badge(item.event || item.type || "audit", decisionBadgeClass(item.decision || item.action || "info"))),
               el("td", { className: "ag-mono" }, typeof item.detail === "string" ? item.detail : JSON.stringify(item.meta || item.detail || item))
             ))
@@ -1140,7 +1148,8 @@
     const children = [inputCard];
     if (pg.result) {
       const r = pg.result.result || {};
-      const decision = pg.result.mode === "stream" ? r.blocked ? "block" : r.redacted ? "redact" : "allow" : r.decision || "allow";
+      const decision = pg.result.mode === "stream" ? r.decision || (r.blocked ? "block" : r.redacted ? "redact" : "allow") : r.decision || "allow";
+      const releasedText = typeof r.releasedText === "string" ? r.releasedText : Array.isArray(r.releaseChunks) ? r.releaseChunks.map((c) => typeof c === "string" ? c : typeof c?.text === "string" ? c.text : "").join("") : null;
       const verdictCard = el(
         "div",
         { className: "ag-card ag-form" },
@@ -1168,7 +1177,7 @@
             "div",
             { className: "ag-kv-item" },
             el("div", { className: "ag-kv-k" }, "\u547D\u4E2D\u89C4\u5219 (ruleId)"),
-            el("div", { className: "ag-kv-v" }, r.ruleId || r.verdict?.ruleId || "\u2014")
+            el("div", { className: "ag-kv-v" }, r.ruleId || r.rule || r.verdict?.ruleId || "\u2014")
           ),
           el(
             "div",
@@ -1189,11 +1198,11 @@
           el("span", { className: "ag-label" }, "\u8131\u654F\u6539\u5199\u540E\u6587\u672C"),
           el("pre", { className: "ag-pre" }, r.redactedText)
         ) : null,
-        pg.result.mode === "stream" && typeof r.releasedText === "string" ? el(
+        pg.result.mode === "stream" && typeof releasedText === "string" ? el(
           "div",
           { className: "ag-field" },
           el("span", { className: "ag-label" }, "\u5DF2\u653E\u884C\u6D41\u5F0F\u8F93\u51FA\u7247\u6BB5"),
-          el("pre", { className: "ag-pre" }, r.releasedText || "\uFF08\u5DF2\u5168\u90E8\u6263\u7559\u62E6\u622A\uFF0C\u96F6\u6CC4\u6F0F\u653E\u884C\uFF09")
+          el("pre", { className: "ag-pre" }, releasedText || "\uFF08\u5DF2\u5168\u90E8\u6263\u7559\u62E6\u622A\uFF0C\u96F6\u6CC4\u6F0F\u653E\u884C\uFF09")
         ) : null,
         el(
           "div",
@@ -1266,6 +1275,13 @@
               value: draft.policyProfile,
               onChange: (e) => {
                 draft.policyProfile = e.target.value;
+                if (draft.policyProfile === "strict") {
+                  draft.fallback = {
+                    ...draft.fallback,
+                    onAllFailedInput: "block",
+                    onAllFailedOutput: "block"
+                  };
+                }
               }
             },
             el("option", { value: "strict", selected: draft.policyProfile === "strict" }, "strict \xB7 \u5168\u91CF Fail-Closed"),
@@ -1716,6 +1732,7 @@
         };
         const res = await client.post("/api/fence/config", { config: payload });
         state.fenceConfig = res.config;
+        state.fenceValidationError = null;
         setBanner("ok", "\u79BB\u7EBF\u89C4\u5219\u56F4\u680F\u7B56\u7565\u5DF2\u4FDD\u5B58\u5E76\u540C\u6B65\u81F3\u9694\u79BB\u5F15\u64CE\u3002");
       } catch (err) {
         setBanner("danger", `\u4FDD\u5B58\u89C4\u5219\u56F4\u680F\u5931\u8D25\uFF1A${err.message}`);
@@ -1735,6 +1752,7 @@
         ),
         el("button", { type: "button", className: "ag-btn ag-btn-primary", onClick: saveFence }, "\u4FDD\u5B58\u56F4\u680F\u914D\u7F6E")
       ),
+      state.fenceValidationError ? el("div", { className: "ag-banner is-danger" }, `\u78C1\u76D8\u4E0A\u7684\u89C4\u5219\u914D\u7F6E\u672A\u901A\u8FC7\u5B89\u5168\u6821\u9A8C\uFF08\u5DF2\u52A0\u8F7D\u8349\u7A3F\u4F9B\u4FEE\u590D\uFF09\uFF1A${state.fenceValidationError}`) : null,
       el(
         "label",
         { className: "ag-check" },
@@ -1973,7 +1991,22 @@
     });
     return el("div", { className: "ag-form" }, ...cards);
   }
+  function panelToneClass(tone) {
+    if (tone === "ok") return "is-ok";
+    if (tone === "warn") return "is-warn";
+    if (tone === "err" || tone === "error" || tone === "danger") return "is-danger";
+    return "is-info";
+  }
+  function isSafeUiHref(href) {
+    if (typeof href !== "string") return false;
+    const trimmed = href.trim();
+    return /^\/(?![/\\])/.test(trimmed) || /^https?:\/\//i.test(trimmed);
+  }
   function renderPanelCard(panel) {
+    const summary = Array.isArray(panel.summary) ? panel.summary : [];
+    const tables = Array.isArray(panel.tables) && panel.tables.length > 0 ? panel.tables : panel.table ? [panel.table] : [];
+    const notices = Array.isArray(panel.notices) ? panel.notices : [];
+    const links = Array.isArray(panel.links) ? panel.links.filter((l) => l && isSafeUiHref(l.href)) : [];
     const sections = Array.isArray(panel.sections) ? panel.sections : [];
     return el(
       "div",
@@ -1989,6 +2022,54 @@
         ),
         badge(panel.status || "readonly", decisionBadgeClass(panel.status || "info"))
       ),
+      summary.length > 0 ? el(
+        "div",
+        { className: "ag-kv-list" },
+        ...summary.map((it) => el(
+          "div",
+          { className: "ag-kv-item" },
+          el("div", { className: "ag-kv-k" }, String(it.label || "")),
+          el("div", { className: "ag-kv-v" }, String(it.value ?? ""))
+        ))
+      ) : null,
+      ...notices.map((n) => el("div", { className: `ag-banner ${panelToneClass(n.tone)}` }, String(n.text || ""))),
+      ...tables.map((tbl) => {
+        const cols = Array.isArray(tbl.columns) ? tbl.columns : [];
+        if (!cols.length) return null;
+        const rows = Array.isArray(tbl.rows) ? tbl.rows : [];
+        return el(
+          "div",
+          { className: "ag-field" },
+          tbl.title ? el("span", { className: "ag-label" }, String(tbl.title)) : null,
+          el(
+            "div",
+            { className: "ag-table-wrap" },
+            el(
+              "table",
+              { className: "ag-table" },
+              el("thead", {}, el("tr", {}, ...cols.map((c) => el("th", {}, typeof c === "string" ? c : String(c.label || c.key || ""))))),
+              el(
+                "tbody",
+                {},
+                rows.length === 0 ? el("tr", {}, el("td", { colSpan: cols.length, className: "ag-hint" }, "\u6682\u65E0\u8FD1\u671F\u8BB0\u5F55")) : rows.map((row) => el("tr", {}, ...cols.map((c, idx) => {
+                  const cell = Array.isArray(row) ? row[idx] : typeof c === "object" && c ? row?.[c.key] : "";
+                  return el("td", { className: "ag-mono" }, String(cell ?? ""));
+                })))
+              )
+            )
+          )
+        );
+      }),
+      links.length > 0 ? el(
+        "div",
+        { className: "ag-btn-row" },
+        ...links.map((l) => el("a", {
+          className: "ag-btn ag-btn-sm",
+          href: l.href.trim(),
+          target: /^https?:\/\//i.test(l.href.trim()) ? "_blank" : null,
+          rel: /^https?:\/\//i.test(l.href.trim()) ? "noopener noreferrer" : null
+        }, String(l.label || l.href)))
+      ) : null,
       ...sections.map((sec) => {
         if (sec.kind === "kv" && Array.isArray(sec.items)) {
           return el(
@@ -2657,6 +2738,7 @@
             try {
               const res = await client.post("/api/auth/settings", { sessionPersistence: next });
               state.auth = res.authState;
+              startLiveStream();
               setBanner("ok", `\u4F1A\u8BDD\u6301\u4E45\u5316\u6A21\u5F0F\u5DF2\u5207\u6362\u4E3A ${next}\u3002`);
             } catch (err) {
               setBanner("danger", err.message);

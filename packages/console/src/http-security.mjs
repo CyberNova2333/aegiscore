@@ -93,6 +93,7 @@ export function applySecurityHeaders(res, contentType, extra = {}) {
 }
 
 export function sendJson(res, status, data, extraHeaders = {}) {
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
   applySecurityHeaders(res, 'application/json; charset=utf-8', extraHeaders);
   res.statusCode = status;
   res.end(JSON.stringify(data));
@@ -143,10 +144,30 @@ export async function readBodyJson(req, { maxBytes = MAX_JSON_BODY, timeoutMs = 
   }
 }
 
+export function assertPlainLocalPath(targetPath) {
+  if (typeof targetPath !== 'string' || !path.isAbsolute(targetPath) || targetPath.includes('\0')) {
+    throw new Error('A local absolute path is required.');
+  }
+  const resolved = path.resolve(targetPath);
+  if (process.platform === 'win32') return resolved;
+  let cursor = resolved;
+  while (true) {
+    const stat = fs.lstatSync(cursor);
+    if (stat.isSymbolicLink()) throw new Error('State paths must not contain symbolic links.');
+    const parent = path.dirname(cursor);
+    if (!parent || parent === cursor) break;
+    cursor = parent;
+  }
+  return resolved;
+}
+
 export function validatePrivateStateDir(stateDir, requirePrivateState) {
   const resolved = path.resolve(stateDir);
   if (!requirePrivateState) return resolved;
   fs.mkdirSync(resolved, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') {
+    assertPlainLocalPath(resolved);
+  }
   const stat = fs.lstatSync(resolved);
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
     throw new Error('Private state must be an ordinary non-linked directory.');
@@ -162,9 +183,49 @@ export function validatePrivateStateDir(stateDir, requirePrivateState) {
   return resolved;
 }
 
+export function validateExistingPrivateStateDir(stateDir, requirePrivateState) {
+  const resolved = path.resolve(stateDir);
+  if (!requirePrivateState) return resolved;
+  if (process.platform !== 'win32') {
+    assertPlainLocalPath(resolved);
+  }
+  const stat = fs.lstatSync(resolved);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error('Private state must be an ordinary non-linked directory.');
+  }
+  if (process.platform !== 'win32') {
+    if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+      throw new Error('Private state directory has an untrusted owner.');
+    }
+    if ((stat.mode & 0o077) !== 0) {
+      throw new Error('Private state directory permissions must restrict access to owner (0700).');
+    }
+  }
+  return resolved;
+}
+
+export function validatePrivateStateFile(filePath, requirePrivateState) {
+  const resolved = path.resolve(filePath);
+  const stat = fs.lstatSync(resolved);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
+    throw new Error('Console auth file must be a regular single-link file.');
+  }
+  if (!requirePrivateState || process.platform === 'win32') return resolved;
+  assertPlainLocalPath(resolved);
+  if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+    throw new Error('Console auth file has an untrusted owner.');
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    throw new Error('Console auth file permissions must restrict access to owner (0600).');
+  }
+  return resolved;
+}
+
 export function redactErrorText(text) {
   return String(text || '')
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]')
     .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[REDACTED]')
-    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]');
+    .replace(/\bghp_[A-Za-z0-9]{16,}\b/g, '[REDACTED]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(/([?&](?:access_token|key|sign|secret)=)[^&\s"'<>)]+/gi, '$1[REDACTED]');
 }

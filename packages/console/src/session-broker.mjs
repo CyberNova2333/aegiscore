@@ -27,6 +27,7 @@ export function createConsoleSessionBroker({ allowPreviewSession = false, onSess
   const loginChallenges = new Map();
   let failedAttempts = 0;
   let lockedUntilMs = 0;
+  const activeAuthAttempts = new Set();
 
   const deriveCsrf = (kind, id) =>
     crypto.createHmac('sha256', csrfSecret).update(`console:${kind}:${id}`).digest('base64url');
@@ -175,6 +176,26 @@ export function createConsoleSessionBroker({ allowPreviewSession = false, onSess
     }
   }
 
+  function getAuthAttemptRetrySec() {
+    const remaining = lockedUntilMs > Date.now() ? Math.ceil((lockedUntilMs - Date.now()) / 1000) : 0;
+    if (remaining) return remaining;
+    // After a cooldown, admit one trial before extending the existing backoff.
+    const available = Math.max(1, AUTH_FAILURE_LIMIT - failedAttempts);
+    return activeAuthAttempts.size >= available ? 1 : 0;
+  }
+
+  function reserveAuthAttempt() {
+    if (getAuthAttemptRetrySec() > 0) return null;
+    const token = {};
+    activeAuthAttempts.add(token);
+    return Object.freeze({
+      finish({ failed = false } = {}) {
+        if (!activeAuthAttempts.delete(token)) return;
+        if (failed) recordAuthFailure();
+      },
+    });
+  }
+
   return Object.freeze({
     createSession,
     authenticateSession,
@@ -188,10 +209,12 @@ export function createConsoleSessionBroker({ allowPreviewSession = false, onSess
     issueWebAuthnChallenge,
     consumeWebAuthnChallenge,
     recordAuthFailure,
+    getAuthAttemptRetrySec,
+    reserveAuthAttempt,
     clearAuthFailures: () => { failedAttempts = 0; lockedUntilMs = 0; },
     getLockoutRemainingSec: () => (lockedUntilMs > Date.now() ? Math.ceil((lockedUntilMs - Date.now()) / 1000) : 0),
     getLockedUntilMs: () => (lockedUntilMs > Date.now() ? lockedUntilMs : 0),
     getSessionBySid: sid => (validTokenId(sid) ? sessions.get(sid) || null : null),
-    clearAll: () => { sessions.clear(); registerChallenges.clear(); loginChallenges.clear(); },
+    clearAll: () => { sessions.clear(); registerChallenges.clear(); loginChallenges.clear(); activeAuthAttempts.clear(); },
   });
 }

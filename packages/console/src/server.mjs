@@ -67,7 +67,7 @@ export async function startUnifiedConsole({
     },
   });
 
-  const loadCurrentAuthRecord = () => readWebUiAuthSync(resolvedState, { passkeyDetector });
+  const loadCurrentAuthRecord = () => readWebUiAuthSync(resolvedState, { passkeyDetector, requirePrivateState });
 
   async function refreshSnapshot({ force = false, broadcast = true } = {}) {
     const snap = { status: 'ok' };
@@ -85,44 +85,55 @@ export async function startUnifiedConsole({
     return snap;
   }
 
-  if (ownsChannel && enableControlSocket && resolvedState) {
-    await controlChannel.startSocketServer().catch(() => null);
+  let startedSocket = false;
+  if (enableControlSocket && resolvedState && !controlChannel.getSocketPath?.()) {
+    const bound = await controlChannel.startSocketServer(controlSocketPath || path.join(resolvedState, 'control.sock')).catch(() => null);
+    startedSocket = Boolean(bound);
   }
 
   const unsubChannel = controlChannel.subscribe(event => {
     consoleServer?.broadcastChannelEvent(event, loadCurrentAuthRecord());
   });
 
-  consoleServer = await createUnifiedConsoleServer({
-    host,
-    port: listenPort,
-    stateDir: resolvedState,
-    requirePrivateState,
-    broker,
-    controlChannel,
-    panelCollector,
-    loadCurrentAuthRecord,
-    refreshSnapshot,
-    getLastSnapshot: () => lastSnapshot,
-    getKernelSummary,
-    getInjectionAlerts,
-    getAlertDeliveries,
-    readAlertConfig,
-    writeAlertConfig,
-    sendTestAlert,
-    getRecentAuditLogs,
-    getRecentChannelEvents: () => controlChannel.recent(),
-    getPluginSecretsAdmin,
-    getDispatch,
-    getGatewayServer,
-    readModerationConfig,
-    writeModerationConfig,
-    readFenceConfig,
-    writeFenceConfig,
-    appendAuditLog,
-    ollamaController,
-    previewAutoSession: previewAutoSession === true,
-  });
+  try {
+    consoleServer = await createUnifiedConsoleServer({
+      host,
+      port: listenPort,
+      stateDir: resolvedState,
+      requirePrivateState,
+      broker,
+      controlChannel,
+      panelCollector,
+      loadCurrentAuthRecord,
+      refreshSnapshot,
+      getLastSnapshot: () => lastSnapshot,
+      getKernelSummary,
+      getInjectionAlerts,
+      getAlertDeliveries,
+      readAlertConfig,
+      writeAlertConfig,
+      sendTestAlert,
+      getRecentAuditLogs,
+      getRecentChannelEvents: () => controlChannel.recent(),
+      getPluginSecretsAdmin,
+      getDispatch,
+      getGatewayServer,
+      readModerationConfig,
+      writeModerationConfig,
+      readFenceConfig,
+      writeFenceConfig,
+      appendAuditLog,
+      ollamaController,
+      previewAutoSession: previewAutoSession === true,
+    });
+  } catch (err) {
+    unsubChannel();
+    broker.clearAll();
+    if (ownsChannel || startedSocket) {
+      await controlChannel.close().catch(() => {});
+    }
+    throw err;
+  }
 
   const pollTimer = pollIntervalMs > 0
     ? setInterval(() => { void refreshSnapshot({ force: false, broadcast: true }).catch(() => {}); }, pollIntervalMs)
@@ -140,7 +151,7 @@ export async function startUnifiedConsole({
       unsubChannel();
       broker.clearAll();
       await consoleServer.close();
-      if (ownsChannel) await controlChannel.close();
+      if (ownsChannel || startedSocket) await controlChannel.close();
     },
   });
 }

@@ -10,10 +10,15 @@ export { createConsolePanelCollector } from './panel-registry.mjs';
 export { createConsoleSessionBroker } from './session-broker.mjs';
 export { DEFAULT_CONSOLE_PORT, startUnifiedConsole } from './server.mjs';
 export {
+  hashStrongPassword,
+  hashStrongPasswordAsync,
   issueSetupTicketSync,
   readWebUiAuthSync,
+  setStrongPasswordAsync,
   setStrongPasswordSync,
   validateStrongPassword,
+  verifyStrongPassword,
+  verifyStrongPasswordAsync,
   publicWebUiAuthSummary,
 } from './webui-auth.mjs';
 
@@ -52,6 +57,7 @@ export async function apply(ctx, config = {}) {
     publishEvent: event => controlChannel.publish(event),
     close: async () => {
       if (instance) await instance.close();
+      else if (!config.controlChannel) await controlChannel.close();
     },
   }));
 }

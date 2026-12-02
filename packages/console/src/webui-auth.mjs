@@ -4,12 +4,97 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { validatePrivateStateDir } from './http-security.mjs';
+import {
+  validateExistingPrivateStateDir,
+  validatePrivateStateDir,
+  validatePrivateStateFile,
+} from './http-security.mjs';
 
 export const WEBUI_AUTH_FILE = 'webui-auth.json';
 const MIN_PASSWORD_LENGTH = 14;
 const MAX_PASSWORD_LENGTH = 256;
 const MAX_PASSKEYS = 16;
+const MAX_AUTH_FILE_BYTES = 131072;
+const PASSKEY_SUPPORT_CACHE_TTL_MS = 60_000;
+const MAX_AUTH_CACHE_ENTRIES = 64;
+
+const passkeySupportCache = new Map();
+const authFileCache = new Map();
+const authMutationQueues = new Map();
+
+function withAuthStateLock(stateDir, fn) {
+  const key = path.resolve(String(stateDir || ''));
+  const prev = authMutationQueues.get(key) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.catch(() => {});
+  authMutationQueues.set(key, tail);
+  tail.finally(() => {
+    if (authMutationQueues.get(key) === tail) authMutationQueues.delete(key);
+  });
+  return run;
+}
+
+function statBigIntSig(st) {
+  return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.mode}:${st.uid}:${st.nlink}`;
+}
+
+function authCacheSet(key, entry) {
+  if (authFileCache.has(key)) authFileCache.delete(key);
+  while (authFileCache.size >= MAX_AUTH_CACHE_ENTRIES) {
+    const oldest = authFileCache.keys().next().value;
+    authFileCache.delete(oldest);
+  }
+  authFileCache.set(key, entry);
+}
+
+function invalidateAuthFileCache(filePath) {
+  const prefix = `${filePath}\0`;
+  for (const key of [...authFileCache.keys()]) {
+    if (key === filePath || key.startsWith(prefix)) authFileCache.delete(key);
+  }
+}
+
+function statAuthCacheSignature(filePath, requirePrivateState) {
+  const fileStat = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+  if (!fileStat) return { exists: false, sig: null };
+  if (
+    !fileStat.isFile()
+    || fileStat.isSymbolicLink()
+    || fileStat.nlink !== 1n
+    || fileStat.size > BigInt(MAX_AUTH_FILE_BYTES)
+  ) {
+    return { exists: true, sig: null };
+  }
+  if (requirePrivateState && process.platform !== 'win32') {
+    const myUid = typeof process.getuid === 'function' ? BigInt(process.getuid()) : null;
+    if (myUid !== null && fileStat.uid !== myUid) return { exists: true, sig: null };
+    if ((fileStat.mode & 0o077n) !== 0n) return { exists: true, sig: null };
+
+    const dir = path.dirname(filePath);
+    const dirStat = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+    if (!dirStat || !dirStat.isDirectory() || dirStat.isSymbolicLink()) return { exists: true, sig: null };
+    if (myUid !== null && dirStat.uid !== myUid) return { exists: true, sig: null };
+    if ((dirStat.mode & 0o077n) !== 0n) return { exists: true, sig: null };
+
+    const ancestorParts = [];
+    let cursor = path.dirname(dir);
+    while (cursor && cursor !== path.dirname(cursor)) {
+      const anc = fs.lstatSync(cursor, { bigint: true, throwIfNoEntry: false });
+      if (!anc || anc.isSymbolicLink() || !anc.isDirectory()) return { exists: true, sig: null };
+      ancestorParts.push(`${anc.dev}:${anc.ino}`);
+      cursor = path.dirname(cursor);
+    }
+
+    return {
+      exists: true,
+      sig: `${statBigIntSig(fileStat)}|${statBigIntSig(dirStat)}|${ancestorParts.join(',')}`,
+    };
+  }
+  return {
+    exists: true,
+    sig: statBigIntSig(fileStat),
+  };
+}
 
 export function webuiAuthFilePath(stateDir) {
   return path.join(path.resolve(stateDir), WEBUI_AUTH_FILE);
@@ -34,27 +119,35 @@ function atomicWriteAuthSync(targetPath, data) {
   }
 }
 
-export function detectHostPasskeySupport({ platform = process.platform } = {}) {
+export function detectHostPasskeySupport({ platform = process.platform, bypassCache = false } = {}) {
+  const now = Date.now();
+  if (!bypassCache) {
+    const cached = passkeySupportCache.get(platform);
+    if (cached && cached.expiresAt > now) return cached.value;
+  }
+  let result = { supported: false, reason: 'password-mode-available' };
   if (platform === 'darwin') {
     const major = Number(os.release().split('.')[0] || 0);
-    if (fs.existsSync('/usr/bin/bioutil') || major >= 21) return { supported: true, reason: 'macos-platform-passkey' };
-  }
-  if (platform === 'win32') {
+    if (fs.existsSync('/usr/bin/bioutil') || major >= 21) result = { supported: true, reason: 'macos-platform-passkey' };
+  } else if (platform === 'win32') {
     const dll = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'webauthn.dll');
-    if (fs.existsSync(dll)) return { supported: true, reason: 'windows-hello' };
-  }
-  if (platform === 'linux') {
+    if (fs.existsSync(dll)) result = { supported: true, reason: 'windows-hello' };
+  } else if (platform === 'linux') {
     try {
       const fidoPrefix = Buffer.from([0x06, 0xd0, 0xf1]);
       for (const entry of fs.readdirSync('/sys/class/hidraw')) {
         try {
           const desc = fs.readFileSync(path.join('/sys/class/hidraw', entry, 'device', 'report_descriptor'));
-          if (desc.includes(fidoPrefix)) return { supported: true, reason: 'linux-fido2-hid' };
+          if (desc.includes(fidoPrefix)) {
+            result = { supported: true, reason: 'linux-fido2-hid' };
+            break;
+          }
         } catch {}
       }
     } catch {}
   }
-  return { supported: false, reason: 'password-mode-available' };
+  passkeySupportCache.set(platform, { value: result, expiresAt: now + PASSKEY_SUPPORT_CACHE_TTL_MS });
+  return result;
 }
 
 export function validateStrongPassword(password) {
@@ -81,6 +174,14 @@ export function hashStrongPassword(password) {
   return `scrypt$16384$8$1$${salt.toString('base64url')}$${derived.toString('base64url')}`;
 }
 
+export async function hashStrongPasswordAsync(password) {
+  const salt = crypto.randomBytes(16);
+  const derived = await new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, { N: 16384, r: 8, p: 1 }, (err, key) => (err ? reject(err) : resolve(key)));
+  });
+  return `scrypt$16384$8$1$${salt.toString('base64url')}$${derived.toString('base64url')}`;
+}
+
 export function verifyStrongPassword(password, storedHash) {
   if (typeof password !== 'string' || password.length > MAX_PASSWORD_LENGTH || typeof storedHash !== 'string') return false;
   const parts = storedHash.split('$');
@@ -94,6 +195,24 @@ export function verifyStrongPassword(password, storedHash) {
   } catch { return false; }
   if (salt.length < 16 || expected.length !== 64) return false;
   const actual = crypto.scryptSync(password, salt, 64, { N, r, p });
+  return crypto.timingSafeEqual(actual, expected);
+}
+
+export async function verifyStrongPasswordAsync(password, storedHash) {
+  if (typeof password !== 'string' || password.length > MAX_PASSWORD_LENGTH || typeof storedHash !== 'string') return false;
+  const parts = storedHash.split('$');
+  if (parts.length !== 6 || parts[0] !== 'scrypt') return false;
+  const N = Number(parts[1]), r = Number(parts[2]), p = Number(parts[3]);
+  if (N !== 16384 || r !== 8 || p !== 1) return false;
+  let salt, expected;
+  try {
+    salt = Buffer.from(parts[4], 'base64url');
+    expected = Buffer.from(parts[5], 'base64url');
+  } catch { return false; }
+  if (salt.length < 16 || expected.length !== 64) return false;
+  const actual = await new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, { N, r, p }, (err, key) => (err ? reject(err) : resolve(key)));
+  });
   return crypto.timingSafeEqual(actual, expected);
 }
 
@@ -114,22 +233,53 @@ function defaultAuthRecord(hostSupport) {
   };
 }
 
-export function readWebUiAuthSync(stateDir, { passkeyDetector = detectHostPasskeySupport } = {}) {
+export function readWebUiAuthSync(stateDir, { passkeyDetector = detectHostPasskeySupport, requirePrivateState = true } = {}) {
   const hostSupport = passkeyDetector();
   if (!stateDir) return defaultAuthRecord(hostSupport);
   const filePath = webuiAuthFilePath(stateDir);
+  const cacheKey = `${filePath}\0${requirePrivateState ? '1' : '0'}`;
+  const probe = statAuthCacheSignature(filePath, requirePrivateState);
+  if (probe.exists && probe.sig) {
+    const cached = authFileCache.get(cacheKey);
+    if (cached && cached.sig === probe.sig) {
+      return {
+        ...cached.record,
+        hostPasskeySupported: hostSupport.supported,
+        hostPasskeyReason: hostSupport.reason,
+      };
+    }
+  }
+  const dir = path.dirname(filePath);
+  if (requirePrivateState && fs.existsSync(dir)) {
+    try {
+      validateExistingPrivateStateDir(dir, requirePrivateState);
+    } catch (err) {
+      invalidateAuthFileCache(filePath);
+      return { ...defaultAuthRecord(hostSupport), error: err?.message || 'Console state directory failed private state check.' };
+    }
+  }
   let fd;
   try {
     fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   } catch (error) {
+    invalidateAuthFileCache(filePath);
     if (error?.code === 'ENOENT') return defaultAuthRecord(hostSupport);
     return { ...defaultAuthRecord(hostSupport), error: 'Cannot inspect console auth configuration.' };
   }
   let rawText;
   try {
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 131072) {
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_AUTH_FILE_BYTES) {
+      invalidateAuthFileCache(filePath);
       return { ...defaultAuthRecord(hostSupport), error: 'Console auth file must be a regular single-link file.' };
+    }
+    if (requirePrivateState) {
+      try {
+        validatePrivateStateFile(filePath, requirePrivateState);
+      } catch (err) {
+        invalidateAuthFileCache(filePath);
+        return { ...defaultAuthRecord(hostSupport), error: err?.message || 'Console auth file failed private state check.' };
+      }
     }
     rawText = fs.readFileSync(fd, 'utf8');
   } finally {
@@ -144,7 +294,7 @@ export function readWebUiAuthSync(stateDir, { passkeyDetector = detectHostPasske
     const setupTicket = parsed.setupTicket && typeof parsed.setupTicket.hash === 'string' && Number.isFinite(parsed.setupTicket.expiresAt)
       ? parsed.setupTicket
       : null;
-    return {
+    const baseRecord = {
       version: 1,
       initialized,
       requirePasskey,
@@ -154,11 +304,19 @@ export function readWebUiAuthSync(stateDir, { passkeyDetector = detectHostPasske
       sessionPersistence: parsed.sessionPersistence === 'browser' ? 'browser' : 'tab',
       authVersion: Number.isSafeInteger(parsed.authVersion) && parsed.authVersion > 0 ? parsed.authVersion : 1,
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
-      hostPasskeySupported: hostSupport.supported,
-      hostPasskeyReason: hostSupport.reason,
       error: null,
     };
+    const afterProbe = statAuthCacheSignature(filePath, requirePrivateState);
+    if (afterProbe.exists && afterProbe.sig) {
+      authCacheSet(cacheKey, { sig: afterProbe.sig, record: baseRecord });
+    }
+    return {
+      ...baseRecord,
+      hostPasskeySupported: hostSupport.supported,
+      hostPasskeyReason: hostSupport.reason,
+    };
   } catch {
+    invalidateAuthFileCache(filePath);
     return { ...defaultAuthRecord(hostSupport), error: 'Console auth configuration is corrupted.' };
   }
 }
@@ -205,6 +363,7 @@ function saveAuthState(stateDir, next, { requirePrivateState = true } = {}) {
     authVersion: next.authVersion,
     updatedAt: new Date().toISOString(),
   });
+  invalidateAuthFileCache(filePath);
 }
 
 export function verifySetupTicketMatch(record, providedTicket) {
@@ -216,7 +375,8 @@ export function verifySetupTicketMatch(record, providedTicket) {
 }
 
 export function issueSetupTicketSync(stateDir, { ttlMs = 10 * 60 * 1000, requirePrivateState = true } = {}) {
-  const rec = readWebUiAuthSync(stateDir);
+  const rec = readWebUiAuthSync(stateDir, { requirePrivateState });
+  if (rec.error) throw new Error(rec.error);
   const token = crypto.randomBytes(18).toString('base64url');
   const hash = crypto.createHash('sha256').update(token).digest('hex');
   const expiresAt = Date.now() + ttlMs;
@@ -225,7 +385,7 @@ export function issueSetupTicketSync(stateDir, { ttlMs = 10 * 60 * 1000, require
 }
 
 export function setStrongPasswordSync(stateDir, { password, setupToken, allowBypassTicket = false, requirePrivateState = true } = {}) {
-  const rec = readWebUiAuthSync(stateDir);
+  const rec = readWebUiAuthSync(stateDir, { requirePrivateState });
   if (rec.error) throw new Error(rec.error);
   if (rec.requirePasskey || rec.passkeys.length > 0) throw new Error('PassKey is active; remove PassKeys or switch mode explicitly.');
   if (!allowBypassTicket && !verifySetupTicketMatch(rec, setupToken)) {
@@ -242,11 +402,58 @@ export function setStrongPasswordSync(stateDir, { password, setupToken, allowByp
     authVersion: (rec.authVersion || 1) + 1,
   };
   saveAuthState(stateDir, next, { requirePrivateState });
-  return readWebUiAuthSync(stateDir);
+  return readWebUiAuthSync(stateDir, { requirePrivateState });
+}
+
+export async function setStrongPasswordAsync(stateDir, { password, setupToken, allowBypassTicket = false, expectedAuthVersion = null, requirePrivateState = true } = {}) {
+  return withAuthStateLock(stateDir, async () => {
+    const rec = readWebUiAuthSync(stateDir, { requirePrivateState });
+    if (rec.error) throw Object.assign(new Error(rec.error), { status: 403 });
+    if (expectedAuthVersion !== null && rec.authVersion !== expectedAuthVersion) {
+      throw Object.assign(new Error('Console authentication authorization is no longer current; please retry.'), { status: 409 });
+    }
+    if (rec.requirePasskey || rec.passkeys.length > 0) {
+      throw Object.assign(new Error('PassKey is active; remove PassKeys or switch mode explicitly.'), { status: 409 });
+    }
+    if (!allowBypassTicket && !verifySetupTicketMatch(rec, setupToken)) {
+      throw Object.assign(new Error('Valid single-use setup code is required.'), { status: 401 });
+    }
+    const check = validateStrongPassword(password);
+    if (!check.valid) throw Object.assign(new Error(check.reason), { status: 400 });
+
+    const observedAuthVersion = rec.authVersion;
+    let passwordHash = await hashStrongPasswordAsync(password);
+    try {
+      // Re-read latest disk state after async scrypt yield to eliminate TOCTOU races.
+      const latest = readWebUiAuthSync(stateDir, { requirePrivateState });
+      if (latest.error) throw Object.assign(new Error(latest.error), { status: 403 });
+      if (latest.requirePasskey || latest.passkeys.length > 0) {
+        throw Object.assign(new Error('PassKey is active; remove PassKeys or switch mode explicitly.'), { status: 409 });
+      }
+      if (latest.authVersion !== observedAuthVersion) {
+        throw Object.assign(new Error('Console authentication state changed concurrently; please retry.'), { status: 409 });
+      }
+      if (!allowBypassTicket && !verifySetupTicketMatch(latest, setupToken)) {
+        throw Object.assign(new Error('Valid single-use setup code is required.'), { status: 401 });
+      }
+      const next = {
+        ...latest,
+        initialized: true,
+        requirePasskey: false,
+        passwordHash,
+        setupTicket: null,
+        authVersion: (latest.authVersion || 1) + 1,
+      };
+      saveAuthState(stateDir, next, { requirePrivateState });
+      return readWebUiAuthSync(stateDir, { requirePrivateState });
+    } finally {
+      passwordHash = null;
+    }
+  });
 }
 
 export function enrollPasskeySync(stateDir, { credential, label = 'Local PassKey', requirePrivateState = true } = {}) {
-  const rec = readWebUiAuthSync(stateDir);
+  const rec = readWebUiAuthSync(stateDir, { requirePrivateState });
   if (rec.error) throw new Error(rec.error);
   if (rec.passkeys.length >= MAX_PASSKEYS) throw new Error(`Maximum of ${MAX_PASSKEYS} PassKeys reached.`);
   const nextPasskeys = [
@@ -270,19 +477,21 @@ export function enrollPasskeySync(stateDir, { credential, label = 'Local PassKey
     setupTicket: null,
     authVersion: (rec.authVersion || 1) + 1,
   }, { requirePrivateState });
-  return readWebUiAuthSync(stateDir);
+  return readWebUiAuthSync(stateDir, { requirePrivateState });
 }
 
 export function updatePasskeySignCountSync(stateDir, { credentialId, newSignCount, requirePrivateState = true } = {}) {
-  const rec = readWebUiAuthSync(stateDir);
+  const rec = readWebUiAuthSync(stateDir, { requirePrivateState });
+  if (rec.error) throw new Error(rec.error);
   const nextPasskeys = rec.passkeys.map(pk => (pk.id === credentialId ? { ...pk, signCount: newSignCount, lastUsedAt: new Date().toISOString() } : pk));
   saveAuthState(stateDir, { ...rec, passkeys: nextPasskeys }, { requirePrivateState });
-  return readWebUiAuthSync(stateDir);
+  return readWebUiAuthSync(stateDir, { requirePrivateState });
 }
 
 export function setSessionPersistenceSync(stateDir, { sessionPersistence, requirePrivateState = true } = {}) {
-  const rec = readWebUiAuthSync(stateDir);
+  const rec = readWebUiAuthSync(stateDir, { requirePrivateState });
+  if (rec.error) throw new Error(rec.error);
   const mode = sessionPersistence === 'browser' ? 'browser' : 'tab';
   saveAuthState(stateDir, { ...rec, sessionPersistence: mode, authVersion: (rec.authVersion || 1) + 1 }, { requirePrivateState });
-  return readWebUiAuthSync(stateDir);
+  return readWebUiAuthSync(stateDir, { requirePrivateState });
 }

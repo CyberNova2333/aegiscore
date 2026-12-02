@@ -8,6 +8,8 @@ import {
   DEFAULT_FENCE_CONFIG,
   DEFAULT_MODERATION_CONFIG,
   extractOpenAiModalityPackets,
+  normalizeConversationContext,
+  normalizeModalityPackets,
 } from '@aegis-core/shared';
 import {
   applySecurityHeaders,
@@ -28,13 +30,41 @@ import {
   enrollPasskeySync,
   publicWebUiAuthSummary,
   setSessionPersistenceSync,
-  setStrongPasswordSync,
+  setStrongPasswordAsync,
   updatePasskeySignCountSync,
   verifySetupTicketMatch,
-  verifyStrongPassword,
+  verifyStrongPasswordAsync,
 } from './webui-auth.mjs';
 
 const MAX_SSE_CLIENTS = 16;
+const MAX_PLAYGROUND_STREAM_CHUNKS = 8192;
+const MAX_INFLIGHT_SCRYPT = 2;
+const PLAYGROUND_STREAM_CONTROL_KEYS = new Set([
+  'blocked',
+  'heldBack',
+  'releaseChunks',
+  'verdict',
+  'redacted',
+  'chunk',
+  'code',
+  'rule',
+  'reason',
+  'result',
+]);
+
+function sanitizePlaygroundStreamChunk(raw) {
+  if (typeof raw === 'string') return { type: 'text', text: raw };
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const clean = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (PLAYGROUND_STREAM_CONTROL_KEYS.has(k) || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      clean[k] = v;
+    }
+    if (clean.type === undefined && typeof clean.text === 'string') clean.type = 'text';
+    return clean;
+  }
+  throw Object.assign(new TypeError('Each stream chunk must be a string or a plain object.'), { status: 400 });
+}
 
 function safeUserLabel() {
   try { return os.userInfo().username || 'owner'; } catch { return 'owner'; }
@@ -83,14 +113,38 @@ export async function createUnifiedConsoleServer({
   }
   const sseClients = new Map();
   let actualPort = port;
+  let activeScryptOps = 0;
+
+  function reservePasswordAttempt(res) {
+    if (activeScryptOps >= MAX_INFLIGHT_SCRYPT) {
+      res.setHeader('Retry-After', '1');
+      sendJson(res, 429, { error: 'Too many concurrent password verification attempts. Please retry shortly.' });
+      return null;
+    }
+    const attempt = broker.reserveAuthAttempt();
+    if (!attempt) {
+      checkRateLimit(res, 1);
+      return null;
+    }
+    activeScryptOps += 1;
+    let finished = false;
+    return {
+      finish(result) {
+        if (finished) return;
+        finished = true;
+        activeScryptOps -= 1;
+        attempt.finish(result);
+      },
+    };
+  }
 
   const getConsoleOrigin = () => formatLoopbackOrigin(host, actualPort);
   const isPreviewAutoEligible = authRecord => Boolean(
     previewAutoSession === true && isLoopbackHost(host) && authRecord && !authRecord.error && !authRecord.initialized,
   );
 
-  function checkRateLimit(res) {
-    const retrySec = broker.getLockoutRemainingSec();
+  function checkRateLimit(res, minimumRetrySec = 0) {
+    const retrySec = Math.max(minimumRetrySec, broker.getAuthAttemptRetrySec());
     if (retrySec > 0) {
       res.setHeader('Retry-After', String(retrySec));
       sendJson(res, 429, { error: `Too many failed attempts. Retry in ${retrySec}s.`, retryAfterSec: retrySec });
@@ -114,7 +168,7 @@ export async function createUnifiedConsoleServer({
 
   function isSetupAuthorized(req, authRecord, bodySetupToken) {
     const session = broker.authenticateSession(req, authRecord);
-    if (session) return { ok: true, via: 'session', session };
+    if (session && session.authMethod !== 'preview') return { ok: true, via: 'session', session };
     if (verifySetupTicketMatch(authRecord, bodySetupToken)) return { ok: true, via: 'ticket', session: null };
     return { ok: false };
   }
@@ -282,11 +336,15 @@ export async function createUnifiedConsoleServer({
         broker.recordAuthFailure();
         return sendJson(res, 401, { error: 'Valid single-use setup code is required.' }), true;
       }
+      const attempt = reservePasswordAttempt(res);
+      if (!attempt) return true;
+      let attemptFailed = false;
       try {
-        const updated = setStrongPasswordSync(stateDir, {
+        const updated = await setStrongPasswordAsync(stateDir, {
           password: body.password,
           setupToken: body.setupToken,
           allowBypassTicket: authz.via === 'session',
+          expectedAuthVersion: authRecord.authVersion,
           requirePrivateState,
         });
         broker.invalidateAllSessions();
@@ -300,7 +358,11 @@ export async function createUnifiedConsoleServer({
           authState: formatAuthStatePayload(updated, newSession),
         }, { 'Set-Cookie': broker.loginCookies(newSession.sid) }), true;
       } catch (err) {
-        return sendJson(res, 400, { error: err?.message || 'Cannot configure password.' }), true;
+        const status = Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599 ? err.status : 400;
+        attemptFailed = status === 401;
+        return sendJson(res, status, { error: err?.message || 'Cannot configure password.' }), true;
+      } finally {
+        attempt.finish({ failed: attemptFailed });
       }
     }
 
@@ -308,29 +370,57 @@ export async function createUnifiedConsoleServer({
       if (!verifyPreAuthMutation(req)) return sendJson(res, 403, { error: 'CSRF validation failed.' }), true;
       if (!checkRateLimit(res)) return true;
       const body = await readBodyJson(req);
+      if (!checkRateLimit(res)) return true;
       const authRecord = loadCurrentAuthRecord();
       if (authRecord.error) return sendJson(res, 403, { error: authRecord.error }), true;
       if (!authRecord.initialized || !authRecord.passwordHash) return sendJson(res, 401, { error: 'Password authentication not configured.' }), true;
-      if (!verifyStrongPassword(body.password, authRecord.passwordHash)) {
-        broker.recordAuthFailure();
-        return sendJson(res, 401, { error: 'Invalid console password.' }), true;
+      const attempt = reservePasswordAttempt(res);
+      if (!attempt) return true;
+      const expectedAuthVersion = authRecord.authVersion;
+      const expectedHash = authRecord.passwordHash;
+      let attemptFailed = false;
+      try {
+        const valid = await verifyStrongPasswordAsync(body.password, expectedHash);
+        if (!valid) {
+          attemptFailed = true;
+          return sendJson(res, 401, { error: 'Invalid console password.' }), true;
+        }
+        const latestAuth = loadCurrentAuthRecord();
+        if (
+          latestAuth.error
+          || !latestAuth.initialized
+          || latestAuth.requirePasskey
+          || latestAuth.passkeys.length > 0
+          || !latestAuth.passwordHash
+          || latestAuth.authVersion !== expectedAuthVersion
+          || latestAuth.passwordHash !== expectedHash
+        ) {
+          return sendJson(res, 409, { error: 'Authentication configuration changed during login; please retry.' }), true;
+        }
+        broker.clearAuthFailures();
+        const newSession = broker.createSession('password', latestAuth.authVersion, latestAuth.sessionPersistence);
+        return sendJson(res, 200, {
+          ok: true,
+          csrfToken: newSession.csrfToken,
+          tabToken: newSession.tabToken,
+          authState: formatAuthStatePayload(latestAuth, newSession),
+        }, { 'Set-Cookie': broker.loginCookies(newSession.sid) }), true;
+      } finally {
+        attempt.finish({ failed: attemptFailed });
       }
-      broker.clearAuthFailures();
-      const newSession = broker.createSession('password', authRecord.authVersion, authRecord.sessionPersistence);
-      return sendJson(res, 200, {
-        ok: true,
-        csrfToken: newSession.csrfToken,
-        tabToken: newSession.tabToken,
-        authState: formatAuthStatePayload(authRecord, newSession),
-      }, { 'Set-Cookie': broker.loginCookies(newSession.sid) }), true;
     }
 
     if (req.method === 'POST' && pathname === '/api/auth/setup/passkey/options') {
       if (!verifyPreAuthMutation(req)) return sendJson(res, 403, { error: 'CSRF validation failed.' }), true;
       const body = await readBodyJson(req);
       const authRecord = loadCurrentAuthRecord();
+      if (authRecord.error) return sendJson(res, 403, { error: authRecord.error }), true;
+      if (!checkRateLimit(res)) return true;
       const authz = isSetupAuthorized(req, authRecord, body.setupToken);
-      if (!authz.ok) return sendJson(res, 401, { error: 'Valid setup code or authenticated session is required.' }), true;
+      if (!authz.ok) {
+        broker.recordAuthFailure();
+        return sendJson(res, 401, { error: 'Valid setup code or authenticated session is required.' }), true;
+      }
       const { challengeId, challenge } = broker.issueWebAuthnChallenge('register', authz.session?.sid || null);
       return sendJson(res, 200, {
         challengeId,
@@ -355,8 +445,13 @@ export async function createUnifiedConsoleServer({
       if (!verifyPreAuthMutation(req)) return sendJson(res, 403, { error: 'CSRF validation failed.' }), true;
       const body = await readBodyJson(req);
       const authRecord = loadCurrentAuthRecord();
+      if (authRecord.error) return sendJson(res, 403, { error: authRecord.error }), true;
+      if (!checkRateLimit(res)) return true;
       const authz = isSetupAuthorized(req, authRecord, body.setupToken);
-      if (!authz.ok) return sendJson(res, 401, { error: 'Valid setup code or authenticated session is required.' }), true;
+      if (!authz.ok) {
+        broker.recordAuthFailure();
+        return sendJson(res, 401, { error: 'Valid setup code or authenticated session is required.' }), true;
+      }
       try {
         const ch = broker.consumeWebAuthnChallenge(body.challengeId, 'register', authz.session?.sid || null);
         const verified = verifyRegistrationResponse({
@@ -367,7 +462,9 @@ export async function createUnifiedConsoleServer({
         });
         const updated = enrollPasskeySync(stateDir, { credential: verified, label: body.label || 'Local PassKey', requirePrivateState });
         broker.invalidateAllSessions();
+        broker.clearAuthFailures();
         const newSession = broker.createSession('passkey', updated.authVersion, updated.sessionPersistence);
+        appendAuditLog('console_auth', { outcome: 'passkey_enrolled' });
         return sendJson(res, 200, {
           ok: true,
           csrfToken: newSession.csrfToken,
@@ -375,6 +472,7 @@ export async function createUnifiedConsoleServer({
           authState: formatAuthStatePayload(updated, newSession),
         }, { 'Set-Cookie': broker.loginCookies(newSession.sid) }), true;
       } catch (err) {
+        broker.recordAuthFailure();
         return sendJson(res, 400, { error: err?.message || 'PassKey registration failed.' }), true;
       }
     }
@@ -383,7 +481,9 @@ export async function createUnifiedConsoleServer({
       if (!verifyPreAuthMutation(req)) return sendJson(res, 403, { error: 'CSRF validation failed.' }), true;
       if (!checkRateLimit(res)) return true;
       await readBodyJson(req);
+      if (!checkRateLimit(res)) return true;
       const authRecord = loadCurrentAuthRecord();
+      if (authRecord.error) return sendJson(res, 403, { error: authRecord.error }), true;
       if (!authRecord.passkeys.length) return sendJson(res, 400, { error: 'No PassKey enrolled.' }), true;
       const { challengeId, challenge } = broker.issueWebAuthnChallenge('login');
       return sendJson(res, 200, {
@@ -396,7 +496,9 @@ export async function createUnifiedConsoleServer({
       if (!verifyPreAuthMutation(req)) return sendJson(res, 403, { error: 'CSRF validation failed.' }), true;
       if (!checkRateLimit(res)) return true;
       const body = await readBodyJson(req);
+      if (!checkRateLimit(res)) return true;
       const authRecord = loadCurrentAuthRecord();
+      if (authRecord.error) return sendJson(res, 403, { error: authRecord.error }), true;
       try {
         const ch = broker.consumeWebAuthnChallenge(body.challengeId, 'login', null);
         const stored = authRecord.passkeys.find(pk => pk.id === body.credential?.id);
@@ -487,10 +589,15 @@ export async function createUnifiedConsoleServer({
         req.on('close', drop);
         res.on('error', drop);
         res.on('close', drop);
-        const cached = getLastSnapshot() || await refreshSnapshot({ force: false, broadcast: false });
-        const panels = await panelCollector.collectAll({ originRole: 'unified' });
-        if (!res.writableEnded && !res.destroyed) {
-          sendStreamFrame(res, req, loadCurrentAuthRecord(), `event: status\ndata: ${JSON.stringify(enrichSnapshot(cached, panels))}\n\n`);
+        try {
+          const cached = getLastSnapshot() || await refreshSnapshot({ force: false, broadcast: false });
+          const panels = await panelCollector.collectAll({ originRole: 'unified' });
+          if (!res.writableEnded && !res.destroyed) {
+            sendStreamFrame(res, req, loadCurrentAuthRecord(), `event: status\ndata: ${JSON.stringify(enrichSnapshot(cached, panels))}\n\n`);
+          }
+        } catch (err) {
+          drop();
+          throw err;
         }
         return;
       }
@@ -519,7 +626,23 @@ export async function createUnifiedConsoleServer({
 
       if (req.method === 'GET' && reqUrl.pathname === '/api/fence/config') {
         if (!verifyFetchSiteSameOriginOrNone(req, false)) return sendJson(res, 403, { error: 'Cross-site request rejected.' });
-        return sendJson(res, 200, { ok: true, config: readFenceConfig() });
+        try {
+          const loaded = readFenceConfig();
+          if (loaded && typeof loaded === 'object' && 'config' in loaded && 'validationError' in loaded) {
+            return sendJson(res, 200, {
+              ok: true,
+              config: loaded.config,
+              ...(loaded.validationError ? { validationError: redactErrorText(loaded.validationError) } : {}),
+            });
+          }
+          return sendJson(res, 200, { ok: true, config: loaded });
+        } catch (err) {
+          return sendJson(res, 200, {
+            ok: true,
+            config: DEFAULT_FENCE_CONFIG,
+            validationError: redactErrorText(err?.message || 'Stored rule-fence policy failed validation.'),
+          });
+        }
       }
 
       if (req.method === 'POST' && reqUrl.pathname === '/api/fence/config') {
@@ -529,13 +652,14 @@ export async function createUnifiedConsoleServer({
         if (typeof writeFenceConfig !== 'function') return sendJson(res, 503, { error: 'Rule-fence config store unavailable.' });
         try {
           const payload = parsed.body?.config && typeof parsed.body.config === 'object' ? parsed.body.config : parsed.body;
-          const updated = writeFenceConfig(payload);
+          const updated = await writeFenceConfig(payload);
           appendAuditLog('fence_config_saved', { enabled: updated.enabled });
           controlChannel?.publish({ type: 'fence.config_updated', enabled: updated.enabled });
           await refreshSnapshot({ force: true }).catch(() => {});
           return sendJson(res, 200, { ok: true, config: updated });
         } catch (err) {
-          return sendJson(res, 400, { error: redactErrorText(err?.message || 'Invalid rule-fence configuration.') });
+          const status = Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599 ? err.status : 400;
+          return sendJson(res, status, { error: redactErrorText(err?.message || 'Invalid rule-fence configuration.') });
         }
       }
 
@@ -547,26 +671,89 @@ export async function createUnifiedConsoleServer({
         if (!dispatch) return sendJson(res, 503, { error: 'Moderation dispatch pipeline is unavailable.' });
         const body = parsed.body || {};
         try {
-          if (body.streaming === true && Array.isArray(body.chunks)) {
+          const hasConversation = body.conversation !== undefined && body.conversation !== null;
+          const normalizedConversation = hasConversation ? normalizeConversationContext(body.conversation) : null;
+          if (hasConversation && !normalizedConversation) {
+            return sendJson(res, 400, { error: 'Invalid playground conversation context.' });
+          }
+          let safeRoute = body.streaming === true ? '/console/playground/stream' : '/console/playground';
+          if (body.route !== undefined && body.route !== null && body.route !== '') {
+            const candidate = typeof body.route === 'string' ? body.route.trim() : '';
+            if (!candidate.startsWith('/console/playground') || candidate.length > 128 || /[\r\n\0]/.test(candidate)) {
+              return sendJson(res, 400, { error: 'Playground route must start with /console/playground.' });
+            }
+            safeRoute = candidate;
+          }
+          if (body.streaming === true) {
+            if (!Array.isArray(body.chunks)) {
+              return sendJson(res, 400, { error: 'Playground streaming requires a chunks array.' });
+            }
+            if (body.chunks.length > MAX_PLAYGROUND_STREAM_CHUNKS) {
+              return sendJson(res, 400, { error: `Playground chunks length exceeds limit (${MAX_PLAYGROUND_STREAM_CHUNKS}).` });
+            }
+            const sanitizedChunks = body.chunks.map(sanitizePlaygroundStreamChunk);
             const out = await dispatch.inspectStream({
-              route: '/console/playground/stream',
-              chunks: body.chunks,
+              route: safeRoute,
+              chunks: sanitizedChunks,
               channelId: 'console-playground',
+              conversation: normalizedConversation,
+              skipAlerts: true,
             });
             await refreshSnapshot({ force: true }).catch(() => {});
             return sendJson(res, 200, { ok: true, mode: 'stream', result: out });
           }
           const stage = ['input', 'output', 'combined'].includes(body.stage) ? body.stage : 'input';
-          const text = typeof body.text === 'string' ? body.text : '';
-          const extracted = body.messages ? extractOpenAiModalityPackets(body.messages) : { text, packets: null };
+          let extracted;
+          if (body.messages) {
+            extracted = extractOpenAiModalityPackets(body.messages);
+          } else {
+            const baseText = typeof body.text === 'string' ? body.text : '';
+            const rawPackets = body.modalityPackets !== undefined && body.modalityPackets !== null
+              ? body.modalityPackets
+              : null;
+            if (rawPackets !== null && !Array.isArray(rawPackets)) {
+              return sendJson(res, 400, { error: 'modalityPackets must be an array of at most 64 items.' });
+            }
+            let normalizedPackets = null;
+            if (rawPackets !== null) {
+              normalizedPackets = [...normalizeModalityPackets(rawPackets)];
+            }
+            const textParts = [];
+            if (baseText) textParts.push(baseText);
+            if (normalizedPackets) {
+              for (const pkt of normalizedPackets) {
+                if (pkt.modality === 'text' && pkt.refKind === 'inline' && typeof pkt.inlineData === 'string' && pkt.inlineData) {
+                  textParts.push(pkt.inlineData);
+                }
+              }
+            }
+            let mergedPackets = normalizedPackets;
+            if (normalizedPackets && baseText) {
+              const hasBase = normalizedPackets.some(
+                p => p.modality === 'text' && (!p.refKind || p.refKind === 'inline') && p.inlineData === baseText,
+              );
+              if (!hasBase) {
+                if (normalizedPackets.length >= 64) {
+                  return sendJson(res, 400, { error: 'modalityPackets exceeds maximum 64 items when combined with text.' });
+                }
+                mergedPackets = [{ modality: 'text', refKind: 'inline', inlineData: baseText }, ...normalizedPackets];
+              }
+            }
+            extracted = { text: textParts.join('\n'), packets: mergedPackets };
+          }
+          const rawPayload = body.payload !== undefined ? body.payload : null;
+          if (extracted.text && extracted.packets === null && rawPayload && typeof rawPayload === 'object' && rawPayload.text !== extracted.text) {
+            extracted.packets = [{ modality: 'text', refKind: 'inline', inlineData: extracted.text }];
+          }
           const result = await dispatch.inspect({
             stage,
-            route: typeof body.route === 'string' && body.route.trim() ? body.route.trim() : '/console/playground',
+            route: safeRoute,
             text: extracted.text,
-            payload: { text: extracted.text },
+            payload: rawPayload ?? { text: extracted.text },
             modalityPackets: extracted.packets,
             channelId: 'console-playground',
-            conversation: body.conversation || null,
+            conversation: normalizedConversation,
+            skipAlerts: true,
           });
           await refreshSnapshot({ force: true }).catch(() => {});
           return sendJson(res, 200, { ok: true, mode: 'single', result });
@@ -720,13 +907,23 @@ export async function createUnifiedConsoleServer({
         const parsed = await readAuthenticatedJson(req, res, session);
         if (!parsed) return;
         const updated = setSessionPersistenceSync(stateDir, { sessionPersistence: parsed.body?.sessionPersistence, requirePrivateState });
-        return sendJson(res, 200, { ok: true, authState: formatAuthStatePayload(updated, session) });
+        broker.invalidateAllSessions();
+        const newSession = broker.createSession(session.authMethod, updated.authVersion, updated.sessionPersistence);
+        appendAuditLog('console_auth', { outcome: 'session_persistence_updated', sessionPersistence: updated.sessionPersistence });
+        return sendJson(res, 200, {
+          ok: true,
+          csrfToken: newSession.csrfToken,
+          tabToken: newSession.tabToken,
+          authState: formatAuthStatePayload(updated, newSession),
+        }, { 'Set-Cookie': broker.loginCookies(newSession.sid) });
       }
 
       return sendJson(res, 404, { error: 'Not found.' });
     } catch (err) {
-      if (!res.writableEnded) {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
         sendJson(res, Number.isInteger(err?.status) ? err.status : 500, { error: redactErrorText(err?.message || 'Internal console error.') });
+      } else if (!res.destroyed) {
+        try { res.destroy(); } catch {}
       }
     }
   });
@@ -749,6 +946,7 @@ export async function createUnifiedConsoleServer({
     dropStreamsForSids,
     close: async () => {
       dropStreamsForSids([], true);
+      server.closeIdleConnections?.();
       await new Promise(resolve => server.close(resolve));
     },
   });

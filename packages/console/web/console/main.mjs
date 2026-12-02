@@ -100,6 +100,7 @@ const state = {
   status: null,
   moderationConfig: null,
   fenceConfig: null,
+  fenceValidationError: null,
   alertConfig: null,
   alertDraft: null,
   newChannelRule: { channelId: '', threshold: 3, windowSeconds: 300, cooldownSeconds: 180, severity: 'high', targetIdsText: '' },
@@ -195,7 +196,10 @@ async function hydrateWorkspace() {
   ]);
   if (statusRes.status === 'fulfilled') state.status = statusRes.value;
   if (modRes.status === 'fulfilled') state.moderationConfig = modRes.value.config;
-  if (fenceRes.status === 'fulfilled') state.fenceConfig = fenceRes.value.config;
+  if (fenceRes.status === 'fulfilled') {
+    state.fenceConfig = fenceRes.value.config;
+    state.fenceValidationError = fenceRes.value.validationError || null;
+  }
   if (alertRes.status === 'fulfilled') {
     state.alertConfig = alertRes.value.config;
     if (!state.alertDraft) state.alertDraft = JSON.parse(JSON.stringify(alertRes.value.config));
@@ -515,8 +519,19 @@ function renderOverview() {
   };
   const modCfg = state.moderationConfig || {};
   const fenceCfg = state.fenceConfig || {};
+  const alertCfg = state.alertConfig || null;
   const alerts = snap.injectionAlerts || { activeCount: 0, items: [] };
   const kernel = snap.kernel || { roots: [], units: [], rpmHash: null };
+
+  const alertWinSec = alertCfg?.defaultConversationRule?.windowSeconds
+    ?? alertCfg?.globalRule?.windowSeconds
+    ?? 600;
+  const alertWinLabel = alertWinSec % 3600 === 0
+    ? `${alertWinSec / 3600}h`
+    : (alertWinSec % 60 === 0 ? `${alertWinSec / 60}m` : `${alertWinSec}s`);
+  const alertSubText = alertCfg?.enabled === false
+    ? '自动告警已停用'
+    : `会话 ${alertCfg?.defaultConversationRule?.threshold ?? modCfg.injectionAlerts?.conversationThreshold ?? 2} / 渠道 ${alertCfg?.defaultChannelRule?.threshold ?? modCfg.injectionAlerts?.channelThreshold ?? 3} / 全局 ${alertCfg?.globalRule?.threshold ?? modCfg.injectionAlerts?.globalThreshold ?? 10}`;
 
   const statsRow = el('div', { className: 'ag-stats-grid' },
     el('div', { className: 'ag-stat' },
@@ -535,9 +550,9 @@ function renderOverview() {
       el('div', { className: 'ag-stat-sub' }, 'Redact / Escalate'),
     ),
     el('div', { className: 'ag-stat' },
-      el('div', { className: 'ag-stat-label' }, '活跃注入告警 (10m)'),
+      el('div', { className: 'ag-stat-label' }, `活跃自动告警 (${alertWinLabel})`),
       el('div', { className: 'ag-stat-val', style: { color: (alerts.activeCount || 0) > 0 ? 'var(--ag-danger)' : 'var(--ag-ok)' } }, String(alerts.activeCount ?? 0)),
-      el('div', { className: 'ag-stat-sub' }, `滑动窗口阈值 ${modCfg.injectionAlerts?.conversationThreshold ?? 2}`),
+      el('div', { className: 'ag-stat-sub' }, alertSubText),
     ),
   );
 
@@ -606,8 +621,8 @@ function renderOverview() {
     ),
   );
 
-  // Recent Audit Logs
-  const logs = Array.isArray(snap.auditLogs) ? snap.auditLogs.slice(-20).reverse() : [];
+  // Recent Audit Logs (already newest-first from backend)
+  const logs = Array.isArray(snap.auditLogs) ? snap.auditLogs.slice(0, 20) : [];
   const auditCard = el('div', { className: 'ag-card' },
     el('div', { className: 'ag-card-head' },
       el('div', {},
@@ -632,7 +647,7 @@ function renderOverview() {
             ),
             el('tbody', {},
               ...logs.map(item => el('tr', {},
-                el('td', { className: 'ag-mono' }, formatIsoTime(item.ts || item.timestamp || item.at)),
+                el('td', { className: 'ag-mono' }, formatIsoTime(item.time || item.ts || item.timestamp || item.at)),
                 el('td', {}, badge(item.event || item.type || 'audit', decisionBadgeClass(item.decision || item.action || 'info'))),
                 el('td', { className: 'ag-mono' }, typeof item.detail === 'string' ? item.detail : JSON.stringify(item.meta || item.detail || item)),
               )),
@@ -770,8 +785,13 @@ function renderPlayground() {
   if (pg.result) {
     const r = pg.result.result || {};
     const decision = pg.result.mode === 'stream'
-      ? (r.blocked ? 'block' : (r.redacted ? 'redact' : 'allow'))
+      ? (r.decision || (r.blocked ? 'block' : (r.redacted ? 'redact' : 'allow')))
       : (r.decision || 'allow');
+    const releasedText = typeof r.releasedText === 'string'
+      ? r.releasedText
+      : (Array.isArray(r.releaseChunks)
+          ? r.releaseChunks.map(c => (typeof c === 'string' ? c : (typeof c?.text === 'string' ? c.text : ''))).join('')
+          : null);
 
     const verdictCard = el('div', { className: 'ag-card ag-form' },
       el('div', { className: 'ag-card-head' },
@@ -788,7 +808,7 @@ function renderPlayground() {
         ),
         el('div', { className: 'ag-kv-item' },
           el('div', { className: 'ag-kv-k' }, '命中规则 (ruleId)'),
-          el('div', { className: 'ag-kv-v' }, r.ruleId || r.verdict?.ruleId || '—'),
+          el('div', { className: 'ag-kv-v' }, r.ruleId || r.rule || r.verdict?.ruleId || '—'),
         ),
         el('div', { className: 'ag-kv-item' },
           el('div', { className: 'ag-kv-k' }, '风险评分 (score)'),
@@ -805,10 +825,10 @@ function renderPlayground() {
             el('pre', { className: 'ag-pre' }, r.redactedText),
           )
         : null,
-      pg.result.mode === 'stream' && typeof r.releasedText === 'string'
+      pg.result.mode === 'stream' && typeof releasedText === 'string'
         ? el('div', { className: 'ag-field' },
             el('span', { className: 'ag-label' }, '已放行流式输出片段'),
-            el('pre', { className: 'ag-pre' }, r.releasedText || '（已全部扣留拦截，零泄漏放行）'),
+            el('pre', { className: 'ag-pre' }, releasedText || '（已全部扣留拦截，零泄漏放行）'),
           )
         : null,
       el('div', { className: 'ag-field' },
@@ -871,7 +891,16 @@ function renderModerationPolicy() {
         el('select', {
           className: 'ag-select',
           value: draft.policyProfile,
-          onChange: e => { draft.policyProfile = e.target.value; },
+          onChange: e => {
+            draft.policyProfile = e.target.value;
+            if (draft.policyProfile === 'strict') {
+              draft.fallback = {
+                ...draft.fallback,
+                onAllFailedInput: 'block',
+                onAllFailedOutput: 'block',
+              };
+            }
+          },
         },
           el('option', { value: 'strict', selected: draft.policyProfile === 'strict' }, 'strict · 全量 Fail-Closed'),
           el('option', { value: 'balanced', selected: draft.policyProfile === 'balanced' }, 'balanced · 均衡推荐'),
@@ -1214,6 +1243,7 @@ function renderFenceEditor() {
       };
       const res = await client.post('/api/fence/config', { config: payload });
       state.fenceConfig = res.config;
+      state.fenceValidationError = null;
       setBanner('ok', '离线规则围栏策略已保存并同步至隔离引擎。');
     } catch (err) {
       setBanner('danger', `保存规则围栏失败：${err.message}`);
@@ -1228,6 +1258,10 @@ function renderFenceEditor() {
       ),
       el('button', { type: 'button', className: 'ag-btn ag-btn-primary', onClick: saveFence }, '保存围栏配置'),
     ),
+
+    state.fenceValidationError
+      ? el('div', { className: 'ag-banner is-danger' }, `磁盘上的规则配置未通过安全校验（已加载草稿供修复）：${state.fenceValidationError}`)
+      : null,
 
     el('label', { className: 'ag-check' },
       el('input', { type: 'checkbox', checked: draft.enabled !== false, onChange: e => { draft.enabled = e.target.checked; } }),
@@ -1403,8 +1437,28 @@ function renderSecretsVault() {
 // Section 6: Alerts, Declarative Panels & Auth Security
 // =========================================================================
 
+function panelToneClass(tone) {
+  if (tone === 'ok') return 'is-ok';
+  if (tone === 'warn') return 'is-warn';
+  if (tone === 'err' || tone === 'error' || tone === 'danger') return 'is-danger';
+  return 'is-info';
+}
+
+function isSafeUiHref(href) {
+  if (typeof href !== 'string') return false;
+  const trimmed = href.trim();
+  return /^\/(?![/\\])/.test(trimmed) || /^https?:\/\//i.test(trimmed);
+}
+
 function renderPanelCard(panel) {
+  const summary = Array.isArray(panel.summary) ? panel.summary : [];
+  const tables = Array.isArray(panel.tables) && panel.tables.length > 0
+    ? panel.tables
+    : (panel.table ? [panel.table] : []);
+  const notices = Array.isArray(panel.notices) ? panel.notices : [];
+  const links = Array.isArray(panel.links) ? panel.links.filter(l => l && isSafeUiHref(l.href)) : [];
   const sections = Array.isArray(panel.sections) ? panel.sections : [];
+
   return el('div', { className: 'ag-card ag-form' },
     el('div', { className: 'ag-card-head' },
       el('div', {},
@@ -1413,6 +1467,46 @@ function renderPanelCard(panel) {
       ),
       badge(panel.status || 'readonly', decisionBadgeClass(panel.status || 'info')),
     ),
+    summary.length > 0
+      ? el('div', { className: 'ag-kv-list' },
+          ...summary.map(it => el('div', { className: 'ag-kv-item' },
+            el('div', { className: 'ag-kv-k' }, String(it.label || '')),
+            el('div', { className: 'ag-kv-v' }, String(it.value ?? '')),
+          )),
+        )
+      : null,
+    ...notices.map(n => el('div', { className: `ag-banner ${panelToneClass(n.tone)}` }, String(n.text || ''))),
+    ...tables.map(tbl => {
+      const cols = Array.isArray(tbl.columns) ? tbl.columns : [];
+      if (!cols.length) return null;
+      const rows = Array.isArray(tbl.rows) ? tbl.rows : [];
+      return el('div', { className: 'ag-field' },
+        tbl.title ? el('span', { className: 'ag-label' }, String(tbl.title)) : null,
+        el('div', { className: 'ag-table-wrap' },
+          el('table', { className: 'ag-table' },
+            el('thead', {}, el('tr', {}, ...cols.map(c => el('th', {}, typeof c === 'string' ? c : String(c.label || c.key || ''))))),
+            el('tbody', {},
+              rows.length === 0
+                ? el('tr', {}, el('td', { colSpan: cols.length, className: 'ag-hint' }, '暂无近期记录'))
+                : rows.map(row => el('tr', {}, ...cols.map((c, idx) => {
+                    const cell = Array.isArray(row) ? row[idx] : (typeof c === 'object' && c ? row?.[c.key] : '');
+                    return el('td', { className: 'ag-mono' }, String(cell ?? ''));
+                  }))),
+            ),
+          ),
+        ),
+      );
+    }),
+    links.length > 0
+      ? el('div', { className: 'ag-btn-row' },
+          ...links.map(l => el('a', {
+            className: 'ag-btn ag-btn-sm',
+            href: l.href.trim(),
+            target: /^https?:\/\//i.test(l.href.trim()) ? '_blank' : null,
+            rel: /^https?:\/\//i.test(l.href.trim()) ? 'noopener noreferrer' : null,
+          }, String(l.label || l.href))),
+        )
+      : null,
     ...sections.map(sec => {
       if (sec.kind === 'kv' && Array.isArray(sec.items)) {
         return el('div', { className: 'ag-kv-list' },
@@ -1916,6 +2010,7 @@ function renderAlertsAndSecurity() {
               try {
                 const res = await client.post('/api/auth/settings', { sessionPersistence: next });
                 state.auth = res.authState;
+                startLiveStream();
                 setBanner('ok', `会话持久化模式已切换为 ${next}。`);
               } catch (err) { setBanner('danger', err.message); }
             },
