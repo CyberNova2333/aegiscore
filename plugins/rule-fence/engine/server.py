@@ -18,6 +18,9 @@ from typing import Any, Dict
 from .detector import evaluate_fence, validate_regex_patterns
 
 MAX_BODY_BYTES = 4 * 1024 * 1024
+MAX_CONCURRENT_REQUESTS = 64
+MAX_VALIDATE_PATTERNS = 256
+REQUEST_TIMEOUT_SEC = 15.0
 SERVICE_TOKEN = os.environ.pop("AEGIS_FENCE_SERVICE_TOKEN", "") or ""
 
 
@@ -32,14 +35,46 @@ def is_loopback_host(host: str) -> bool:
 
 
 class FenceHTTPServer(ThreadingHTTPServer):
-    daemon_threads = False
+    daemon_threads = True
+    allow_reuse_address = True
 
     def __init__(self, address, handler):
         if not is_loopback_host(address[0]):
             raise ValueError("Rule-fence service must bind strictly to a loopback address.")
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
+        self._concurrency_sem = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
         super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        if not self._concurrency_sem.acquire(blocking=False):
+            try:
+                request.settimeout(1.0)
+                body = b'{"error":"too_many_concurrent_requests"}'
+                resp = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                    + b"Connection: close\r\n\r\n"
+                    + body
+                )
+                request.sendall(resp)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._concurrency_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._concurrency_sem.release()
 
 
 def _extract_text(inspect_req: Dict[str, Any]) -> str:
@@ -64,12 +99,15 @@ def _extract_text(inspect_req: Dict[str, Any]) -> str:
 def _make_handler():
     class FenceHandler(BaseHTTPRequestHandler):
         server_version = "AegisRuleFence/1.0"
+        timeout = REQUEST_TIMEOUT_SEC
 
         def log_message(self, format: str, *args: Any) -> None:
             return
 
         def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
-            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            # JSON escapes preserve every code point, including lone UTF-16
+            # surrogates accepted by JSON parsers, without breaking the socket.
+            raw = json.dumps(payload, ensure_ascii=True).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
@@ -114,7 +152,11 @@ def _make_handler():
                 self._send_json(413, {"error": "payload_too_large"})
                 return
             try:
-                body = json.loads(self.rfile.read(content_len).decode("utf-8"))
+                raw_bytes = self.rfile.read(content_len)
+                body = json.loads(raw_bytes.decode("utf-8"))
+            except (TimeoutError, socket.timeout, OSError):
+                self.close_connection = True
+                return
             except (UnicodeDecodeError, json.JSONDecodeError):
                 self._send_json(400, {"error": "invalid_json"})
                 return
@@ -126,6 +168,9 @@ def _make_handler():
                 patterns = body.get("patterns")
                 if not isinstance(patterns, list):
                     self._send_json(400, {"error": "patterns must be a list"})
+                    return
+                if len(patterns) > MAX_VALIDATE_PATTERNS:
+                    self._send_json(400, {"error": f"patterns cannot exceed {MAX_VALIDATE_PATTERNS} entries"})
                     return
                 ok, err = validate_regex_patterns(patterns)
                 self._send_json(200 if ok else 400, {"ok": ok, **({"error": err} if err else {})})

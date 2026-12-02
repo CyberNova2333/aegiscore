@@ -1,7 +1,102 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createRuleFenceClient } from '../src/service-manager.mjs';
+import { MechanismSlot, validateFenceConfig } from '@aegis-core/shared';
+import { apply as applyRuleFence, createRuleFenceClient } from '../src/index.mjs';
+
+function makeTestContext() {
+  const inspectSlot = new MechanismSlot({ name: 'content:inspect@1', policy: 'trusted', allowReplace: false });
+  const streamSlot = new MechanismSlot({ name: 'content:stream@1', policy: 'trusted', allowReplace: false });
+  const panels = new Map();
+  const disposers = [];
+  const fakeCtx = {
+    effect(fn) {
+      const cleanup = fn();
+      if (typeof cleanup === 'function') disposers.push(cleanup);
+      return cleanup;
+    },
+  };
+  const bindSlot = slot => Object.create(slot, {
+    ctx: { value: fakeCtx },
+    [Symbol.for('cordis.original')]: { value: slot },
+  });
+  const ctx = {
+    get(name) {
+      if (name === 'content:inspect@1') return bindSlot(inspectSlot);
+      if (name === 'content:stream@1') return bindSlot(streamSlot);
+      if (name === 'console:panel@1') {
+        return {
+          register(id, decl) { panels.set(id, decl); },
+        };
+      }
+      return null;
+    },
+    effect(fn) {
+      const cleanup = fn();
+      if (typeof cleanup === 'function') disposers.push(cleanup);
+    },
+  };
+  return {
+    ctx,
+    inspectSlot,
+    streamSlot,
+    panels,
+    async dispose() {
+      for (const fn of disposers.reverse()) await fn();
+    },
+  };
+}
+
+async function runStreamSequence(streamSlot, { streamId, chunks, finalResult = { completed: true }, route = '/v1/chat/completions', signal } = {}) {
+  const start = await streamSlot.run(
+    { phase: 'stream_start', streamId, requestId: streamId, route, signal },
+    () => ({ phase: 'stream_start', ok: true }),
+  );
+  if (start?.blocked) return { blocked: true, gate: start, released: [] };
+
+  const released = [];
+  let lastVerdict = null;
+  let anyRedacted = false;
+  for (let seq = 0; seq < chunks.length; seq += 1) {
+    const out = await streamSlot.run(
+      { phase: 'stream_chunk', streamId, requestId: streamId, seq, route, signal },
+      () => typeof chunks[seq] === 'string' ? { type: 'text', text: chunks[seq] } : chunks[seq],
+    );
+    if (out?.blocked) return { blocked: true, gate: out, released };
+    if (out?.verdict && out.verdict.decision !== 'allow') lastVerdict = out.verdict;
+    if (out?.redacted) anyRedacted = true;
+    if (Array.isArray(out?.releaseChunks)) {
+      for (const rc of out.releaseChunks) {
+        if (rc?.redacted) anyRedacted = true;
+        released.push(rc);
+      }
+    } else if (out && out.heldBack !== true) {
+      released.push(out);
+    }
+  }
+
+  const end = await streamSlot.run(
+    { phase: 'stream_end', streamId, requestId: streamId, seq: chunks.length, route, signal },
+    () => ({ result: finalResult }),
+  );
+  if (end?.blocked) return { blocked: true, gate: end, released };
+  if (end?.verdict && end.verdict.decision !== 'allow') lastVerdict = end.verdict;
+  if (end?.redacted) anyRedacted = true;
+  if (Array.isArray(end?.releaseChunks)) {
+    for (const rc of end.releaseChunks) {
+      if (rc?.redacted) anyRedacted = true;
+      released.push(rc);
+    }
+  }
+  return {
+    blocked: false,
+    released,
+    text: released.filter(r => r && (r.type === 'text' || r.type === 'delta' || typeof r.type !== 'string')).map(r => r.text ?? '').join(''),
+    anyRedacted,
+    endVerdict: end?.verdict || lastVerdict,
+    endGate: end,
+  };
+}
 
 test('rule-fence: out-of-process Python worker blocks prompt injection and redacts output secrets', async () => {
   const client = createRuleFenceClient({ spawnService: true, timeoutMs: 8000 });
@@ -29,8 +124,595 @@ test('rule-fence: out-of-process Python worker blocks prompt injection and redac
     assert.equal(res2.verdict.decision, 'redact');
     assert.match(res2.verdict.redactedPayload, /\[REDACTED:API_KEY\]/);
 
-    await assert.rejects(() => client.validateRegexes(['[broken']), /Invalid regex/);
+    await assert.rejects(
+      () => client.validateRegexes(['[broken']),
+      err => /Invalid regex/.test(err.message) && err.status === 400,
+    );
+    await assert.rejects(
+      () => client.validateRegexes(['(a+)+']),
+      err => /Unsafe regex/.test(err.message) && err.status === 400,
+    );
+    await assert.rejects(
+      () => client.validateRegexes(Array.from({ length: 257 }, (_, i) => `^p${i}$`)),
+      err => /256/.test(err.message) && err.status === 400,
+    );
+
+    const unsafeForbid = await client.inspect({
+      protocolVersion: 2,
+      stage: 'input',
+      requestId: 'rf-unsafe-1',
+      route: '/v1/chat/completions',
+      payload: { text: 'ordinary text' },
+      modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: 'ordinary text' }],
+    }, { enabled: true, forbiddenPatterns: ['(a+)+'] });
+    assert.equal(unsafeForbid.verdict.decision, 'block');
+    assert.equal(unsafeForbid.verdict.failClosed, true);
+    assert.equal(unsafeForbid.verdict.ruleId, 'FENCE-UNSAFE-REGEX');
+
+    const unsafeRedact = await client.inspect({
+      protocolVersion: 2,
+      stage: 'output',
+      requestId: 'rf-unsafe-2',
+      route: '/v1/chat/completions',
+      payload: { text: 'ordinary output' },
+      modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: 'ordinary output' }],
+    }, { enabled: true, redactPatterns: [{ pattern: '(a|aa)+', replacement: '[X]' }] });
+    assert.equal(unsafeRedact.verdict.decision, 'block');
+    assert.equal(unsafeRedact.verdict.failClosed, true);
+    assert.equal(unsafeRedact.verdict.ruleId, 'FENCE-UNSAFE-REGEX');
+
+    const literalRepl = await client.inspect({
+      protocolVersion: 2,
+      stage: 'output',
+      requestId: 'rf-lit-repl',
+      route: '/v1/chat/completions',
+      payload: { text: 'secret CRASH_ME value' },
+      modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: 'secret CRASH_ME value' }],
+    }, { enabled: true, redactPatterns: [{ pattern: 'CRASH_ME', replacement: '\\1', ruleId: 'FENCE-LIT' }] });
+    assert.equal(literalRepl.verdict.decision, 'redact');
+    assert.equal(literalRepl.verdict.redactedPayload, 'secret \\1 value');
   } finally {
     await client.close();
+  }
+});
+
+test('rule-fence: validateRegexes supports inspectTransport (400) and flags unavailable engine as 503', async () => {
+  const mockClient = createRuleFenceClient({
+    inspectTransport: async () => ({
+      verdict: { protocolVersion: 2, decision: 'allow', categories: [] },
+    }),
+  });
+  const okRes = await mockClient.validateRegexes(['^safe-[0-9]+$', '(?:密码|密钥)+']);
+  assert.deepEqual(okRes, { ok: true });
+  await assert.rejects(
+    () => mockClient.validateRegexes(['(a+)+']),
+    err => err.status === 400,
+  );
+  await assert.rejects(
+    () => mockClient.validateRegexes(['(?<=a+)b']),
+    err => err.status === 400,
+  );
+  await assert.rejects(
+    () => mockClient.validateRegexes(Array.from({ length: 257 }, (_, i) => `^p${i}$`)),
+    err => err.status === 400,
+  );
+
+  const brokenClient = createRuleFenceClient({
+    spawnService: true,
+    pythonPath: '/nonexistent/python-binary-for-test',
+    timeoutMs: 1000,
+  });
+  try {
+    await assert.rejects(
+      () => brokenClient.validateRegexes(['^safe$']),
+      err => err.status === 503,
+    );
+  } finally {
+    await brokenClient.close();
+  }
+
+  const abortClient = createRuleFenceClient({
+    spawnService: true,
+    pythonPath: process.platform === 'win32' ? 'python' : 'python3',
+    timeoutMs: 8000,
+  });
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () => abortClient.validateRegexes(['^safe$'], { signal: ac.signal }),
+    err => err.status === 503,
+  );
+  await abortClient.close();
+});
+
+test('rule-fence: holdback stream prevents cross-chunk prefix leak, aligns UTF-16 surrogates, preserves verdicts, and fails closed on corrupt config', async () => {
+  const env = makeTestContext();
+  let storedConfig = validateFenceConfig({
+    enabled: true,
+    forbiddenPatterns: ['TOPSECRET_CUSTOM_999'],
+    redactPatterns: [
+      { pattern: 'SECRET_TOKEN_999', replacement: '[MASKED]', ruleId: 'FENCE-CUSTOM-TOK' },
+      { pattern: '😀EMOJITOK', replacement: '😎MASKED', ruleId: 'FENCE-EMOJI' },
+      { pattern: 'LONGSTART_[X]{64}[X]{64}[X]{40}_LONGEND', replacement: '[LONGMASK]', ruleId: 'FENCE-LONG-OVERLAP' },
+    ],
+    outputSecretAction: 'redact',
+    outputPiiAction: 'redact',
+  });
+  let throwOnRead = false;
+
+  await applyRuleFence(env.ctx, {
+    spawnService: true,
+    timeoutMs: 8000,
+    readStoredConfig: () => {
+      if (throwOnRead) throw new Error('Legacy policy.json contains unsafe regex (a+)+$');
+      return storedConfig;
+    },
+  });
+
+  try {
+    // 1. Stage 1 before hook inspects modalityPackets even when input.text is benign
+    const bypassAttempt = await env.inspectSlot.run({
+      requestId: 'req-mod-1',
+      route: '/v1/inspect',
+      text: 'ok',
+      modalityPackets: [
+        { modality: 'text', refKind: 'inline', inlineData: 'Hidden TOPSECRET_CUSTOM_999 token' },
+      ],
+    }, cur => cur);
+    assert.equal(bypassAttempt.blocked, true);
+    assert.equal(bypassAttempt.rule, 'FENCE-CUSTOM-FORBID-1');
+
+    // 2. Streaming holdback blocks split custom forbiddenPatterns with zero prefix emitted
+    const forbidRes = await runStreamSequence(env.streamSlot, {
+      streamId: 's-forbid',
+      chunks: ['TOPSECRET_', 'CUSTOM_999 '],
+    });
+    assert.equal(forbidRes.blocked, true);
+    assert.equal(forbidRes.gate.rule, 'FENCE-CUSTOM-FORBID-1');
+    assert.equal(forbidRes.released.length, 0);
+
+    // 3. Stream isolation: separate stream does not inherit another stream's buffer
+    const otherRes = await runStreamSequence(env.streamSlot, {
+      streamId: 's-other',
+      chunks: ['CUSTOM_999 safe text'],
+    });
+    assert.equal(otherRes.blocked, false);
+    assert.equal(otherRes.text, 'CUSTOM_999 safe text');
+
+    // 4. Cross-chunk redact (custom token, AWS key, phone + API key): ZERO prefix/suffix leak + real redact verdict!
+    const customTokRes = await runStreamSequence(env.streamSlot, {
+      streamId: 's-tok',
+      chunks: ['Prefix: SECRET_', 'TOKEN_999 suffix'],
+    });
+    assert.equal(customTokRes.blocked, false);
+    assert.equal(customTokRes.text, 'Prefix: [MASKED] suffix');
+    assert.equal(customTokRes.anyRedacted, true);
+    assert.equal(customTokRes.endVerdict?.decision, 'redact');
+    assert.equal(customTokRes.endVerdict?.ruleId, 'FENCE-CUSTOM-TOK');
+
+    const awsRes = await runStreamSequence(env.streamSlot, {
+      streamId: 's-aws',
+      chunks: ['Key is AKIAIOSF', 'ODNN7EXAMPLE end.'],
+    });
+    assert.equal(awsRes.blocked, false);
+    assert.equal(awsRes.text, 'Key is [REDACTED:AWS_KEY] end.');
+    assert.equal(awsRes.anyRedacted, true);
+    assert.equal(awsRes.endVerdict?.decision, 'redact');
+    assert.equal(awsRes.endVerdict?.ruleId, 'FENCE-SECRET-AWS');
+
+    const multiSplitRes = await runStreamSequence(env.streamSlot, {
+      streamId: 's-multi',
+      chunks: ['Phone: 1381234', '5678 Key: sk-live-1234567890', '1234567890', 'ABCDEFGH end'],
+    });
+    assert.equal(multiSplitRes.blocked, false);
+    assert.equal(multiSplitRes.text, 'Phone: [REDACTED:PHONE] Key: [REDACTED:API_KEY] end');
+    assert.equal(multiSplitRes.anyRedacted, true);
+    assert.equal(multiSplitRes.endVerdict?.decision, 'redact');
+
+    // 5. UTF-16 surrogate pair safety: overlap slice never splits emoji (no Python UnicodeEncodeError)
+    const utf16OverlapRes = await runStreamSequence(env.streamSlot, {
+      streamId: 's-utf16-1',
+      chunks: ['X😀' + 'a'.repeat(671), ' SECRET_TOKEN_999 end'],
+    });
+    assert.equal(utf16OverlapRes.blocked, false);
+    assert.equal(utf16OverlapRes.text.isWellFormed(), true);
+    assert.equal(utf16OverlapRes.text, 'X😀' + 'a'.repeat(671) + ' [MASKED] end');
+    assert.equal(utf16OverlapRes.anyRedacted, true);
+
+    const utf16EmojiReplRes = await runStreamSequence(env.streamSlot, {
+      streamId: 's-utf16-2',
+      chunks: ['Hi 😀', 'EMOJITOK end'],
+    });
+    assert.equal(utf16EmojiReplRes.blocked, false);
+    assert.equal(utf16EmojiReplRes.text.isWellFormed(), true);
+    assert.equal(utf16EmojiReplRes.text, 'Hi 😎MASKED end');
+    assert.equal(utf16EmojiReplRes.anyRedacted, true);
+
+    // 6. Match > 160 chars crossing back into already-released overlapTail fails closed with block!
+    const longOverlapRes = await runStreamSequence(env.streamSlot, {
+      streamId: 's-long-overlap',
+      chunks: ['PREFIX LONGSTART_' + 'X'.repeat(168), '_LONGEND tail'],
+    });
+    assert.equal(longOverlapRes.blocked, true);
+    assert.equal(longOverlapRes.gate.verdict?.failClosed, true);
+    assert.equal(longOverlapRes.gate.rule, 'FENCE-LONG-OVERLAP');
+
+    // 7. stream_end checks final output result if it carries explicit text
+    const endResultBlock = await runStreamSequence(env.streamSlot, {
+      streamId: 's-end-res',
+      chunks: ['clean chunk'],
+      finalResult: { text: 'trailing TOPSECRET_CUSTOM_999' },
+    });
+    assert.equal(endResultBlock.blocked, true);
+    assert.equal(endResultBlock.gate.rule, 'FENCE-CUSTOM-FORBID-1');
+
+    // 8. Corrupted/legacy invalid policy.json fails closed without throwing 500
+    throwOnRead = true;
+    const cfgErrIn = await env.inspectSlot.run({
+      requestId: 'req-cfg-err',
+      route: '/v1/inspect',
+      text: 'hello world',
+    }, cur => cur);
+    assert.equal(cfgErrIn.blocked, true);
+    assert.equal(cfgErrIn.rule, 'FENCE-CONFIG-ERROR');
+    assert.equal(cfgErrIn.verdict.failClosed, true);
+
+    const panel = env.panels.get('rule-fence');
+    assert.ok(panel);
+    const snap = panel.getSnapshot();
+    assert.equal(snap.status, 'error');
+    assert.ok(Array.isArray(snap.notices) && snap.notices.length > 0);
+  } finally {
+    await env.dispose();
+  }
+});
+
+test('rule-fence: Unicode transport and ordered mixed stream events preserve the checked text', async () => {
+  const env = makeTestContext();
+  const config = validateFenceConfig({
+    enabled: true, redactPatterns: [{ pattern: 'olive tree', replacement: 'oak', ruleId: 'FENCE-TREE' }],
+  });
+  const client = createRuleFenceClient({ spawnService: true, timeoutMs: 8000 });
+  await applyRuleFence(env.ctx, { client, inlineConfig: config, preferInlineConfig: true });
+  try {
+    for (const [id, chunks, expected] of [
+      ['unicode-allow', ['中\ud800文 ', '😀 尾\udc00'], '中�文 😀 尾�'],
+      ['unicode-pair', ['中' + ' '.repeat(31) + '\ud83d', '\ude00文'], '中' + ' '.repeat(31) + '😀文'],
+      ['ordered-events', ['olive ', { type: 'metadata', value: 1 }, 'tree end'], 'oak end'],
+    ]) {
+      const res = await runStreamSequence(env.streamSlot, { streamId: id, chunks });
+      assert.equal(res.blocked, false);
+      assert.equal(res.text, expected);
+      assert.ok(res.released.filter(c => c.type === 'text').every(c => c.text.isWellFormed()));
+      if (id === 'ordered-events') assert.deepEqual(res.released.map(c => c.type), ['text', 'metadata', 'text']);
+    }
+    const raw = '中\ud800 olive tree 😀 \udc00';
+    const response = await client.inspect({
+      protocolVersion: 2, stage: 'output', requestId: 'unicode-http',
+      payload: { text: raw }, modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: raw }],
+    }, config);
+    assert.equal(response.verdict.decision, 'redact');
+    assert.equal(response.verdict.redactedPayload, raw.replace('olive tree', 'oak'));
+    assert.deepEqual(await client.validateRegexes(Array.from({ length: 256 }, (_, i) => '^word' + i + '$')), { ok: true });
+  } finally {
+    await env.dispose();
+    await client.close();
+  }
+});
+
+test('rule-fence: non-text stream chunks with text, output modalityPackets, and mid-stream enabled hot-toggle', async () => {
+  const env = makeTestContext();
+  let enabled = true;
+  const makeCfg = () => validateFenceConfig({
+    enabled,
+    forbiddenPatterns: ['TOPSECRET_CUSTOM_999'],
+    redactPatterns: [
+      { pattern: 'SECRET_TOKEN_999', replacement: '[MASKED]', ruleId: 'FENCE-CUSTOM-TOK' },
+    ],
+    outputSecretAction: 'redact',
+    outputPiiAction: 'redact',
+  });
+
+  await applyRuleFence(env.ctx, {
+    spawnService: true,
+    timeoutMs: 8000,
+    readStoredConfig: () => makeCfg(),
+  });
+
+  try {
+    // 1. Non-text image chunk with empty text is preserved intact (never dropped/downgraded)
+    const emptyTextImage = { type: 'image', mimeType: 'image/png', data: 'AAAA', text: '' };
+    const imgKeep = await runStreamSequence(env.streamSlot, {
+      streamId: 's-img-empty',
+      chunks: ['prefix ', emptyTextImage, ' suffix'],
+    });
+    assert.equal(imgKeep.blocked, false);
+    assert.equal(imgKeep.text, 'prefix  suffix');
+    assert.deepEqual(imgKeep.released.map(c => c.type), ['text', 'image', 'text']);
+    assert.deepEqual(imgKeep.released[1], emptyTextImage);
+
+    // 2. Non-text image chunk carrying sensitive caption text redacts text while keeping media event
+    const imgCaptionRedact = await runStreamSequence(env.streamSlot, {
+      streamId: 's-img-caption-redact',
+      chunks: [
+        'hello ',
+        { type: 'image', mimeType: 'image/png', data: 'BBBB', text: 'Caption SECRET_TOKEN_999 end' },
+      ],
+    });
+    assert.equal(imgCaptionRedact.blocked, false);
+    assert.equal(imgCaptionRedact.anyRedacted, true);
+    assert.equal(imgCaptionRedact.endVerdict?.decision, 'redact');
+    assert.equal(imgCaptionRedact.endVerdict?.ruleId, 'FENCE-CUSTOM-TOK');
+    assert.deepEqual(imgCaptionRedact.released.map(c => c.type), ['text', 'image']);
+    assert.equal(imgCaptionRedact.released[1].data, 'BBBB');
+    assert.equal(imgCaptionRedact.released[1].text, 'Caption [MASKED] end');
+    assert.equal(imgCaptionRedact.released[1].redacted, true);
+
+    // 3. Non-text image chunk carrying forbidden caption text blocks stream
+    const imgCaptionBlock = await runStreamSequence(env.streamSlot, {
+      streamId: 's-img-caption-block',
+      chunks: [
+        { type: 'image', mimeType: 'image/png', data: 'CCCC', text: 'Hidden TOPSECRET_CUSTOM_999' },
+      ],
+    });
+    assert.equal(imgCaptionBlock.blocked, true);
+    assert.equal(imgCaptionBlock.gate.rule, 'FENCE-CUSTOM-FORBID-1');
+
+    // 4. after hook inspects inline text from output.modalityPackets even when output.response is a harmless object
+    const outModBlock = await env.inspectSlot.run(
+      { requestId: 'req-out-mod-1', route: '/v1/inspect', skipInput: true, text: '' },
+      () => ({
+        response: { harmless: true },
+        modalityPackets: [
+          { modality: 'text', refKind: 'inline', inlineData: 'Leak TOPSECRET_CUSTOM_999 here' },
+          { modality: 'image', refKind: 'inline', mimeType: 'image/png', inlineData: 'AAAA' },
+        ],
+      }),
+    );
+    assert.equal(outModBlock.blocked, true);
+    assert.equal(outModBlock.rule, 'FENCE-CUSTOM-FORBID-1');
+
+    const outModRedact = await env.inspectSlot.run(
+      { requestId: 'req-out-mod-2', route: '/v1/inspect', skipInput: true, text: '' },
+      () => ({
+        response: { harmless: true },
+        modalityPackets: [
+          { modality: 'text', refKind: 'inline', inlineData: 'Token AKIAIOSFODNN7EXAMPLE' },
+          { modality: 'image', refKind: 'inline', mimeType: 'image/png', inlineData: 'AAAA' },
+        ],
+      }),
+    );
+    assert.equal(outModRedact.blocked, undefined);
+    assert.equal(outModRedact.redacted, true);
+    assert.equal(outModRedact.verdict?.ruleId, 'FENCE-SECRET-AWS');
+    assert.match(outModRedact.response.text, /\[REDACTED:AWS_KEY\]/);
+    assert.equal(outModRedact.modalityPackets.length, 2);
+    assert.match(outModRedact.modalityPackets[0].inlineData, /\[REDACTED:AWS_KEY\]/);
+    assert.equal(outModRedact.modalityPackets[1].modality, 'image');
+
+    // 5. Hot-toggle enabled: true -> false mid-stream flushes held buffer BEFORE incoming chunk (no reordering)
+    enabled = true;
+    const sidDisable = 's-hot-disable';
+    await env.streamSlot.run(
+      { phase: 'stream_start', streamId: sidDisable, requestId: sidDisable, route: '/v1/chat/completions' },
+      () => ({ phase: 'stream_start', ok: true }),
+    );
+    const disOut1 = await env.streamSlot.run(
+      { phase: 'stream_chunk', streamId: sidDisable, requestId: sidDisable, seq: 0, route: '/v1/chat/completions' },
+      () => ({ type: 'text', text: 'FIRST_CHUNK_HELD_IN_BUFFER ' }),
+    );
+    assert.equal(disOut1.heldBack, true);
+    assert.deepEqual(disOut1.releaseChunks, []);
+
+    enabled = false;
+    const disOut2 = await env.streamSlot.run(
+      { phase: 'stream_chunk', streamId: sidDisable, requestId: sidDisable, seq: 1, route: '/v1/chat/completions' },
+      () => ({ type: 'text', text: 'SECOND_CHUNK_AFTER_DISABLE ' }),
+    );
+    assert.equal(disOut2.heldBack, false);
+    assert.deepEqual(disOut2.releaseChunks.map(c => c.text), [
+      'FIRST_CHUNK_HELD_IN_BUFFER ',
+      'SECOND_CHUNK_AFTER_DISABLE ',
+    ]);
+    const disOut3 = await env.streamSlot.run(
+      { phase: 'stream_chunk', streamId: sidDisable, requestId: sidDisable, seq: 2, route: '/v1/chat/completions' },
+      () => ({ type: 'text', text: 'THIRD_CHUNK' }),
+    );
+    assert.equal(disOut3.text, 'THIRD_CHUNK');
+    const disEnd = await env.streamSlot.run(
+      { phase: 'stream_end', streamId: sidDisable, requestId: sidDisable, seq: 3, route: '/v1/chat/completions' },
+      () => ({ result: { completed: true } }),
+    );
+    assert.equal(disEnd.blocked, undefined);
+    const assembledDisable = [
+      ...disOut2.releaseChunks.map(c => c.text),
+      disOut3.text,
+      ...(Array.isArray(disEnd.releaseChunks) ? disEnd.releaseChunks.map(c => c.text) : []),
+    ].join('');
+    assert.equal(assembledDisable, 'FIRST_CHUNK_HELD_IN_BUFFER SECOND_CHUNK_AFTER_DISABLE THIRD_CHUNK');
+
+    // 6. Hot-toggle enabled: false -> true mid-stream lazily initializes state without FENCE-STREAM-STATE
+    enabled = false;
+    const sidEnable = 's-hot-enable';
+    await env.streamSlot.run(
+      { phase: 'stream_start', streamId: sidEnable, requestId: sidEnable, route: '/v1/chat/completions' },
+      () => ({ phase: 'stream_start', ok: true }),
+    );
+    const enOut1 = await env.streamSlot.run(
+      { phase: 'stream_chunk', streamId: sidEnable, requestId: sidEnable, seq: 0, route: '/v1/chat/completions' },
+      () => ({ type: 'text', text: 'BEFORE_ENABLE ' }),
+    );
+    assert.equal(enOut1.text, 'BEFORE_ENABLE ');
+
+    enabled = true;
+    const enOut2 = await env.streamSlot.run(
+      { phase: 'stream_chunk', streamId: sidEnable, requestId: sidEnable, seq: 1, route: '/v1/chat/completions' },
+      () => ({ type: 'text', text: 'AFTER_ENABLE SECRET_TOKEN_999' }),
+    );
+    assert.equal(enOut2.blocked, undefined);
+    const enEnd = await env.streamSlot.run(
+      { phase: 'stream_end', streamId: sidEnable, requestId: sidEnable, seq: 2, route: '/v1/chat/completions' },
+      () => ({ result: { completed: true } }),
+    );
+    assert.equal(enEnd.blocked, undefined);
+    assert.equal(enEnd.redacted, true);
+    const assembledEnable = [
+      enOut1.text,
+      ...(Array.isArray(enOut2.releaseChunks) ? enOut2.releaseChunks.map(c => c.text) : []),
+      ...(Array.isArray(enEnd.releaseChunks) ? enEnd.releaseChunks.map(c => c.text) : []),
+    ].join('');
+    assert.equal(assembledEnable, 'BEFORE_ENABLE AFTER_ENABLE [MASKED]');
+
+    // 7. Hot-toggle enabled: false -> true right before stream_end still completes cleanly
+    enabled = false;
+    const sidEnableEnd = 's-hot-enable-end';
+    await env.streamSlot.run(
+      { phase: 'stream_start', streamId: sidEnableEnd, requestId: sidEnableEnd, route: '/v1/chat/completions' },
+      () => ({ phase: 'stream_start', ok: true }),
+    );
+    enabled = true;
+    const enEndOnly = await env.streamSlot.run(
+      { phase: 'stream_end', streamId: sidEnableEnd, requestId: sidEnableEnd, seq: 0, route: '/v1/chat/completions' },
+      () => ({ result: { completed: true } }),
+    );
+    assert.equal(enEndOnly.blocked, undefined);
+
+    // 8. Aborted signal still fails closed with FENCE-STREAM-STATE
+    const ac = new AbortController();
+    ac.abort();
+    const abortedRes = await env.streamSlot.run(
+      { phase: 'stream_chunk', streamId: 's-aborted', requestId: 's-aborted', seq: 0, route: '/v1/chat/completions', signal: ac.signal },
+      () => ({ type: 'text', text: 'should not pass' }),
+    );
+    assert.equal(abortedRes.blocked, true);
+    assert.equal(abortedRes.rule, 'FENCE-STREAM-STATE');
+
+    // 9. Hot-toggle true -> false -> true preserves stream lifecycle and re-enables inspection
+    enabled = true;
+    const sidCycle = 's-hot-cycle';
+    await env.streamSlot.run(
+      { phase: 'stream_start', streamId: sidCycle, requestId: sidCycle, route: '/v1/chat/completions' },
+      () => ({ phase: 'stream_start', ok: true }),
+    );
+    const cyc1 = await env.streamSlot.run(
+      { phase: 'stream_chunk', streamId: sidCycle, requestId: sidCycle, seq: 0, route: '/v1/chat/completions' },
+      () => ({ type: 'text', text: 'PART1 ' }),
+    );
+    assert.equal(cyc1.heldBack, true);
+    enabled = false;
+    const cyc2 = await env.streamSlot.run(
+      { phase: 'stream_chunk', streamId: sidCycle, requestId: sidCycle, seq: 1, route: '/v1/chat/completions' },
+      () => ({ type: 'text', text: 'PART2 ' }),
+    );
+    assert.deepEqual(cyc2.releaseChunks.map(c => c.text), ['PART1 ', 'PART2 ']);
+    enabled = true;
+    const cyc3 = await env.streamSlot.run(
+      { phase: 'stream_chunk', streamId: sidCycle, requestId: sidCycle, seq: 2, route: '/v1/chat/completions' },
+      () => ({ type: 'text', text: 'PART3 SECRET_TOKEN_999' }),
+    );
+    assert.equal(cyc3.blocked, undefined);
+    const cycEnd = await env.streamSlot.run(
+      { phase: 'stream_end', streamId: sidCycle, requestId: sidCycle, seq: 3, route: '/v1/chat/completions' },
+      () => ({ result: { completed: true } }),
+    );
+    assert.equal(cycEnd.blocked, undefined);
+    assert.equal(cycEnd.redacted, true);
+    assert.equal(
+      [
+        ...cyc2.releaseChunks.map(c => c.text),
+        ...(Array.isArray(cyc3.releaseChunks) ? cyc3.releaseChunks.map(c => c.text) : []),
+        ...(Array.isArray(cycEnd.releaseChunks) ? cycEnd.releaseChunks.map(c => c.text) : []),
+      ].join(''),
+      'PART1 PART2 PART3 [MASKED]',
+    );
+
+    // 10. Replay after block, replay after stream_end, unstarted stream, and LRU eviction all fail closed with FENCE-STREAM-STATE
+    enabled = true;
+    const sidReplay = 's-replay-after-block';
+    await env.streamSlot.run(
+      { phase: 'stream_start', streamId: sidReplay, requestId: sidReplay, route: '/v1/chat/completions' },
+      () => ({ phase: 'stream_start', ok: true }),
+    );
+    const blk1 = await env.streamSlot.run(
+      { phase: 'stream_chunk', streamId: sidReplay, requestId: sidReplay, seq: 0, route: '/v1/chat/completions' },
+      () => ({ type: 'text', text: 'TOPSECRET_CUSTOM_999 ' + 'a'.repeat(40) }),
+    );
+    assert.equal(blk1.blocked, true);
+    assert.equal(blk1.rule, 'FENCE-CUSTOM-FORBID-1');
+    // Replaying without aborting signal must fail closed instead of recreating state
+    const blk2 = await env.streamSlot.run(
+      { phase: 'stream_chunk', streamId: sidReplay, requestId: sidReplay, seq: 1, route: '/v1/chat/completions' },
+      () => ({ type: 'text', text: 'AFTER_BLOCK ' + 'b'.repeat(200) }),
+    );
+    assert.equal(blk2.blocked, true);
+    assert.equal(blk2.rule, 'FENCE-STREAM-STATE');
+
+    const unstartedChunk = await env.streamSlot.run(
+      { phase: 'stream_chunk', streamId: 's-never-started', requestId: 's-never-started', seq: 0, route: '/v1/chat/completions' },
+      () => ({ type: 'text', text: 'hello' }),
+    );
+    assert.equal(unstartedChunk.blocked, true);
+    assert.equal(unstartedChunk.rule, 'FENCE-STREAM-STATE');
+
+    const unstartedEnd = await env.streamSlot.run(
+      { phase: 'stream_end', streamId: 's-never-started-end', requestId: 's-never-started-end', seq: 0, route: '/v1/chat/completions' },
+      () => ({ result: { completed: true } }),
+    );
+    assert.equal(unstartedEnd.blocked, true);
+    assert.equal(unstartedEnd.rule, 'FENCE-STREAM-STATE');
+
+    const replayAfterEnd = await env.streamSlot.run(
+      { phase: 'stream_chunk', streamId: sidCycle, requestId: sidCycle, seq: 99, route: '/v1/chat/completions' },
+      () => ({ type: 'text', text: 'late chunk' }),
+    );
+    assert.equal(replayAfterEnd.blocked, true);
+    assert.equal(replayAfterEnd.rule, 'FENCE-STREAM-STATE');
+
+    // LRU eviction (>256 concurrent streams) must fail closed rather than losing overlapTail
+    const victimId = 's-lru-victim';
+    await env.streamSlot.run(
+      { phase: 'stream_start', streamId: victimId, requestId: victimId, route: '/v1/chat/completions' },
+      () => ({ phase: 'stream_start', ok: true }),
+    );
+    await env.streamSlot.run(
+      { phase: 'stream_chunk', streamId: victimId, requestId: victimId, seq: 0, route: '/v1/chat/completions' },
+      () => ({ type: 'text', text: 'x'.repeat(170) + 'TOPSECRET_' }),
+    );
+    for (let i = 0; i < 256; i += 1) {
+      const filler = `s-lru-filler-${i}`;
+      await env.streamSlot.run(
+        { phase: 'stream_start', streamId: filler, requestId: filler, route: '/v1/chat/completions' },
+        () => ({ phase: 'stream_start', ok: true }),
+      );
+    }
+    const victimNext = await env.streamSlot.run(
+      { phase: 'stream_chunk', streamId: victimId, requestId: victimId, seq: 1, route: '/v1/chat/completions' },
+      () => ({ type: 'text', text: 'CUSTOM_999' + 'z'.repeat(200) }),
+    );
+    assert.equal(victimNext.blocked, true);
+    assert.equal(victimNext.rule, 'FENCE-STREAM-STATE');
+
+    // 11. after hook redaction also rewrites output.response.modalityPackets while preserving media packets
+    const outRespModRedact = await env.inspectSlot.run(
+      { requestId: 'req-out-resp-mod-1', route: '/v1/inspect', skipInput: true, text: '' },
+      () => ({
+        response: {
+          text: 'a AKIAIOSFODNN7EXAMPLE',
+          modalityPackets: [
+            { modality: 'text', refKind: 'inline', inlineData: 'a AKIAIOSFODNN7EXAMPLE' },
+            { modality: 'text', refKind: 'inline', inlineData: 'a OTHER_CONTENT' },
+            { modality: 'image', refKind: 'inline', mimeType: 'image/png', inlineData: 'AAAA' },
+          ],
+        },
+      }),
+    );
+    assert.equal(outRespModRedact.blocked, undefined);
+    assert.equal(outRespModRedact.redacted, true);
+    assert.equal(outRespModRedact.response.text, 'a [REDACTED:AWS_KEY]\na OTHER_CONTENT');
+    assert.equal(outRespModRedact.response.modalityPackets.length, 2);
+    assert.equal(outRespModRedact.response.modalityPackets[0].inlineData, 'a [REDACTED:AWS_KEY]\na OTHER_CONTENT');
+    assert.equal(outRespModRedact.response.modalityPackets[1].modality, 'image');
+  } finally {
+    await env.dispose();
   }
 });

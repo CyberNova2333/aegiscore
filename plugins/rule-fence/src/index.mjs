@@ -2,10 +2,14 @@
 // Out-of-process Cordis 4 extension plugin (order: 10) for deterministic secret, PII, and regex fencing.
 import {
   CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+  OrderedStreamEvents,
   DEFAULT_FENCE_CONFIG,
+  FENCE_CONFIG_VERSION,
   applyOutputRedaction,
   buildContentInspectRequest,
+  extractOpenAiModalityPackets,
   validateConsolePanelDecl,
+  validateContentInspectVerdict,
   validateFenceConfig,
 } from '@aegis-core/shared';
 import { contract } from './contract.mjs';
@@ -16,24 +20,315 @@ export { createRuleFenceClient } from './service-manager.mjs';
 
 export const name = 'plugin-rule-fence';
 const MAX_RECENT_EVENTS = 12;
+const STREAM_HOLDBACK_CHARS = 160;
+const STREAM_OVERLAP_CHARS = 512;
+const STREAM_INSPECT_STEP_CHARS = 32;
+const STREAM_MAX_PENDING_BYTES = 256 * 1024;
+const MAX_ACTIVE_STREAMS = 256;
 
-function extractTextFromOutput(output) {
-  if (typeof output === 'string') return output;
-  if (!output || typeof output !== 'object') return '';
-  if (typeof output.text === 'string') return output.text;
-  if (Array.isArray(output.choices)) {
-    return output.choices
+const textEncoder = new TextEncoder();
+
+function isHighSurrogate(code) {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code) {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function safeUtf16Boundary(text, desiredIndex) {
+  if (desiredIndex <= 0) return 0;
+  if (desiredIndex >= text.length) return text.length;
+  if (isHighSurrogate(text.charCodeAt(desiredIndex - 1))) {
+    return desiredIndex - 1;
+  }
+  return desiredIndex;
+}
+
+function safeOverlapSlice(text, maxChars) {
+  if (!text || maxChars <= 0) return '';
+  if (text.length <= maxChars) {
+    return isLowSurrogate(text.charCodeAt(0)) ? text.slice(1) : text;
+  }
+  let start = text.length - maxChars;
+  if (isLowSurrogate(text.charCodeAt(start)) && start + 1 <= text.length) {
+    start += 1;
+  }
+  return text.slice(start);
+}
+
+function safeCommonPrefixLen(a, b) {
+  let lcp = 0;
+  const maxLcp = Math.min(a.length, b.length);
+  while (lcp < maxLcp && a.charCodeAt(lcp) === b.charCodeAt(lcp)) {
+    lcp += 1;
+  }
+  if (lcp > 0 && isHighSurrogate(a.charCodeAt(lcp - 1))) {
+    lcp -= 1;
+  }
+  return lcp;
+}
+
+function ensureWellFormedUtf16(text) {
+  if (typeof text !== 'string' || !text) return '';
+  if (typeof text.isWellFormed === 'function' && text.isWellFormed()) return text;
+  if (typeof text.toWellFormed === 'function') return text.toWellFormed();
+  return text;
+}
+
+function verdictRank(verdict) {
+  if (!verdict || typeof verdict !== 'object') return 0;
+  switch (verdict.decision) {
+    case 'block': return 4;
+    case 'redact': return 3;
+    case 'escalate': return 2;
+    case 'allow': return 1;
+    default: return 0;
+  }
+}
+
+function pickHigherVerdict(a, b) {
+  const ra = verdictRank(a);
+  const rb = verdictRank(b);
+  if (rb > ra) return b;
+  if (ra > rb) return a;
+  return b || a || null;
+}
+
+function recordRedactedSpan(state, start, end) {
+  if (end <= start) return;
+  const next = [...state.redactedSpans, [start, end]];
+  next.sort((x, y) => (x[0] - y[0]) || (x[1] - y[1]));
+  const merged = [next[0]];
+  for (let i = 1; i < next.length; i += 1) {
+    const cur = next[i];
+    const last = merged[merged.length - 1];
+    if (cur[0] <= last[1]) {
+      last[1] = Math.max(last[1], cur[1]);
+    } else {
+      merged.push(cur);
+    }
+  }
+  state.redactedSpans = merged;
+}
+
+function recordInPlaceRedaction(state, oldPending, newPending) {
+  const modStart = safeCommonPrefixLen(oldPending, newPending);
+  let oldTailIdx = oldPending.length;
+  let newTailIdx = newPending.length;
+  while (
+    oldTailIdx > modStart
+    && newTailIdx > modStart
+    && oldPending.charCodeAt(oldTailIdx - 1) === newPending.charCodeAt(newTailIdx - 1)
+  ) {
+    oldTailIdx -= 1;
+    newTailIdx -= 1;
+  }
+  if (oldTailIdx < oldPending.length && isLowSurrogate(oldPending.charCodeAt(oldTailIdx))) {
+    oldTailIdx += 1;
+    newTailIdx += 1;
+  }
+  const delta = newPending.length - oldPending.length;
+  const shifted = [];
+  for (const [s, e] of state.redactedSpans) {
+    if (e <= modStart) {
+      shifted.push([s, e]);
+    } else if (s >= oldTailIdx) {
+      const ns = Math.max(0, s + delta);
+      const ne = Math.max(ns, e + delta);
+      if (ne > ns) shifted.push([ns, ne]);
+    }
+  }
+  state.redactedSpans = shifted;
+  if (newTailIdx > modStart) {
+    recordRedactedSpan(state, modStart, newTailIdx);
+  } else {
+    state.pendingRedactedFlag = true;
+  }
+}
+
+function consumeRedactedPrefix(state, cut) {
+  const hadRedacted = state.pendingRedactedFlag || state.redactedSpans.some(([s, e]) => s < cut && e > 0);
+  state.pendingRedactedFlag = false;
+  const next = [];
+  for (const [s, e] of state.redactedSpans) {
+    const ns = Math.max(0, s - cut);
+    const ne = e - cut;
+    if (ne > 0) next.push([ns, ne]);
+  }
+  state.redactedSpans = next;
+  return hadRedacted;
+}
+
+function consumeAllRedacted(state) {
+  const hadRedacted = state.pendingRedactedFlag || state.redactedSpans.length > 0;
+  state.pendingRedactedFlag = false;
+  state.redactedSpans = [];
+  return hadRedacted;
+}
+
+function isValidatedFenceConfig(obj) {
+  return Boolean(
+    obj
+    && typeof obj === 'object'
+    && Object.isFrozen(obj)
+    && obj.schemaVersion === FENCE_CONFIG_VERSION
+    && typeof obj.enabled === 'boolean'
+    && obj.builtinDetectors
+    && typeof obj.builtinDetectors === 'object'
+    && Object.isFrozen(obj.builtinDetectors)
+    && Array.isArray(obj.blockedKeywords)
+    && Object.isFrozen(obj.blockedKeywords)
+    && Array.isArray(obj.forbiddenPatterns)
+    && Object.isFrozen(obj.forbiddenPatterns)
+    && Array.isArray(obj.redactPatterns)
+    && Object.isFrozen(obj.redactPatterns)
+    && Array.isArray(obj.allowlistPatterns)
+    && Object.isFrozen(obj.allowlistPatterns)
+    && Number.isInteger(obj.maxPayloadChars),
+  );
+}
+
+function extractTextFromInput(input) {
+  const parts = [];
+  const seen = new Set();
+  const push = raw => {
+    if (typeof raw !== 'string') return;
+    if (!raw.trim() || seen.has(raw)) return;
+    seen.add(raw);
+    parts.push(raw);
+  };
+
+  if (typeof input?.text === 'string') {
+    push(input.text);
+  }
+  if (Array.isArray(input?.modalityPackets)) {
+    for (const pkt of input.modalityPackets) {
+      if (pkt && typeof pkt === 'object' && pkt.modality === 'text' && typeof pkt.inlineData === 'string') {
+        push(pkt.inlineData);
+      }
+    }
+  }
+  const payload = input?.payload;
+  if (typeof payload === 'string') {
+    push(payload);
+  } else if (payload && typeof payload === 'object') {
+    if (typeof payload.text === 'string') push(payload.text);
+    if (Array.isArray(payload.messages)) {
+      const extracted = extractOpenAiModalityPackets(payload.messages);
+      if (extracted.text) push(extracted.text);
+    }
+    if (parts.length === 0) {
+      try { push(JSON.stringify(payload)); } catch {}
+    }
+  }
+  return parts.join('\n');
+}
+
+function extractExplicitText(value) {
+  if (typeof value === 'string') return value;
+  if (!value || typeof value !== 'object') return '';
+  if (typeof value.text === 'string') return value.text;
+  if (Array.isArray(value.choices)) {
+    return value.choices
       .map(c => (typeof c?.message?.content === 'string' ? c.message.content : ''))
       .filter(Boolean)
       .join('\n');
   }
-  if (Array.isArray(output.content)) {
-    return output.content
+  if (Array.isArray(value.content)) {
+    return value.content
       .filter(p => p && typeof p === 'object' && p.type === 'text' && typeof p.text === 'string')
       .map(p => p.text)
       .join('\n');
   }
-  try { return JSON.stringify(output); } catch { return ''; }
+  return '';
+}
+
+function extractTextFromOutputAndPackets(output) {
+  const parts = [];
+  const seen = new Set();
+  const push = raw => {
+    if (typeof raw !== 'string') return;
+    if (!raw.length || seen.has(raw)) return;
+    seen.add(raw);
+    parts.push(raw);
+  };
+
+  const response = output && typeof output === 'object' && Object.hasOwn(output, 'response')
+    ? output.response
+    : output;
+
+  const explicit = extractExplicitText(response);
+  if (explicit) {
+    push(explicit);
+  }
+  if (response && typeof response === 'object' && Array.isArray(response.messages)) {
+    const extracted = extractOpenAiModalityPackets(response.messages);
+    if (extracted.text) push(extracted.text);
+  }
+
+  const packetLists = [
+    Array.isArray(output?.modalityPackets) ? output.modalityPackets : null,
+    response && typeof response === 'object' && Array.isArray(response.modalityPackets) ? response.modalityPackets : null,
+  ];
+  for (const list of packetLists) {
+    if (!list) continue;
+    for (const pkt of list) {
+      if (
+        pkt
+        && typeof pkt === 'object'
+        && pkt.modality === 'text'
+        && (!pkt.refKind || pkt.refKind === 'inline')
+        && typeof pkt.inlineData === 'string'
+      ) {
+        push(pkt.inlineData);
+      }
+    }
+  }
+
+  if (
+    response
+    && typeof response === 'object'
+    && !explicit
+    && typeof response.text !== 'string'
+    && !Array.isArray(response.choices)
+    && !Array.isArray(response.content)
+    && !Array.isArray(response.messages)
+  ) {
+    try {
+      const serialized = JSON.stringify(response);
+      if (serialized && serialized !== '{}' && serialized !== '[]') push(serialized);
+    } catch {}
+  }
+
+  return parts.join('\n');
+}
+
+function rewriteInlineTextPackets(packets, redactedText) {
+  if (!Array.isArray(packets) || typeof redactedText !== 'string') return null;
+  let replacedText = false;
+  const next = [];
+  for (const pkt of packets) {
+    if (pkt && typeof pkt === 'object' && pkt.modality === 'text' && (!pkt.refKind || pkt.refKind === 'inline')) {
+      if (!replacedText) {
+        next.push({ ...pkt, inlineData: redactedText });
+        replacedText = true;
+      }
+    } else {
+      next.push(pkt);
+    }
+  }
+  return replacedText ? next : null;
+}
+
+function isNonTextStreamChunk(output) {
+  return Boolean(
+    output
+    && typeof output === 'object'
+    && typeof output.type === 'string'
+    && output.type !== 'text'
+    && output.type !== 'delta',
+  );
 }
 
 export async function apply(ctx, cfg = {}) {
@@ -50,6 +345,10 @@ export async function apply(ctx, cfg = {}) {
     inspectTransport: cfg.inspectTransport || null,
   });
 
+  if (typeof cfg.onRegisterRegexValidator === 'function') {
+    cfg.onRegisterRegexValidator((patterns, opts) => client.validateRegexes(patterns, opts));
+  }
+
   const stats = {
     inspectedInput: 0,
     inspectedOutput: 0,
@@ -60,19 +359,114 @@ export async function apply(ctx, cfg = {}) {
     recentEvents: [],
   };
 
-  function getConfig() {
-    if (cfg.preferInlineConfig && cfg.inlineConfig) {
-      return validateFenceConfig(cfg.inlineConfig);
+  const validatedInlineCache = new WeakMap();
+  const activeStreams = new Map();
+
+  function createEmptyStreamState(signal, onAbort, { startedDisabled = false } = {}) {
+    return {
+      overlapTail: '',
+      pendingText: '',
+      events: new OrderedStreamEvents(),
+      redactedSpans: [],
+      pendingRedactedFlag: false,
+      anyRedacted: false,
+      uninspectedChars: 0,
+      lastNonAllowVerdict: null,
+      startedDisabled: Boolean(startedDisabled),
+      signal: signal || null,
+      onAbort: onAbort || null,
+    };
+  }
+
+  function resetStreamBuffer(entry, { startedDisabled = false } = {}) {
+    entry.overlapTail = '';
+    entry.pendingText = '';
+    entry.events.clear();
+    entry.redactedSpans = [];
+    entry.pendingRedactedFlag = false;
+    entry.anyRedacted = false;
+    entry.uninspectedChars = 0;
+    entry.lastNonAllowVerdict = null;
+    entry.startedDisabled = Boolean(startedDisabled);
+  }
+
+  function cleanupStream(streamId) {
+    if (!streamId) return null;
+    const entry = activeStreams.get(streamId);
+    if (!entry) return null;
+    activeStreams.delete(streamId);
+    if (entry.signal && entry.onAbort) {
+      try { entry.signal.removeEventListener('abort', entry.onAbort); } catch {}
     }
-    const stored = typeof cfg.readStoredConfig === 'function' ? cfg.readStoredConfig() : null;
-    if (stored) return validateFenceConfig(stored);
-    if (cfg.inlineConfig) return validateFenceConfig(cfg.inlineConfig);
-    return DEFAULT_FENCE_CONFIG;
+    return entry;
+  }
+
+  function ensureStreamState(streamId, signal, { startedDisabled = false } = {}) {
+    if (!streamId) return createEmptyStreamState(null, null, { startedDisabled });
+    let entry = activeStreams.get(streamId);
+    if (entry) return entry;
+    while (activeStreams.size >= MAX_ACTIVE_STREAMS) {
+      const oldestKey = activeStreams.keys().next().value;
+      cleanupStream(oldestKey);
+    }
+    const onAbort = () => cleanupStream(streamId);
+    entry = createEmptyStreamState(signal, onAbort, { startedDisabled });
+    activeStreams.set(streamId, entry);
+    if (signal) {
+      if (signal.aborted) {
+        cleanupStream(streamId);
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+    return entry;
+  }
+
+  function ensureValidatedConfig(raw, { cacheable = false } = {}) {
+    if (isValidatedFenceConfig(raw)) return raw;
+    if (cacheable && raw && typeof raw === 'object') {
+      const cached = validatedInlineCache.get(raw);
+      if (cached) return cached;
+      const validated = validateFenceConfig(raw);
+      validatedInlineCache.set(raw, validated);
+      return validated;
+    }
+    return validateFenceConfig(raw);
+  }
+
+  function resolveConfig() {
+    try {
+      if (cfg.preferInlineConfig && cfg.inlineConfig) {
+        return { config: ensureValidatedConfig(cfg.inlineConfig, { cacheable: true }), error: null };
+      }
+      const stored = typeof cfg.readStoredConfig === 'function' ? cfg.readStoredConfig() : null;
+      if (stored) {
+        return { config: ensureValidatedConfig(stored), error: null };
+      }
+      if (cfg.inlineConfig) {
+        return { config: ensureValidatedConfig(cfg.inlineConfig, { cacheable: true }), error: null };
+      }
+      return { config: DEFAULT_FENCE_CONFIG, error: null };
+    } catch (error) {
+      return { config: null, error };
+    }
+  }
+
+  function buildConfigErrorVerdict(stage, requestId, error) {
+    return validateContentInspectVerdict({
+      protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+      decision: 'block',
+      categories: ['fence.config_error'],
+      ruleId: 'FENCE-CONFIG-ERROR',
+      failClosed: true,
+      reason: `Invalid rule-fence configuration (fail-closed): ${error?.message || 'configuration load failed'}.`,
+      ...(requestId ? { requestId } : {}),
+    }, { stage });
   }
 
   function recordVerdict(stage, route, verdict) {
     if (stage === 'input') stats.inspectedInput += 1;
-    else if (stage === 'stream_chunk' || stage === 'stream_end') stats.inspectedStream += 1;
+    else if (stage === 'stream_chunk' || stage === 'stream_end' || stage === 'stream_start') stats.inspectedStream += 1;
     else stats.inspectedOutput += 1;
 
     if (verdict.failClosed) stats.failClosed += 1;
@@ -107,6 +501,110 @@ export async function apply(ctx, cfg = {}) {
     });
   }
 
+  function streamLimit(config) {
+    return Math.max(4096, Math.min(STREAM_MAX_PENDING_BYTES,
+      Number.isInteger(config.maxPayloadChars) ? config.maxPayloadChars : STREAM_MAX_PENDING_BYTES));
+  }
+
+  function failStream(meta, ruleId, reason) {
+    cleanupStream(meta.streamId || meta.requestId);
+    const verdict = validateContentInspectVerdict({
+      protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+      decision: 'block', categories: ['fence.fail_closed'], failClosed: true,
+      ruleId, reason, ...(meta.requestId ? { requestId: meta.requestId } : {}),
+    }, { stage: meta.phase || 'stream_chunk' });
+    return { blocked: true, code: 'FENCE_FAIL_CLOSED', rule: ruleId, reason, verdict };
+  }
+
+  async function inspectPendingBuffer(state, stage, meta, config, streamId) {
+    let inspectablePending = state.pendingText;
+    let deferredTail = '';
+    if (
+      stage === 'stream_chunk'
+      && inspectablePending.length > 0
+      && isHighSurrogate(inspectablePending.charCodeAt(inspectablePending.length - 1))
+    ) {
+      deferredTail = inspectablePending.slice(-1);
+      inspectablePending = inspectablePending.slice(0, -1);
+    }
+    const safeOverlap = ensureWellFormedUtf16(state.overlapTail);
+    const safePending = ensureWellFormedUtf16(inspectablePending);
+    // Release the exact text we inspect. Keep a trailing high surrogate until
+    // the next text chunk can complete it; finalization normalizes lone halves.
+    state.overlapTail = safeOverlap;
+    state.pendingText = safePending + deferredTail;
+    const windowText = safeOverlap + safePending;
+    if (!windowText) {
+      state.uninspectedChars = 0;
+      return { blocked: false, verdict: null };
+    }
+
+    const req = buildContentInspectRequest({
+      protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+      stage,
+      requestId: meta.requestId,
+      streamId: meta.streamId,
+      seq: meta.seq ?? 0,
+      route: meta.route || 'default',
+      payload: { text: windowText },
+      modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: windowText }],
+    });
+    const { verdict } = await client.inspect(req, config, { signal: meta.signal });
+    recordVerdict(stage, req.route, verdict);
+    maybeRecordInjection(verdict, stage, req, meta.alertContext);
+    state.uninspectedChars = 0;
+
+    if (verdict.decision === 'allow') {
+      return { blocked: false, verdict };
+    }
+
+    if (verdict.decision === 'redact' && typeof verdict.redactedPayload === 'string') {
+      const safeRedacted = ensureWellFormedUtf16(verdict.redactedPayload);
+      const lcp = safeCommonPrefixLen(safeOverlap, safeRedacted);
+      if (lcp < safeOverlap.length) {
+        // Match crossed back into already-released overlapTail (> holdbackChars); fail closed.
+        cleanupStream(streamId);
+        const blockVerdict = validateContentInspectVerdict({
+          protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+          decision: 'block',
+          categories: verdict.categories?.length ? [...verdict.categories] : ['fence.fail_closed'],
+          ruleId: verdict.ruleId || 'FENCE-STREAM-OVERLAP-BLOCK',
+          score: verdict.score ?? 0.95,
+          failClosed: true,
+          reason: `Sensitive match crossed already-released stream holdback boundary (${verdict.ruleId || 'policy'}); blocking fail-closed.`,
+          ...(meta.requestId ? { requestId: meta.requestId } : {}),
+        }, { stage });
+        recordVerdict(stage, req.route, blockVerdict);
+        return {
+          blocked: true,
+          code: 'FENCE_FAIL_CLOSED',
+          rule: blockVerdict.ruleId,
+          reason: blockVerdict.reason,
+          verdict: blockVerdict,
+        };
+      }
+      const nextPending = safeRedacted.slice(safeOverlap.length) + deferredTail;
+      if (textEncoder.encode(nextPending).byteLength + state.events.bytes > streamLimit(config)) {
+        return failStream(meta, 'FENCE-STREAM-MAX-PENDING', 'Stream holdback buffer exceeded its configured limit.');
+      }
+      state.events.remap(state.pendingText, nextPending);
+      recordInPlaceRedaction(state, state.pendingText, nextPending);
+      state.pendingText = nextPending;
+      state.anyRedacted = true;
+      state.lastNonAllowVerdict = pickHigherVerdict(state.lastNonAllowVerdict, verdict);
+      return { blocked: false, verdict };
+    }
+
+    cleanupStream(streamId);
+    return {
+      blocked: true,
+      code: verdict.failClosed ? 'FENCE_FAIL_CLOSED' : 'FENCE_STREAM_BLOCKED',
+      rule: verdict.ruleId || 'FENCE-STREAM-BLOCKED',
+      reason: verdict.reason || 'Stream output blocked by offline deterministic rule fence.',
+      verdict,
+    };
+  }
+
   if (cfg.eagerStart === true) {
     await client.ensureRunning();
   }
@@ -115,10 +613,22 @@ export async function apply(ctx, cfg = {}) {
     // Runs strictly BEFORE llm-guard (order: 50)
     inspectSlot.hook('before', async input => {
       if (input.skipInput === true) return input;
-      const config = getConfig();
+      const { config, error: configError } = resolveConfig();
+      if (configError || !config) {
+        const verdict = buildConfigErrorVerdict('input', input.requestId, configError);
+        recordVerdict('input', input.route || 'default', verdict);
+        return {
+          ...input,
+          blocked: true,
+          code: 'FENCE_FAIL_CLOSED',
+          rule: verdict.ruleId,
+          reason: verdict.reason,
+          verdict,
+        };
+      }
       if (!config.enabled) return input;
 
-      const text = typeof input.text === 'string' ? input.text : '';
+      const text = ensureWellFormedUtf16(extractTextFromInput(input));
       const req = buildContentInspectRequest({
         protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
         stage: 'input',
@@ -145,10 +655,21 @@ export async function apply(ctx, cfg = {}) {
 
     inspectSlot.hook('after', async (output, input) => {
       if (output?.blocked === true || output?.streamHandled === true || input.skipOutput === true) return output;
-      const config = getConfig();
+      const { config, error: configError } = resolveConfig();
+      if (configError || !config) {
+        const verdict = buildConfigErrorVerdict('output', input.requestId, configError);
+        recordVerdict('output', input.route || 'default', verdict);
+        return {
+          blocked: true,
+          code: 'FENCE_FAIL_CLOSED',
+          rule: verdict.ruleId,
+          reason: verdict.reason,
+          verdict,
+        };
+      }
       if (!config.enabled) return output;
 
-      const text = extractTextFromOutput(output?.response ?? output);
+      const text = ensureWellFormedUtf16(extractTextFromOutputAndPackets(output));
       if (!text) return output;
 
       const req = buildContentInspectRequest({
@@ -166,9 +687,17 @@ export async function apply(ctx, cfg = {}) {
 
       if (verdict.decision === 'allow') return output;
       if (verdict.decision === 'redact') {
-        const redactedResponse = applyOutputRedaction(output?.response ?? output, verdict, { stage: 'output' });
+        let redactedResponse = applyOutputRedaction(output?.response ?? output, verdict, { stage: 'output' });
+        const nextModalityPackets = rewriteInlineTextPackets(output?.modalityPackets, verdict.redactedPayload);
+        if (redactedResponse && typeof redactedResponse === 'object') {
+          const nextResponsePackets = rewriteInlineTextPackets(redactedResponse.modalityPackets, verdict.redactedPayload);
+          if (nextResponsePackets) {
+            redactedResponse = { ...redactedResponse, modalityPackets: nextResponsePackets };
+          }
+        }
         return {
           ...(output && typeof output === 'object' ? output : {}),
+          ...(nextModalityPackets ? { modalityPackets: nextModalityPackets } : {}),
           response: redactedResponse,
           verdict,
           redacted: true,
@@ -186,43 +715,368 @@ export async function apply(ctx, cfg = {}) {
 
   if (streamSlot) {
     streamSlot.hook('after', async (output, meta) => {
-      if (output?.blocked === true || (meta.phase !== 'stream_chunk' && meta.phase !== 'stream_end')) return output;
-      const config = getConfig();
-      if (!config.enabled) return output;
+      const streamId = meta?.streamId || meta?.requestId || null;
+      if (output?.blocked === true) {
+        cleanupStream(streamId);
+        return output;
+      }
 
+      if (meta?.phase === 'stream_start') {
+        const { config, error: configError } = resolveConfig();
+        if (configError || !config) {
+          const verdict = buildConfigErrorVerdict('stream_start', meta.requestId, configError);
+          recordVerdict('stream_start', meta.route || 'default', verdict);
+          return {
+            blocked: true,
+            code: 'FENCE_FAIL_CLOSED',
+            rule: verdict.ruleId,
+            reason: verdict.reason,
+            verdict,
+          };
+        }
+        if (config.enabled) {
+          if (!streamId || meta.signal?.aborted) return failStream(meta, 'FENCE-STREAM-STATE', 'Stream is not active.');
+          cleanupStream(streamId);
+          ensureStreamState(streamId, meta.signal, { startedDisabled: false });
+        } else if (streamId && !meta.signal?.aborted) {
+          cleanupStream(streamId);
+          ensureStreamState(streamId, meta.signal, { startedDisabled: true });
+        }
+        return output;
+      }
+
+      if (meta?.phase !== 'stream_chunk' && meta?.phase !== 'stream_end') {
+        return output;
+      }
+
+      const { config, error: configError } = resolveConfig();
+      if (configError || !config) {
+        cleanupStream(streamId);
+        const verdict = buildConfigErrorVerdict(meta.phase, meta.requestId, configError);
+        recordVerdict(meta.phase, meta.route || 'default', verdict);
+        return {
+          blocked: true,
+          code: 'FENCE_FAIL_CLOSED',
+          rule: verdict.ruleId,
+          reason: verdict.reason,
+          verdict,
+        };
+      }
+
+      if (meta.phase === 'stream_end') {
+        const existing = cleanupStream(streamId);
+        if (!config.enabled) {
+          if (existing && (existing.pendingText.length > 0 || existing.events.size > 0)) {
+            const flushed = ensureWellFormedUtf16(existing.pendingText);
+            const flushedRedacted = consumeAllRedacted(existing);
+            return {
+              ...(output && typeof output === 'object' ? output : {}),
+              text: flushed,
+              redacted: Boolean(flushedRedacted || existing.anyRedacted),
+              heldBack: false,
+              releaseChunks: existing.events.release(flushed, flushedRedacted),
+              verdict: existing.lastNonAllowVerdict || null,
+            };
+          }
+          return output;
+        }
+        if (!streamId || !existing || meta.signal?.aborted) {
+          return failStream(meta, 'FENCE-STREAM-STATE', 'Stream is not active.');
+        }
+        existing.startedDisabled = false;
+        const state = existing;
+
+        if (typeof output?.text === 'string' && output.text.length > 0) {
+          const prevLen = state.pendingText.length;
+          state.pendingText += output.text;
+          if (output.redacted === true) {
+            recordRedactedSpan(state, prevLen, state.pendingText.length);
+            state.anyRedacted = true;
+          }
+        }
+
+        if (textEncoder.encode(state.pendingText).byteLength + state.events.bytes > streamLimit(config)) {
+          return failStream(meta, 'FENCE-STREAM-MAX-PENDING', 'Stream holdback buffer exceeded its configured limit.');
+        }
+        let flushVerdict = null;
+        let flushedText = '';
+        let flushedRedacted = false;
+        let releaseChunks = [];
+        if (state.pendingText.length > 0) {
+          const flushGate = await inspectPendingBuffer(state, 'stream_end', meta, config, streamId);
+          if (flushGate.blocked) return flushGate;
+          flushVerdict = flushGate.verdict;
+          flushedText = state.pendingText;
+          flushedRedacted = consumeAllRedacted(state);
+          state.pendingText = '';
+        }
+        releaseChunks = state.events.release(flushedText, flushedRedacted);
+
+        let resultVerdict = null;
+        let resultRedacted = false;
+        let redactedResult;
+        if (output && typeof output === 'object' && output.result !== undefined) {
+          const resultText = ensureWellFormedUtf16(extractExplicitText(output.result));
+          if (resultText) {
+            const req = buildContentInspectRequest({
+              protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+              stage: 'stream_end',
+              requestId: meta.requestId,
+              streamId: meta.streamId,
+              seq: meta.seq ?? 0,
+              route: meta.route || 'default',
+              payload: { text: resultText },
+              modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: resultText }],
+            });
+            const { verdict } = await client.inspect(req, config, { signal: meta.signal });
+            recordVerdict('stream_end', req.route, verdict);
+            maybeRecordInjection(verdict, 'stream_end', req, meta.alertContext);
+            resultVerdict = verdict;
+            if (verdict.decision === 'block') {
+              return {
+                blocked: true,
+                code: verdict.failClosed ? 'FENCE_FAIL_CLOSED' : 'FENCE_STREAM_BLOCKED',
+                rule: verdict.ruleId || 'FENCE-STREAM-BLOCKED',
+                reason: verdict.reason || 'Stream end blocked by offline deterministic rule fence.',
+                verdict,
+              };
+            }
+            if (verdict.decision === 'redact' && typeof verdict.redactedPayload === 'string') {
+              redactedResult = typeof output.result === 'string'
+                ? verdict.redactedPayload
+                : applyOutputRedaction(output.result, verdict, { stage: 'stream_end' });
+              resultRedacted = true;
+              state.anyRedacted = true;
+            }
+          }
+        }
+
+        const anyRedacted = Boolean(flushedRedacted || resultRedacted || state.anyRedacted);
+        const finalVerdict = pickHigherVerdict(
+          state.lastNonAllowVerdict,
+          pickHigherVerdict(flushVerdict, resultVerdict),
+        );
+        return {
+          ...(output && typeof output === 'object' ? output : {}),
+          ...(redactedResult !== undefined ? { result: redactedResult } : {}),
+          text: flushedText,
+          redacted: anyRedacted,
+          heldBack: false,
+          releaseChunks,
+          verdict: finalVerdict,
+        };
+      }
+
+      // stream_chunk
+      if (!config.enabled) {
+        const existing = streamId ? activeStreams.get(streamId) : null;
+        if (existing && (existing.pendingText.length > 0 || existing.events.size > 0)) {
+          const flushed = ensureWellFormedUtf16(existing.pendingText);
+          const flushedRedacted = consumeAllRedacted(existing);
+          const flushedChunks = existing.events.release(flushed, flushedRedacted);
+          const trailingChunks = isNonTextStreamChunk(output)
+            ? [output]
+            : (typeof output === 'string'
+              ? (output.length > 0 ? [{ type: 'text', text: output }] : [])
+              : (output && typeof output === 'object' && typeof output.text === 'string' && output.text.length > 0
+                ? [output]
+                : []));
+          const releaseChunks = [...flushedChunks, ...trailingChunks];
+          const anyRedacted = Boolean(
+            flushedRedacted
+            || existing.anyRedacted
+            || (output && typeof output === 'object' && output.redacted === true),
+          );
+          const preservedVerdict = existing.lastNonAllowVerdict || null;
+          resetStreamBuffer(existing, { startedDisabled: true });
+          return {
+            ...(output && typeof output === 'object' ? output : { type: 'text' }),
+            text: '',
+            ...(anyRedacted ? { redacted: true } : {}),
+            heldBack: false,
+            releaseChunks,
+            verdict: preservedVerdict,
+          };
+        }
+        if (existing && !existing.startedDisabled) {
+          resetStreamBuffer(existing, { startedDisabled: true });
+        }
+        return output;
+      }
+      const state = streamId ? activeStreams.get(streamId) : null;
+      if (!state || meta.signal?.aborted) {
+        return failStream(meta, 'FENCE-STREAM-STATE', 'Stream is not active.');
+      }
+      if (state.startedDisabled) {
+        state.startedDisabled = false;
+      }
+      const maxPendingBytes = streamLimit(config);
+      if (isNonTextStreamChunk(output)) {
+        let mediaEvent = output;
+        let mediaVerdict = null;
+        let mediaRedacted = output.redacted === true;
+        if (mediaRedacted) state.anyRedacted = true;
+        const captionText = typeof output.text === 'string' && output.text.length > 0
+          ? ensureWellFormedUtf16(output.text)
+          : '';
+        if (captionText) {
+          const req = buildContentInspectRequest({
+            protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+            stage: 'stream_chunk',
+            requestId: meta.requestId,
+            streamId: meta.streamId,
+            seq: meta.seq ?? 0,
+            route: meta.route || 'default',
+            payload: { text: captionText },
+            modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: captionText }],
+          });
+          const { verdict } = await client.inspect(req, config, { signal: meta.signal });
+          recordVerdict('stream_chunk', req.route, verdict);
+          maybeRecordInjection(verdict, 'stream_chunk', req, meta.alertContext);
+          if (activeStreams.get(streamId) !== state || meta.signal?.aborted) {
+            return failStream(meta, 'FENCE-STREAM-STATE', 'Stream is not active.');
+          }
+          mediaVerdict = verdict;
+          if (verdict.decision === 'block') {
+            cleanupStream(streamId);
+            return {
+              blocked: true,
+              code: verdict.failClosed ? 'FENCE_FAIL_CLOSED' : 'FENCE_STREAM_BLOCKED',
+              rule: verdict.ruleId || 'FENCE-STREAM-BLOCKED',
+              reason: verdict.reason || 'Stream chunk blocked by offline deterministic rule fence.',
+              verdict,
+            };
+          }
+          if (verdict.decision === 'redact' && typeof verdict.redactedPayload === 'string') {
+            mediaEvent = {
+              ...output,
+              text: ensureWellFormedUtf16(verdict.redactedPayload),
+              redacted: true,
+            };
+            mediaRedacted = true;
+            state.anyRedacted = true;
+          }
+          if (verdict.decision !== 'allow') {
+            state.lastNonAllowVerdict = pickHigherVerdict(state.lastNonAllowVerdict, verdict);
+          }
+        }
+        try {
+          state.events.enqueue(mediaEvent, state.pendingText.length, maxPendingBytes, textEncoder.encode(state.pendingText).byteLength);
+        } catch {
+          return failStream(meta, 'FENCE-STREAM-MAX-PENDING', 'Stream holdback buffer exceeded its configured limit.');
+        }
+        const releaseChunks = state.pendingText.length ? [] : state.events.release('');
+        return {
+          text: '',
+          ...(mediaRedacted ? { redacted: true } : {}),
+          heldBack: releaseChunks.length === 0,
+          releaseChunks,
+          verdict: pickHigherVerdict(state.lastNonAllowVerdict, mediaVerdict),
+        };
+      }
       const chunkText = typeof output?.text === 'string'
         ? output.text
         : (typeof output === 'string' ? output : '');
-      if (!chunkText) return output;
+      const incomingRedacted = Boolean(output && typeof output === 'object' && output.redacted === true);
 
-      const req = buildContentInspectRequest({
-        protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
-        stage: meta.phase,
-        requestId: meta.requestId,
-        streamId: meta.streamId,
-        seq: meta.seq ?? 0,
-        route: meta.route || 'default',
-        payload: { text: chunkText },
-        modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: chunkText }],
-      });
-      const { verdict } = await client.inspect(req, config, { signal: meta.signal });
-      recordVerdict(meta.phase, req.route, verdict);
-      maybeRecordInjection(verdict, meta.phase, req, meta.alertContext);
-
-      if (verdict.decision === 'allow') return output;
-      if (verdict.decision === 'redact' && typeof verdict.redactedPayload === 'string') {
+      if (!chunkText.length) {
+        if (incomingRedacted) {
+          state.pendingRedactedFlag = true;
+          state.anyRedacted = true;
+        }
         return {
           ...(output && typeof output === 'object' ? output : { type: 'text' }),
-          text: verdict.redactedPayload,
-          redacted: true,
+          text: '',
+          heldBack: state.pendingText.length > 0,
+          releaseChunks: [],
+          verdict: null,
         };
       }
+
+      const prevLen = state.pendingText.length;
+      const nextPending = state.pendingText + chunkText;
+      const pendingBytes = textEncoder.encode(nextPending).byteLength;
+      if (pendingBytes + state.events.bytes > maxPendingBytes) {
+        cleanupStream(streamId);
+        const verdict = validateContentInspectVerdict({
+          protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+          decision: 'block',
+          categories: ['fence.size_limit'],
+          ruleId: 'FENCE-STREAM-MAX-PENDING',
+          failClosed: true,
+          reason: `Rule-fence stream holdback buffer exceeded ${maxPendingBytes} byte limit.`,
+          ...(meta.requestId ? { requestId: meta.requestId } : {}),
+        }, { stage: 'stream_chunk' });
+        recordVerdict('stream_chunk', meta.route || 'default', verdict);
+        return {
+          blocked: true,
+          code: 'FENCE_STREAM_BUFFER_OVERFLOW',
+          rule: verdict.ruleId,
+          reason: verdict.reason,
+          verdict,
+        };
+      }
+
+      state.pendingText = nextPending;
+      if (incomingRedacted) {
+        recordRedactedSpan(state, prevLen, nextPending.length);
+        state.anyRedacted = true;
+      }
+      state.uninspectedChars += chunkText.length;
+
+      if (state.uninspectedChars < STREAM_INSPECT_STEP_CHARS && pendingBytes < Math.floor(maxPendingBytes * 0.8)) {
+        return {
+          ...(output && typeof output === 'object' ? output : { type: 'text' }),
+          text: '',
+          heldBack: true,
+          releaseChunks: [],
+          verdict: null,
+        };
+      }
+
+      const gate = await inspectPendingBuffer(state, 'stream_chunk', meta, config, streamId);
+      if (gate.blocked) return gate;
+
+      const stepVerdict = gate.verdict;
+      if (state.pendingText.length <= STREAM_HOLDBACK_CHARS) {
+        return {
+          ...(output && typeof output === 'object' ? output : { type: 'text' }),
+          text: '',
+          heldBack: true,
+          releaseChunks: [],
+          verdict: stepVerdict && stepVerdict.decision !== 'allow'
+            ? stepVerdict
+            : (state.lastNonAllowVerdict || stepVerdict),
+        };
+      }
+
+      const desiredCut = state.pendingText.length - STREAM_HOLDBACK_CHARS;
+      const cut = safeUtf16Boundary(state.pendingText, desiredCut);
+      if (cut <= 0) {
+        return {
+          ...(output && typeof output === 'object' ? output : { type: 'text' }),
+          text: '',
+          heldBack: true,
+          releaseChunks: [],
+          verdict: stepVerdict && stepVerdict.decision !== 'allow'
+            ? stepVerdict
+            : (state.lastNonAllowVerdict || stepVerdict),
+        };
+      }
+
+      const released = state.pendingText.slice(0, cut);
+      state.pendingText = state.pendingText.slice(cut);
+      state.overlapTail = safeOverlapSlice(state.overlapTail + released, STREAM_OVERLAP_CHARS);
+      const chunkRedacted = consumeRedactedPrefix(state, cut);
+      const releaseVerdict = pickHigherVerdict(state.lastNonAllowVerdict, stepVerdict);
+
       return {
-        blocked: true,
-        code: verdict.failClosed ? 'FENCE_FAIL_CLOSED' : 'FENCE_STREAM_BLOCKED',
-        rule: verdict.ruleId || 'FENCE-STREAM-BLOCKED',
-        reason: verdict.reason || 'Stream chunk blocked by offline deterministic rule fence.',
-        verdict,
+        ...(output && typeof output === 'object' ? output : { type: 'text' }),
+        text: released,
+        redacted: chunkRedacted,
+        heldBack: false,
+        releaseChunks: state.events.release(released, chunkRedacted),
+        verdict: releaseVerdict,
       };
     }, { order: 10 });
   }
@@ -236,8 +1090,29 @@ export async function apply(ctx, cfg = {}) {
       order: 10,
       executionBoundary: 'out-of-process',
       getSnapshot() {
-        const config = getConfig();
+        const { config, error: configError } = resolveConfig();
         const total = stats.inspectedInput + stats.inspectedOutput + stats.inspectedStream;
+        if (configError || !config) {
+          return {
+            status: 'error',
+            summary: [
+              { label: '围栏状态', value: '配置异常（Fail-Closed）', tone: 'err' },
+              { label: '累计预检', value: String(total), tone: 'info' },
+              { label: '阻断 / 脱敏', value: `${stats.blocked} / ${stats.redacted}`, tone: 'err' },
+              { label: '自定义正则', value: '—', tone: 'err' },
+            ],
+            notices: [
+              {
+                tone: 'err',
+                text: String(configError?.message || '规则围栏配置文件校验失败，已进入 Fail-Closed 阻断状态。').slice(0, 240),
+              },
+            ],
+            table: {
+              columns: ['时间', '路由', '阶段', '处置', '规则码'],
+              rows: stats.recentEvents.slice(0, 8).map(ev => [ev.time, ev.route, ev.stage, ev.decision, ev.ruleId]),
+            },
+          };
+        }
         return {
           status: stats.failClosed > 0 ? 'error' : (stats.blocked > 0 ? 'warn' : 'ok'),
           summary: [
@@ -256,6 +1131,12 @@ export async function apply(ctx, cfg = {}) {
   }
 
   ctx.effect(() => async () => {
+    for (const streamId of [...activeStreams.keys()]) {
+      cleanupStream(streamId);
+    }
+    if (typeof cfg.onRegisterRegexValidator === 'function') {
+      try { cfg.onRegisterRegexValidator(null); } catch {}
+    }
     if (!cfg.client && typeof client.close === 'function') {
       await client.close();
     }

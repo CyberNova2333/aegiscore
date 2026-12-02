@@ -6,11 +6,13 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import {
   CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+  assertSafeRegexPattern,
   validateContentInspectVerdict,
 } from '@aegis-core/shared';
 
 const PLUGIN_ROOT = path.resolve(import.meta.dirname, '..');
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_STDOUT_BUF_CHARS = 16 * 1024;
 
 function formatLoopbackHostForUrl(host) {
   const bare = String(host || '').trim().replace(/^\[|\]$/g, '');
@@ -41,6 +43,25 @@ function sanitizedEnv() {
     if (typeof process.env[key] === 'string') env[key] = process.env[key];
   }
   return env;
+}
+
+function waitWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new Error('Rule-fence request cancelled.'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new Error('Rule-fence request cancelled.'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      val => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      err => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 function httpJsonRequest(baseUrl, pathname, { method = 'GET', body, timeoutMs = 8000, signal, token = null, extraHeaders = null } = {}) {
@@ -168,7 +189,11 @@ export function createRuleFenceClient({
           }
         });
         proc.stdout?.on('data', chunk => {
+          if (readyPort) return;
           stdoutBuf += chunk.toString('utf8');
+          if (stdoutBuf.length > MAX_STDOUT_BUF_CHARS) {
+            stdoutBuf = stdoutBuf.slice(-MAX_STDOUT_BUF_CHARS);
+          }
           let nl;
           while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
             const line = stdoutBuf.slice(0, nl).trim();
@@ -176,7 +201,10 @@ export function createRuleFenceClient({
             if (!readyPort && line.startsWith('AEGIS_FENCE_READY ')) {
               try {
                 const parsed = JSON.parse(line.slice('AEGIS_FENCE_READY '.length));
-                if (Number.isInteger(parsed?.port) && parsed.port > 0) readyPort = parsed.port;
+                if (Number.isInteger(parsed?.port) && parsed.port > 0) {
+                  readyPort = parsed.port;
+                  stdoutBuf = '';
+                }
               } catch {}
             }
           }
@@ -212,7 +240,7 @@ export function createRuleFenceClient({
       })().finally(() => { starting = null; });
       starting.catch(() => {});
     }
-    return starting;
+    return waitWithSignal(starting, signal);
   }
 
   async function inspect(inspectRequest, config, { signal } = {}) {
@@ -263,16 +291,50 @@ export function createRuleFenceClient({
 
   async function validateRegexes(patterns, { signal } = {}) {
     if (!Array.isArray(patterns) || patterns.length === 0) return { ok: true };
-    const url = await ensureRunning({ signal });
-    const res = await httpJsonRequest(url, '/api/validate-regex', {
-      method: 'POST',
-      body: { patterns },
-      timeoutMs: 3000,
-      signal,
-      token: activeToken,
-    });
+    if (patterns.length > 256) {
+      const bad = new Error('patterns cannot exceed 256 entries');
+      bad.status = 400;
+      throw bad;
+    }
+    if (typeof inspectTransport === 'function') {
+      for (const raw of patterns) {
+        if (typeof raw !== 'string' || !raw.trim()) continue;
+        try {
+          assertSafeRegexPattern(raw, 'rule-fence');
+        } catch (err) {
+          const bad = new Error(err?.message || 'Invalid regular expression pattern.');
+          bad.status = 400;
+          throw bad;
+        }
+      }
+      return { ok: true };
+    }
+    let url;
+    let res;
+    try {
+      url = await ensureRunning({ signal });
+      res = await httpJsonRequest(url, '/api/validate-regex', {
+        method: 'POST',
+        body: { patterns },
+        timeoutMs: 3000,
+        signal,
+        token: activeToken,
+      });
+    } catch (err) {
+      const unavailable = new Error(err?.message || 'Rule-fence engine unavailable.');
+      unavailable.status = 503;
+      unavailable.cause = err;
+      throw unavailable;
+    }
     if (res.status === 200 && res.data?.ok === true) return { ok: true };
-    throw new Error(res.data?.error || 'Invalid Python regular expression pattern.');
+    if (res.status >= 400 && res.status < 500) {
+      const bad = new Error(res.data?.error || 'Invalid Python regular expression pattern.');
+      bad.status = 400;
+      throw bad;
+    }
+    const unavailable = new Error(res.data?.error || `Rule-fence validation failed with HTTP ${res.status}.`);
+    unavailable.status = 503;
+    throw unavailable;
   }
 
   async function close() {
