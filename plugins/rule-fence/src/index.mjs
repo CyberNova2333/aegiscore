@@ -26,6 +26,13 @@ const STREAM_INSPECT_STEP_CHARS = 32;
 const STREAM_MAX_PENDING_BYTES = 256 * 1024;
 const MAX_ACTIVE_STREAMS = 256;
 
+function resolveHoldbackChars(config) {
+  const raw = config?.streaming?.holdbackChars;
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return STREAM_HOLDBACK_CHARS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? Math.max(0, Math.min(2048, Math.trunc(parsed))) : STREAM_HOLDBACK_CHARS;
+}
+
 const textEncoder = new TextEncoder();
 
 function isHighSurrogate(code) {
@@ -910,6 +917,8 @@ export async function apply(ctx, cfg = {}) {
       if (state.startedDisabled) {
         state.startedDisabled = false;
       }
+      const holdbackChars = resolveHoldbackChars(config);
+      const streamMeta = holdbackChars > 0 ? { streamHoldbackAppliedChars: holdbackChars } : {};
       const maxPendingBytes = streamLimit(config);
       if (isNonTextStreamChunk(output)) {
         let mediaEvent = output;
@@ -972,6 +981,7 @@ export async function apply(ctx, cfg = {}) {
           heldBack: releaseChunks.length === 0,
           releaseChunks,
           verdict: pickHigherVerdict(state.lastNonAllowVerdict, mediaVerdict),
+          ...streamMeta,
         };
       }
       const chunkText = typeof output?.text === 'string'
@@ -990,6 +1000,7 @@ export async function apply(ctx, cfg = {}) {
           heldBack: state.pendingText.length > 0,
           releaseChunks: [],
           verdict: null,
+          ...streamMeta,
         };
       }
 
@@ -1024,13 +1035,15 @@ export async function apply(ctx, cfg = {}) {
       }
       state.uninspectedChars += chunkText.length;
 
-      if (state.uninspectedChars < STREAM_INSPECT_STEP_CHARS && pendingBytes < Math.floor(maxPendingBytes * 0.8)) {
+      const effectiveStep = holdbackChars > 0 ? Math.min(STREAM_INSPECT_STEP_CHARS, holdbackChars) : 0;
+      if (effectiveStep > 0 && state.uninspectedChars < effectiveStep && pendingBytes < Math.floor(maxPendingBytes * 0.8)) {
         return {
           ...(output && typeof output === 'object' ? output : { type: 'text' }),
           text: '',
           heldBack: true,
           releaseChunks: [],
           verdict: null,
+          ...streamMeta,
         };
       }
 
@@ -1038,7 +1051,7 @@ export async function apply(ctx, cfg = {}) {
       if (gate.blocked) return gate;
 
       const stepVerdict = gate.verdict;
-      if (state.pendingText.length <= STREAM_HOLDBACK_CHARS) {
+      if (holdbackChars > 0 && state.pendingText.length <= holdbackChars) {
         return {
           ...(output && typeof output === 'object' ? output : { type: 'text' }),
           text: '',
@@ -1047,10 +1060,11 @@ export async function apply(ctx, cfg = {}) {
           verdict: stepVerdict && stepVerdict.decision !== 'allow'
             ? stepVerdict
             : (state.lastNonAllowVerdict || stepVerdict),
+          ...streamMeta,
         };
       }
 
-      const desiredCut = state.pendingText.length - STREAM_HOLDBACK_CHARS;
+      const desiredCut = state.pendingText.length - holdbackChars;
       const cut = safeUtf16Boundary(state.pendingText, desiredCut);
       if (cut <= 0) {
         return {
@@ -1061,6 +1075,7 @@ export async function apply(ctx, cfg = {}) {
           verdict: stepVerdict && stepVerdict.decision !== 'allow'
             ? stepVerdict
             : (state.lastNonAllowVerdict || stepVerdict),
+          ...streamMeta,
         };
       }
 
@@ -1077,6 +1092,7 @@ export async function apply(ctx, cfg = {}) {
         heldBack: false,
         releaseChunks: state.events.release(released, chunkRedacted),
         verdict: releaseVerdict,
+        ...streamMeta,
       };
     }, { order: 10 });
   }

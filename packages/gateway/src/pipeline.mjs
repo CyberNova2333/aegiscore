@@ -19,6 +19,7 @@ const STREAM_CONTROL_KEYS = new Set([
   'rule',
   'reason',
   'result',
+  'streamHoldbackAppliedChars',
 ]);
 
 export function sanitizeRawStreamChunk(raw, { strict = false } = {}) {

@@ -44,5 +44,6 @@ export function resolveRouteModerationPolicy(config, route) {
     scope,
     mode,
     policyProfile,
+    ...(override && Number.isInteger(override.holdbackChars) ? { holdbackChars: override.holdbackChars } : {}),
   });
 }

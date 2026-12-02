@@ -114,6 +114,7 @@ export const DEFAULT_MODERATION_CONFIG = Object.freeze({
     holdbackChars: 160,
     maxPendingBytes: 256 * 1024,
     redactPolicy: 'mask-continue',
+    deduplicateUpstreamHoldback: false,
   }),
   media: Object.freeze({
     maxImageBytes: 20 * 1024 * 1024,
@@ -340,6 +341,11 @@ export function validateModerationConfig(raw = {}, { blockedOrigins = [] } = {})
         if (!MODERATION_POLICY_PROFILES.includes(v.policyProfile)) throw new Error(`Invalid override policyProfile for ${routeKey}: ${String(v.policyProfile)}`);
         routeOverride.policyProfile = v.policyProfile;
       }
+      if (!isBlankNumericInput(v.holdbackChars)) {
+        const hb = Number(v.holdbackChars);
+        if (!Number.isFinite(hb)) throw new TypeError(`Invalid override holdbackChars for ${routeKey}.`);
+        routeOverride.holdbackChars = Math.max(0, Math.min(2048, Math.trunc(hb)));
+      }
       overrides[routeKey] = Object.freeze(routeOverride);
     }
   }
@@ -373,6 +379,7 @@ export function validateModerationConfig(raw = {}, { blockedOrigins = [] } = {})
       holdbackChars: clampInt(rawStream.holdbackChars, 32, 2048, DEFAULT_MODERATION_CONFIG.streaming.holdbackChars),
       maxPendingBytes: clampInt(rawStream.maxPendingBytes, 16_384, 2 * 1024 * 1024, DEFAULT_MODERATION_CONFIG.streaming.maxPendingBytes),
       redactPolicy,
+      deduplicateUpstreamHoldback: rawStream.deduplicateUpstreamHoldback === true,
     }),
     media: Object.freeze({
       maxImageBytes: clampInt(rawMedia.maxImageBytes, 1024, 32 * 1024 * 1024, DEFAULT_MODERATION_CONFIG.media.maxImageBytes),

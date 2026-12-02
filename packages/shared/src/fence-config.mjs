@@ -1434,6 +1434,9 @@ export const DEFAULT_FENCE_CONFIG = Object.freeze({
   redactPatterns: Object.freeze([]),
   allowlistPatterns: Object.freeze([]),
   maxPayloadChars: 256 * 1024,
+  streaming: Object.freeze({
+    holdbackChars: 160,
+  }),
 });
 
 function normalizeStringList(raw, label, { maxItems = 64, maxLen = 256 } = {}) {
@@ -1514,6 +1517,19 @@ export function validateFenceConfig(raw = {}) {
     ? Math.max(1024, Math.min(2 * 1024 * 1024, Math.trunc(maxPayloadNum)))
     : DEFAULT_FENCE_CONFIG.maxPayloadChars;
 
+  const rawStream = raw.streaming && typeof raw.streaming === 'object' && !Array.isArray(raw.streaming) ? raw.streaming : {};
+  const rawHoldback = rawStream.holdbackChars;
+  const holdbackNum = (
+    rawHoldback === null
+    || rawHoldback === undefined
+    || rawHoldback === ''
+    || typeof rawHoldback === 'boolean'
+    || (typeof rawHoldback === 'string' && rawHoldback.trim() === '')
+  ) ? Number.NaN : Number(rawHoldback);
+  const holdbackChars = Number.isFinite(holdbackNum)
+    ? Math.max(0, Math.min(2048, Math.trunc(holdbackNum)))
+    : DEFAULT_FENCE_CONFIG.streaming.holdbackChars;
+
   const forbiddenPatterns = normalizeStringList(raw.forbiddenPatterns, 'forbiddenPatterns', { maxItems: 64, maxLen: 256 });
   for (const p of forbiddenPatterns) assertSafeRegexPattern(p, 'forbiddenPatterns');
   const allowlistPatterns = normalizeStringList(raw.allowlistPatterns, 'allowlistPatterns', { maxItems: 64, maxLen: 256 });
@@ -1535,5 +1551,6 @@ export function validateFenceConfig(raw = {}) {
     redactPatterns: normalizeRedactPatterns(raw.redactPatterns),
     allowlistPatterns,
     maxPayloadChars,
+    streaming: Object.freeze({ holdbackChars }),
   });
 }

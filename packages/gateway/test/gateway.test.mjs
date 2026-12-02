@@ -1220,3 +1220,154 @@ test('streaming guardExchange preserves input escalate verdict, ruleId, telemetr
   assert.equal(alertsFired[0].action, 'redact');
   assert.equal(alertsFired[0].rule, 'FENCE-SECRET-01');
 });
+
+test('dual-plugin deduplicateUpstreamHoldback reduces TTFB from ~320 to ~160 chars without cross-chunk leak and strips spoofed metadata', { timeout: 25_000 }, async () => {
+  const { sanitizeRawStreamChunk } = await import('../src/pipeline.mjs');
+  const sanitized = sanitizeRawStreamChunk({ type: 'text', text: 'safe', streamHoldbackAppliedChars: 160 }, { strict: true });
+  assert.equal(sanitized.streamHoldbackAppliedChars, undefined);
+  assert.equal(sanitized.text, 'safe');
+
+  const listenLocal = srv => new Promise(resolve => srv.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${srv.address().port}`)));
+  const closeLocal = srv => {
+    srv.closeAllConnections?.();
+    return new Promise(resolve => srv.close(() => resolve()));
+  };
+
+  async function measureDualPluginReleaseAt200Chars(dedupEnabled) {
+    const stateDir = makeTempStateDir('aegis-ttfb-dedup-');
+    let daemon;
+    let controlledUpstream;
+    let secretUpstream;
+    try {
+      let resolvePause;
+      const beforeFinal = [];
+      let serverResRef = null;
+      controlledUpstream = http.createServer((req, res) => {
+        serverResRef = res;
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+        for (let i = 0; i < 5; i += 1) {
+          res.write(`data: ${JSON.stringify({ id: '1', object: 'chat.completion.chunk', model: 'm', choices: [{ index: 0, delta: { content: 'A'.repeat(40) }, finish_reason: null }] })}\n\n`);
+        }
+        resolvePause?.();
+      });
+      const controlledUrl = await listenLocal(controlledUpstream);
+      daemon = await startAegisDaemon({
+        rootDir: ROOT_DIR, stateDir, requirePrivateState: true,
+        gatewayHost: '127.0.0.1', gatewayPort: 0,
+        gatewayApiKey: 'ttfb-key', gatewayAdminApiKey: 'ttfb-admin',
+        enableRuleFence: true, enableLlmGuard: true, consoleConfig: null,
+        inlineFenceConfig: { enabled: true, outputSecretAction: 'redact', outputPiiAction: 'redact', streaming: { holdbackChars: 160 } },
+        inlineModerationConfig: {
+          mode: 'local-only', policyProfile: 'balanced', defaultScope: 'output-only',
+          upstreamProxy: { enabled: true, baseUrl: controlledUrl + '/v1', allowLoopbackHttp: true, forwardAuthHeader: false },
+          streaming: { holdbackChars: 160, overlapChars: 256, redactPolicy: 'mask-continue', deduplicateUpstreamHoldback: dedupEnabled },
+        },
+      });
+
+      const pausedPromise = new Promise(r => { resolvePause = r; });
+      const fetchPromise = fetch(daemon.gatewayServer.url + '/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ttfb-key' },
+        body: JSON.stringify({ model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+        signal: AbortSignal.timeout(12000),
+      });
+      await pausedPromise;
+      const firstRace = await Promise.race([
+        fetchPromise.then(resp => ({ resp })),
+        new Promise(r => setTimeout(() => r({ timeout: true }), dedupEnabled ? 2000 : 400)),
+      ]);
+      const decoder = new TextDecoder();
+      let buf = '';
+      const parseBuf = () => {
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line.startsWith('data: ') && line !== 'data: [DONE]') {
+            const parsed = JSON.parse(line.slice(6));
+            const text = parsed.choices?.[0]?.delta?.content;
+            if (text) beforeFinal.push(text);
+          }
+        }
+      };
+
+      let reader = null;
+      if (!firstRace.timeout) {
+        reader = firstRace.resp.body.getReader();
+        const deadlineMs = Date.now() + 1500;
+        while (Date.now() < deadlineMs) {
+          const remaining = Math.max(10, deadlineMs - Date.now());
+          const step = await Promise.race([
+            reader.read(),
+            new Promise(r => setTimeout(() => r({ timeout: true }), remaining)),
+          ]);
+          if (step.timeout || step.done) break;
+          buf += decoder.decode(step.value, { stream: true });
+          parseBuf();
+          if (dedupEnabled && beforeFinal.join('').length >= 40) break;
+        }
+      }
+
+      serverResRef.write(`data: ${JSON.stringify({ id: '1', object: 'chat.completion.chunk', model: 'm', choices: [{ index: 0, delta: { content: ' tail' }, finish_reason: 'stop' }] })}\n\n`);
+      serverResRef.write('data: [DONE]\n\n');
+      serverResRef.end();
+      if (firstRace.timeout) {
+        const resp = await fetchPromise;
+        await resp.text();
+      } else {
+        while (true) {
+          const { done } = await reader.read();
+          if (done) break;
+        }
+      }
+
+      // Also check split AWS Key & phone redaction still leaks zero prefix characters under dedupEnabled.
+      await closeLocal(controlledUpstream);
+      controlledUpstream = null;
+      secretUpstream = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+        for (const ch of ['Prefix: AKIAIOSF', 'ODNN7EXAMPLE and 13812', '345678 end']) {
+          res.write(`data: ${JSON.stringify({ id: '2', object: 'chat.completion.chunk', model: 'm', choices: [{ index: 0, delta: { content: ch }, finish_reason: null }] })}\n\n`);
+        }
+        res.write(`data: ${JSON.stringify({ id: '2', object: 'chat.completion.chunk', model: 'm', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+      const secretUrl = await listenLocal(secretUpstream);
+      await daemon.stop();
+      daemon = await startAegisDaemon({
+        rootDir: ROOT_DIR, stateDir, requirePrivateState: true,
+        gatewayHost: '127.0.0.1', gatewayPort: 0,
+        gatewayApiKey: 'ttfb-key', gatewayAdminApiKey: 'ttfb-admin',
+        enableRuleFence: true, enableLlmGuard: true, consoleConfig: null,
+        inlineFenceConfig: { enabled: true, outputSecretAction: 'redact', outputPiiAction: 'redact', streaming: { holdbackChars: 160 } },
+        inlineModerationConfig: {
+          mode: 'local-only', policyProfile: 'balanced', defaultScope: 'output-only',
+          upstreamProxy: { enabled: true, baseUrl: secretUrl + '/v1', allowLoopbackHttp: true, forwardAuthHeader: false },
+          streaming: { holdbackChars: 160, overlapChars: 256, redactPolicy: 'mask-continue', deduplicateUpstreamHoldback: dedupEnabled },
+        },
+      });
+      const secretResp = await fetch(daemon.gatewayServer.url + '/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ttfb-key' },
+        body: JSON.stringify({ model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const secretRaw = await secretResp.text();
+      const secretText = secretRaw.split('\n').filter(l => l.startsWith('data: ') && l !== 'data: [DONE]')
+        .map(l => JSON.parse(l.slice(6)).choices?.[0]?.delta?.content || '').join('');
+      return { earlyChars: beforeFinal.join('').length, secretText };
+    } finally {
+      if (controlledUpstream) await closeLocal(controlledUpstream).catch(() => {});
+      if (secretUpstream) await closeLocal(secretUpstream).catch(() => {});
+      if (daemon) await daemon.stop();
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  const withoutDedup = await measureDualPluginReleaseAt200Chars(false);
+  const withDedup = await measureDualPluginReleaseAt200Chars(true);
+  assert.equal(withoutDedup.earlyChars, 0, 'Default 160+160 holdback withholds 200-char stream until stream_end');
+  assert.equal(withDedup.earlyChars, 40, 'deduplicateUpstreamHoldback releases first 40 chars once >160 chars arrive');
+  assert.equal(withoutDedup.secretText, 'Prefix: [REDACTED:AWS_KEY] and [REDACTED:PHONE] end');
+  assert.equal(withDedup.secretText, 'Prefix: [REDACTED:AWS_KEY] and [REDACTED:PHONE] end');
+});

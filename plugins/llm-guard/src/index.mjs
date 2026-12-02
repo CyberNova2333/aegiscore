@@ -108,6 +108,9 @@ function scopedModerationConfig(config, policy) {
     ...(policy.policyProfile === 'strict' ? {
       fallback: { ...config.fallback, onAllFailedInput: 'block', onAllFailedOutput: 'block' },
     } : {}),
+    ...(Number.isInteger(policy?.holdbackChars) ? {
+      streaming: { ...(config.streaming || {}), holdbackChars: policy.holdbackChars },
+    } : {}),
   };
 }
 
@@ -556,6 +559,17 @@ export async function apply(ctx, cfg = {}) {
       if (meta.phase === 'stream_chunk') {
         const entry = activeStreams.get(meta.streamId);
         if (!entry || meta.signal?.aborted) return inactiveStreamResult();
+        if (
+          scopedConfig.streaming?.deduplicateUpstreamHoldback === true
+          && output && typeof output === 'object'
+          && Number.isInteger(output.streamHoldbackAppliedChars)
+          && output.streamHoldbackAppliedChars > 0
+        ) {
+          const configuredHoldback = Number.isInteger(scopedConfig.streaming?.holdbackChars)
+            ? scopedConfig.streaming.holdbackChars
+            : 160;
+          entry.session.setHoldbackChars(Math.max(0, configuredHoldback - output.streamHoldbackAppliedChars));
+        }
         if (output?.heldBack === true && !Array.isArray(output.releaseChunks)) {
           return { ...output, text: '', releaseChunks: [] };
         }

@@ -582,3 +582,24 @@ test('shared: modality extraction and fallback validation keep accepted data com
   assert.equal(validateModerationConfig({ policyProfile: 'strict', fallback: null }).fallback.onAllFailedInput, 'block');
   assert.deepEqual(validateModerationConfig({ fallback: { chain: null } }).fallback.chain, ['local-guard']);
 });
+
+test('shared: streaming holdbackChars and deduplicateUpstreamHoldback configuration contracts', () => {
+  assert.equal(validateFenceConfig({}).streaming.holdbackChars, 160);
+  assert.equal(validateFenceConfig({ streaming: { holdbackChars: 0 } }).streaming.holdbackChars, 0);
+  assert.equal(validateFenceConfig({ streaming: { holdbackChars: null } }).streaming.holdbackChars, 160);
+  assert.equal(validateFenceConfig({ streaming: { holdbackChars: 4096 } }).streaming.holdbackChars, 2048);
+
+  const modDefault = validateModerationConfig({});
+  assert.equal(modDefault.streaming.deduplicateUpstreamHoldback, false);
+  const modDedup = validateModerationConfig({
+    streaming: { holdbackChars: 160, deduplicateUpstreamHoldback: true },
+    perRouteOverrides: {
+      '/fast': { holdbackChars: 0 },
+      '/balanced': { holdbackChars: 96 },
+    },
+  });
+  assert.equal(modDedup.streaming.deduplicateUpstreamHoldback, true);
+  assert.equal(modDedup.perRouteOverrides['/fast'].holdbackChars, 0);
+  assert.equal(modDedup.perRouteOverrides['/balanced'].holdbackChars, 96);
+  assert.throws(() => validateModerationConfig({ perRouteOverrides: { '/bad': { holdbackChars: 'bad' } } }), TypeError);
+});

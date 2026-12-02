@@ -102,6 +102,22 @@ export class StreamInspectSession {
 
   get isAborted() { return this.#aborted; }
   get isFinalized() { return this.#finalized; }
+  get holdbackChars() { return this.#holdbackChars; }
+
+  setHoldbackChars(nextHoldback) {
+    const parsed = (
+      nextHoldback === null
+      || nextHoldback === undefined
+      || nextHoldback === ''
+      || typeof nextHoldback === 'boolean'
+    )
+      ? NaN
+      : Number(nextHoldback);
+    if (Number.isFinite(parsed)) {
+      this.#holdbackChars = Math.max(0, Math.min(2048, Math.trunc(parsed)));
+    }
+    return this.#holdbackChars;
+  }
 
   #recordRedactedSpan(start, end) {
     if (end <= start) return;
