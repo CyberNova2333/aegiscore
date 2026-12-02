@@ -49,6 +49,28 @@ export function assertPrivateState(stateDir, { requirePrivateState = true } = {}
   return resolved;
 }
 
+// Store roots are checked independently of a record's immediate parent.
+// Reads preserve a missing root; writes create only missing directories and
+// never repair existing permissions as a side effect of accessing a record.
+export function validateStoreRootSync(stateDir, { requirePrivateState = true, create = false } = {}) {
+  const resolved = path.resolve(stateDir);
+  const current = fs.lstatSync(resolved, { throwIfNoEntry: false });
+  if (!current) {
+    if (requirePrivateState) {
+      let ancestor = path.dirname(resolved);
+      while (!fs.lstatSync(ancestor, { throwIfNoEntry: false })) {
+        const parent = path.dirname(ancestor);
+        if (parent === ancestor) break;
+        ancestor = parent;
+      }
+      assertPlainLocalPath(ancestor);
+    }
+    if (!create) return resolved;
+    fs.mkdirSync(resolved, { recursive: true, mode: 0o700 });
+  }
+  return assertPrivateState(resolved, { requirePrivateState });
+}
+
 export function assertPrivateFile(filePath, { requirePrivateState = true } = {}) {
   const resolved = path.resolve(filePath);
   const stat = fs.lstatSync(resolved);
@@ -129,10 +151,21 @@ export function atomicWritePrivateJsonSync(targetPath, data, { requirePrivateSta
   }
 }
 
+const MAX_AUDIT_LOG_BYTES = 8 * 1024 * 1024;
+const AUDIT_TAIL_READ_BYTES = 256 * 1024;
+
 export function appendSanitizedAuditLog(stateDir, event, fields = {}) {
   if (!stateDir) return;
   try {
     const logPath = path.join(path.resolve(stateDir), 'audit.jsonl');
+    const existing = fs.lstatSync(logPath, { throwIfNoEntry: false });
+    if (existing && existing.isFile() && !existing.isSymbolicLink() && existing.size >= MAX_AUDIT_LOG_BYTES) {
+      const rotatedPath = `${logPath}.1`;
+      const rotatedStat = fs.lstatSync(rotatedPath, { throwIfNoEntry: false });
+      if (!rotatedStat || (rotatedStat.isFile() && !rotatedStat.isSymbolicLink())) {
+        try { fs.renameSync(logPath, rotatedPath); } catch {}
+      }
+    }
     const safeFields = sanitizeAuditMetadata(fields);
     const fd = fs.openSync(
       logPath,
@@ -153,15 +186,43 @@ export function appendSanitizedAuditLog(stateDir, event, fields = {}) {
 
 export function readRecentAuditLogsSync(stateDir, { limit = 50 } = {}) {
   if (!stateDir) return [];
+  const safeLimit = Math.max(1, Math.min(500, Math.trunc(Number(limit) || 50)));
   const logPath = path.join(path.resolve(stateDir), 'audit.jsonl');
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+  let fd;
   try {
-    const raw = fs.readFileSync(logPath, 'utf8');
+    fd = fs.openSync(logPath, flags);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size <= 0) return [];
+    const readSize = Math.min(stat.size, AUDIT_TAIL_READ_BYTES);
+    const offset = stat.size - readSize;
+    const buf = Buffer.allocUnsafe(readSize);
+    let total = 0;
+    while (total < readSize) {
+      const bytesRead = fs.readSync(fd, buf, total, readSize - total, offset + total);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+    }
+    let raw = buf.subarray(0, total).toString('utf8');
+    if (offset > 0) {
+      const firstNl = raw.indexOf('\n');
+      raw = firstNl >= 0 ? raw.slice(firstNl + 1) : '';
+    }
     const lines = raw.trim().split('\n').filter(Boolean);
-    return lines.slice(-limit).reverse().map(line => {
-      try { return JSON.parse(line); } catch { return null; }
+    return lines.slice(-safeLimit).reverse().map(line => {
+      try {
+        const parsed = JSON.parse(line);
+        return parsed && typeof parsed === 'object' ? parsed : null;
+      } catch {
+        return null;
+      }
     }).filter(Boolean);
   } catch {
     return [];
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
   }
 }
 
@@ -170,5 +231,6 @@ export function redactSecretsFromText(text) {
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]')
     .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[REDACTED]')
     .replace(/\bghp_[A-Za-z0-9]{16,}\b/g, '[REDACTED]')
-    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]');
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(/([?&](?:access_token|key|sign|secret)=)[^&\s"'<>)]+/gi, '$1[REDACTED]');
 }

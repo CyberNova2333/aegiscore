@@ -89,9 +89,25 @@ export function normalizeTextStreamDelta(raw) {
   if (!object(c) || c.index !== 0 || !object(c.delta)
       || hasUnsupportedFields(c, new Set(['index', 'delta', 'finish_reason']))
       || hasUnsupportedFields(c.delta, new Set(['role', 'content']))
-      || (c.delta.role !== undefined && c.delta.role !== 'assistant')
+      || (c.delta.role !== undefined && c.delta.role !== null && c.delta.role !== 'assistant')
       || (c.delta.content !== undefined && c.delta.content !== null
         && (typeof c.delta.content !== 'string' || !c.delta.content.isWellFormed()))
       || (c.finish_reason !== null && c.finish_reason !== undefined && !finishes.has(c.finish_reason))) invalid('Unsupported upstream stream delta.', 502);
   return { text: c.delta.content || '', finishReason: c.finish_reason ?? null };
+}
+
+export function normalizeModelsListResponse(raw) {
+  if (!object(raw) || !Array.isArray(raw.data)) invalid('Unsupported upstream models response.', 502);
+  const data = [];
+  for (const item of raw.data) {
+    if (!object(item) || typeof item.id !== 'string' || !modelId.test(item.id)) continue;
+    const entry = { id: item.id, object: 'model' };
+    if (Number.isSafeInteger(item.created) && item.created >= 0) entry.created = item.created;
+    if (typeof item.owned_by === 'string' && item.owned_by.length > 0 && item.owned_by.length <= 128 && item.owned_by.isWellFormed()) {
+      entry.owned_by = item.owned_by;
+    }
+    data.push(entry);
+    if (data.length >= 1024) break;
+  }
+  return { object: 'list', data };
 }

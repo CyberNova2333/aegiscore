@@ -10,6 +10,7 @@ import {
   assertSafeEndpointUrl,
   assertSafeTargetUrl,
   classifyIpLiteral,
+  isBlockedResolvedTarget,
   isLoopbackHost,
 } from '@aegis-core/shared';
 
@@ -18,6 +19,8 @@ const execFileAsync = promisify(execFile);
 export const DEFAULT_OLLAMA_ORIGIN = 'http://127.0.0.1:11434';
 const MODEL_TAG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/;
 const MAX_OLLAMA_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_PULL_LINE_BYTES = 256 * 1024;
+const MAX_PULL_TOTAL_BYTES = 16 * 1024 * 1024;
 const MAX_PULL_JOBS = 8;
 
 export const OLLAMA_RECOMMENDED_MODELS = Object.freeze([
@@ -70,11 +73,19 @@ async function resolvePinnedTarget(urlStr, { allowPrivateNetwork = false, blocke
     allowPrivateNetwork,
     blockedOrigins,
   });
+  const targetPort = parsed.port ? Number(parsed.port) : (isHttps ? 443 : 80);
+  const checkBlocked = address => {
+    if (isBlockedResolvedTarget({ protocol: parsed.protocol, address, port: targetPort, blockedOrigins })) {
+      throw new Error(`Ollama target ${bareHost} resolved to a blocked origin (${address}:${targetPort}).`);
+    }
+  };
   if (ipClass !== 'domain') {
-    return { parsed, address: bareHost, family: bareHost.includes(':') ? 6 : 4, servername: bareHost, isHttps };
+    checkBlocked(bareHost);
+    return { parsed, address: bareHost, family: bareHost.includes(':') ? 6 : 4, servername: null, isHttps, port: targetPort };
   }
   if (isLoopback) {
-    return { parsed, address: '127.0.0.1', family: 4, servername: 'localhost', isHttps };
+    checkBlocked('127.0.0.1');
+    return { parsed, address: '127.0.0.1', family: 4, servername: 'localhost', isHttps, port: targetPort };
   }
   const records = await dnsLookup(bareHost, { all: true });
   const list = Array.isArray(records) ? records : [records];
@@ -82,14 +93,19 @@ async function resolvePinnedTarget(urlStr, { allowPrivateNetwork = false, blocke
   for (const rec of list) {
     const cls = classifyIpLiteral(rec.address);
     if (cls === 'blocked') throw new Error(`Blocked DNS target IP (${rec.address}) for Ollama host ${bareHost}.`);
-    if (cls === 'loopback') continue;
+    if (cls === 'loopback') {
+      checkBlocked(rec.address);
+      continue;
+    }
     if (cls === 'private') {
       if (!allowPrivateNetwork) throw new Error(`Resolved private IP (${rec.address}) requires allowPrivateNetwork.`);
+      checkBlocked(rec.address);
       continue;
     }
     if (!isHttps) throw new Error(`Plaintext http:// cannot target resolved public IP (${rec.address}).`);
+    checkBlocked(rec.address);
   }
-  return { parsed, address: list[0].address, family: list[0].family === 6 ? 6 : 4, servername: bareHost, isHttps };
+  return { parsed, address: list[0].address, family: list[0].family === 6 ? 6 : 4, servername: bareHost, isHttps, port: targetPort };
 }
 
 export async function ollamaHttpRequest(urlStr, {
@@ -105,7 +121,7 @@ export async function ollamaHttpRequest(urlStr, {
   const pinned = await resolvePinnedTarget(urlStr, { allowPrivateNetwork, blockedOrigins, dnsLookup });
   const payload = body !== null && body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : null;
   const transport = pinned.isHttps ? https : http;
-  const targetPort = pinned.parsed.port ? Number(pinned.parsed.port) : (pinned.isHttps ? 443 : 80);
+  const targetPort = pinned.port;
 
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new Error('Ollama request aborted.')); return; }
@@ -125,7 +141,7 @@ export async function ollamaHttpRequest(urlStr, {
       port: targetPort,
       path: pinned.parsed.pathname + pinned.parsed.search,
       method,
-      ...(pinned.isHttps ? { servername: pinned.servername, minVersion: 'TLSv1.2' } : {}),
+      ...(pinned.isHttps ? { ...(pinned.servername ? { servername: pinned.servername } : {}), minVersion: 'TLSv1.2' } : {}),
       headers: {
         Host: pinned.parsed.host,
         Accept: 'application/json',
@@ -141,11 +157,13 @@ export async function ollamaHttpRequest(urlStr, {
       const chunks = [];
       let bytes = 0;
       res.on('data', chunk => {
+        if (settled) return;
         bytes += chunk.length;
         if (bytes > maxBytes) { req.destroy(); done(new Error('Ollama response exceeded byte limit.')); return; }
         chunks.push(chunk);
       });
       res.on('end', () => {
+        if (settled) return;
         const text = Buffer.concat(chunks).toString('utf8');
         let json = null;
         try { json = text ? JSON.parse(text) : {}; } catch {}
@@ -163,13 +181,19 @@ export async function ollamaHttpRequest(urlStr, {
   });
 }
 
-async function ollamaStreamPull(urlStr, model, { timeoutMs = 15 * 60 * 1000, allowPrivateNetwork = false, blockedOrigins = [], onProgress } = {}) {
+async function ollamaStreamPull(urlStr, model, {
+  timeoutMs = 15 * 60 * 1000,
+  allowPrivateNetwork = false,
+  blockedOrigins = [],
+  dnsLookup,
+  onProgress,
+} = {}) {
   const cleanModel = assertValidOllamaModelTag(model);
   const pullUrl = `${urlStr.replace(/\/+$/, '')}/api/pull`;
-  const pinned = await resolvePinnedTarget(pullUrl, { allowPrivateNetwork, blockedOrigins });
+  const pinned = await resolvePinnedTarget(pullUrl, { allowPrivateNetwork, blockedOrigins, dnsLookup });
   const payload = Buffer.from(JSON.stringify({ model: cleanModel, stream: true }), 'utf8');
   const transport = pinned.isHttps ? https : http;
-  const targetPort = pinned.parsed.port ? Number(pinned.parsed.port) : (pinned.isHttps ? 443 : 80);
+  const targetPort = pinned.port;
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -187,7 +211,7 @@ async function ollamaStreamPull(urlStr, model, { timeoutMs = 15 * 60 * 1000, all
       port: targetPort,
       path: pinned.parsed.pathname,
       method: 'POST',
-      ...(pinned.isHttps ? { servername: pinned.servername, minVersion: 'TLSv1.2' } : {}),
+      ...(pinned.isHttps ? { ...(pinned.servername ? { servername: pinned.servername } : {}), minVersion: 'TLSv1.2' } : {}),
       headers: {
         Host: pinned.parsed.host,
         'Content-Type': 'application/json',
@@ -203,6 +227,7 @@ async function ollamaStreamPull(urlStr, model, { timeoutMs = 15 * 60 * 1000, all
       }
       const decoder = new StringDecoder('utf8');
       let buf = '';
+      let totalBytes = 0;
       let lastError = null;
       const processLine = line => {
         const trimmed = line.trim();
@@ -218,15 +243,38 @@ async function ollamaStreamPull(urlStr, model, { timeoutMs = 15 * 60 * 1000, all
         onProgress?.({ status: obj.status || 'pulling', percent, ...(lastError ? { error: lastError } : {}) });
       };
       res.on('data', chunk => {
+        if (settled) return;
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_PULL_TOTAL_BYTES) {
+          req.destroy();
+          done(new Error(`Ollama pull response exceeded ${MAX_PULL_TOTAL_BYTES} byte limit.`));
+          return;
+        }
         buf += decoder.write(chunk);
         let nl;
         while ((nl = buf.indexOf('\n')) >= 0) {
-          processLine(buf.slice(0, nl));
+          const line = buf.slice(0, nl);
+          if (Buffer.byteLength(line, 'utf8') > MAX_PULL_LINE_BYTES) {
+            req.destroy();
+            done(new Error(`Ollama pull line exceeded ${MAX_PULL_LINE_BYTES} byte limit.`));
+            return;
+          }
+          processLine(line);
           buf = buf.slice(nl + 1);
+        }
+        if (Buffer.byteLength(buf, 'utf8') > MAX_PULL_LINE_BYTES) {
+          req.destroy();
+          done(new Error(`Ollama pull line buffer exceeded ${MAX_PULL_LINE_BYTES} byte limit.`));
+          return;
         }
       });
       res.on('end', () => {
+        if (settled) return;
         buf += decoder.end();
+        if (Buffer.byteLength(buf, 'utf8') > MAX_PULL_LINE_BYTES) {
+          done(new Error(`Ollama pull line buffer exceeded ${MAX_PULL_LINE_BYTES} byte limit.`));
+          return;
+        }
         if (buf.trim()) processLine(buf);
         if (lastError) done(new Error(lastError));
         else done(null, { ok: true, model: cleanModel });
@@ -250,8 +298,9 @@ async function detectLocalOllamaBinary() {
   }
 }
 
-export function createOllamaController({ getBlockedOrigins = () => [] } = {}) {
+export function createOllamaController({ getBlockedOrigins = () => [], dnsLookup } = {}) {
   const pullJobs = new Map();
+  const pullPromises = new Map();
 
   async function status({ endpoint = DEFAULT_OLLAMA_ORIGIN, allowPrivateNetwork = false } = {}) {
     const origin = normalizeOllamaEndpoint(endpoint, { allowPrivateNetwork, blockedOrigins: getBlockedOrigins() });
@@ -267,9 +316,9 @@ export function createOllamaController({ getBlockedOrigins = () => [] } = {}) {
 
     try {
       const [verRes, tagsRes, psRes] = await Promise.all([
-        ollamaHttpRequest(`${origin}/api/version`, { timeoutMs: 2500, allowPrivateNetwork, blockedOrigins: getBlockedOrigins() }),
-        ollamaHttpRequest(`${origin}/api/tags`, { timeoutMs: 3000, allowPrivateNetwork, blockedOrigins: getBlockedOrigins() }),
-        ollamaHttpRequest(`${origin}/api/ps`, { timeoutMs: 2500, allowPrivateNetwork, blockedOrigins: getBlockedOrigins() }).catch(() => null),
+        ollamaHttpRequest(`${origin}/api/version`, { timeoutMs: 2500, allowPrivateNetwork, blockedOrigins: getBlockedOrigins(), dnsLookup }),
+        ollamaHttpRequest(`${origin}/api/tags`, { timeoutMs: 3000, allowPrivateNetwork, blockedOrigins: getBlockedOrigins(), dnsLookup }),
+        ollamaHttpRequest(`${origin}/api/ps`, { timeoutMs: 2500, allowPrivateNetwork, blockedOrigins: getBlockedOrigins(), dnsLookup }).catch(() => null),
       ]);
       if (tagsRes.status === 200) {
         reachable = true;
@@ -332,17 +381,22 @@ export function createOllamaController({ getBlockedOrigins = () => [] } = {}) {
     throw new Error('Ollama daemon did not become reachable within 8 seconds.');
   }
 
-  async function pull({ endpoint = DEFAULT_OLLAMA_ORIGIN, model, allowPrivateNetwork = false } = {}) {
+  async function pull({ endpoint = DEFAULT_OLLAMA_ORIGIN, model, allowPrivateNetwork = false, wait = false, onProgress = null } = {}) {
     const cleanModel = assertValidOllamaModelTag(model);
     const origin = normalizeOllamaEndpoint(endpoint, { allowPrivateNetwork, blockedOrigins: getBlockedOrigins() });
     const jobKey = `${origin}#${cleanModel}`;
     const existing = pullJobs.get(jobKey);
     if (existing && existing.status === 'pulling') {
+      if (wait && pullPromises.has(jobKey)) {
+        await pullPromises.get(jobKey);
+        if (existing.status === 'error') throw new Error(existing.error || 'Pull failed');
+      }
       return { ok: true, job: { ...existing } };
     }
     while (pullJobs.size >= MAX_PULL_JOBS) {
       const oldest = pullJobs.keys().next().value;
       pullJobs.delete(oldest);
+      pullPromises.delete(oldest);
     }
     const job = {
       model: cleanModel,
@@ -355,18 +409,28 @@ export function createOllamaController({ getBlockedOrigins = () => [] } = {}) {
     };
     pullJobs.set(jobKey, job);
 
-    void ollamaStreamPull(origin, cleanModel, {
+    const runPromise = ollamaStreamPull(origin, cleanModel, {
       allowPrivateNetwork,
       blockedOrigins: getBlockedOrigins(),
+      dnsLookup,
       onProgress(p) {
         job.stage = p.status || job.stage;
         if (p.percent !== null && p.percent !== undefined) job.percent = p.percent;
         if (p.error) job.error = p.error;
+        onProgress?.({ ...job });
       },
     }).then(
-      () => { job.status = 'done'; job.percent = 100; job.stage = 'success'; },
-      err => { job.status = 'error'; job.error = err?.message || 'Pull failed'; },
-    );
+      () => { job.status = 'done'; job.percent = 100; job.stage = 'success'; onProgress?.({ ...job }); },
+      err => { job.status = 'error'; job.error = err?.message || 'Pull failed'; onProgress?.({ ...job }); },
+    ).finally(() => {
+      if (pullPromises.get(jobKey) === runPromise) pullPromises.delete(jobKey);
+    });
+    pullPromises.set(jobKey, runPromise);
+
+    if (wait) {
+      await runPromise;
+      if (job.status === 'error') throw new Error(job.error || 'Pull failed');
+    }
 
     return { ok: true, job: { ...job } };
   }
@@ -380,6 +444,7 @@ export function createOllamaController({ getBlockedOrigins = () => [] } = {}) {
       timeoutMs: 15000,
       allowPrivateNetwork,
       blockedOrigins: getBlockedOrigins(),
+      dnsLookup,
       body: {
         model: cleanModel,
         stream: false,

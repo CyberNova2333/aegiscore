@@ -3,6 +3,7 @@
 import {
   PLUGIN_SECRETS_ADMIN_SERVICE,
   PLUGIN_SECRETS_SLOT,
+  validateModerationConfig,
 } from '@aegis-core/shared';
 import { createModerationDispatchPipeline } from './pipeline.mjs';
 import { createAegisHttpServer, DEFAULT_GATEWAY_PORT } from './http-server.mjs';
@@ -12,8 +13,8 @@ import { appendSanitizedAuditLog } from './host-safety.mjs';
 
 export { contract } from './contract.mjs';
 export { startAegisDaemon } from './daemon.mjs';
-export { createModerationDispatchPipeline, ContentBlockedError } from './pipeline.mjs';
-export { createAegisHttpServer, DEFAULT_GATEWAY_PORT } from './http-server.mjs';
+export { createModerationDispatchPipeline, ContentBlockedError, sanitizeRawStreamChunk } from './pipeline.mjs';
+export { createAegisHttpServer, DEFAULT_GATEWAY_PORT, resolvePinnedUpstream } from './http-server.mjs';
 export { createPluginSecretsStore } from './plugin-secrets.mjs';
 export { createInjectionAlertStore } from './injection-alerts.mjs';
 export { createAlertNotifier, buildSanitizedAlertEnvelope, formatAlertPayloadForTarget } from './alert-notifier.mjs';
@@ -25,6 +26,7 @@ export {
   readModerationConfigSync,
   writeModerationConfigSync,
   readFenceConfigSync,
+  readFenceConfigForConsoleSync,
   writeFenceConfigSync,
   readAlertConfigSync,
   writeAlertConfigSync,
@@ -84,7 +86,12 @@ export async function apply(ctx, config = {}) {
       port: config.port !== undefined ? config.port : DEFAULT_GATEWAY_PORT,
       dispatch,
       getModerationConfig: () => {
-        if (config.inlineModerationConfig) return config.inlineModerationConfig;
+        if (typeof config.getInlineModerationConfig === 'function') return config.getInlineModerationConfig();
+        if (config.inlineModerationConfig) {
+          return validateModerationConfig(config.inlineModerationConfig, {
+            blockedOrigins: config.getBlockedOrigins?.() || [],
+          });
+        }
         return readModerationConfigSync(config.stateDir, {
           blockedOrigins: config.getBlockedOrigins?.() || [],
           requirePrivateState: config.requirePrivateState !== false,

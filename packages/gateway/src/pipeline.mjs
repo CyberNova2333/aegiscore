@@ -7,6 +7,50 @@ import { sha256Hex } from './host-safety.mjs';
 export { ContentBlockedError };
 
 const MAX_RECENT_TELEMETRY = 40;
+const VERDICT_SEVERITY = Object.freeze({ allow: 0, escalate: 1, redact: 2, block: 3 });
+const STREAM_CONTROL_KEYS = new Set([
+  'blocked',
+  'heldBack',
+  'releaseChunks',
+  'verdict',
+  'redacted',
+  'chunk',
+  'code',
+  'rule',
+  'reason',
+  'result',
+]);
+
+export function sanitizeRawStreamChunk(raw, { strict = false } = {}) {
+  if (typeof raw === 'string') {
+    return { type: 'text', text: raw };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const clean = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (STREAM_CONTROL_KEYS.has(k) || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      clean[k] = v;
+    }
+    if (clean.type === undefined && typeof clean.text === 'string') {
+      clean.type = 'text';
+    }
+    return clean;
+  }
+  if (strict) {
+    throw Object.assign(new TypeError('Each stream chunk must be a string or a plain object.'), { status: 400 });
+  }
+  return { type: 'text', text: String(raw ?? '') };
+}
+
+function pickHigherSeverityVerdict(current, candidate) {
+  if (!candidate || typeof candidate !== 'object') return current || null;
+  if (!current || typeof current !== 'object') return candidate;
+  const curRank = VERDICT_SEVERITY[current.decision] ?? 0;
+  const nextRank = VERDICT_SEVERITY[candidate.decision] ?? 0;
+  if (nextRank > curRank) return candidate;
+  if (nextRank === curRank && nextRank > 0 && (candidate.ruleId || !current.ruleId)) return candidate;
+  return current;
+}
 
 export function createModerationDispatchPipeline({
   slots,
@@ -117,143 +161,189 @@ export function createModerationDispatchPipeline({
     channelId = 'default',
     conversation = null,
     signal = null,
+    skipAlerts = false,
   } = {}) {
     requireReady();
     telemetry.totalRequests += 1;
     const started = Date.now();
-    const alertContext = buildAlertContext(channelId, conversation);
-    const policy = await evaluatePolicyRules({ requestId, route, stage, model, signal });
-    if (policy.decision !== 'allow') {
-      telemetry.blocked += 1;
-      const verdict = {
-        protocolVersion: 2,
-        decision: 'block',
-        categories: ['policy.denied'],
-        ruleId: policy.rule || 'POLICY-DENIED',
-        reason: policy.reason,
-        score: 0.99,
-        requestId,
-        latencyMs: Date.now() - started,
-      };
-      pushTelemetry({ route, stage, decision: 'block', ruleId: verdict.ruleId, latencyMs: verdict.latencyMs });
-      emitAlertHit(alertContext, { requestId, route, rule: verdict.ruleId, action: 'block', stage, source: stage === 'input' ? 'input' : 'output' });
-      return { blocked: true, decision: 'block', verdict, telemetry: { engineUsed: 'policy-rule' } };
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener('abort', onAbort, { once: true });
     }
+    inflight.set(requestId, controller);
+    const alertContext = buildAlertContext(channelId, conversation);
 
-    const isInputOnly = stage === 'input';
-    const isOutputOnly = stage === 'output';
-    const invocation = Object.freeze({
-      requestId,
-      route,
-      model,
-      text: isOutputOnly ? '' : String(text || ''),
-      payload: isOutputOnly ? null : (payload ?? { text: String(text || '') }),
-      modalityPackets: isOutputOnly ? null : modalityPackets,
-      skipInput: isOutputOnly,
-      skipOutput: isInputOnly,
-      forceStage: stage,
-      alertContext,
-      signal,
-    });
-
-    const outcome = await slots.contentInspect.run(invocation, async current => {
-      if (current?.blocked === true) {
-        return {
-          blocked: true,
-          code: current.code || 'MODERATION_BLOCKED',
-          rule: current.rule || current.verdict?.ruleId || 'MODERATION-BLOCKED',
-          reason: current.reason || current.verdict?.reason || 'Blocked by moderation pipeline.',
-          verdict: current.verdict || {
-            protocolVersion: 2,
-            decision: 'block',
-            categories: ['moderation.blocked'],
-            ruleId: current.rule || 'MODERATION-BLOCKED',
-            reason: current.reason || 'Blocked by moderation pipeline.',
-            score: 0.95,
-            requestId,
-          },
-          telemetry: current.telemetry || { engineUsed: 'pipeline' },
-        };
-      }
-      if (isInputOnly) {
-        const verdict = current.inputVerdict || {
+    try {
+      const policy = await evaluatePolicyRules({ requestId, route, stage, model, signal: controller.signal });
+      if (policy.decision !== 'allow') {
+        telemetry.blocked += 1;
+        const verdict = {
           protocolVersion: 2,
-          decision: current.escalated ? 'escalate' : 'allow',
-          categories: [],
-          score: current.escalated ? 0.72 : 0.02,
+          decision: 'block',
+          categories: ['policy.denied'],
+          ruleId: policy.rule || 'POLICY-DENIED',
+          reason: policy.reason,
+          score: 0.99,
           requestId,
           latencyMs: Date.now() - started,
         };
-        return {
-          blocked: false,
-          escalated: Boolean(current.escalated || verdict.decision === 'escalate'),
-          verdict,
-          telemetry: current.inputTelemetry || { engineUsed: 'pipeline' },
-        };
+        pushTelemetry({ route, stage, decision: 'block', ruleId: verdict.ruleId, latencyMs: verdict.latencyMs });
+        if (!skipAlerts) {
+          emitAlertHit(alertContext, { requestId, route, rule: verdict.ruleId, action: 'block', stage, source: stage === 'input' ? 'input' : 'output' });
+        }
+        return { blocked: true, decision: 'block', verdict, telemetry: { engineUsed: 'policy-rule' } };
       }
-      return {
-        response: payload && typeof payload === 'object' ? payload : { text: String(text || '') },
-        escalated: Boolean(current.escalated),
-        inputVerdict: current.inputVerdict || null,
-      };
-    });
 
-    const verdict = outcome?.verdict || {
-      protocolVersion: 2,
-      decision: outcome?.blocked ? 'block' : (outcome?.redacted ? 'redact' : (outcome?.escalated ? 'escalate' : 'allow')),
-      categories: [],
-      score: outcome?.blocked ? 0.95 : 0.02,
-      ruleId: outcome?.rule || null,
-      reason: outcome?.reason || '',
-      requestId,
-      latencyMs: Date.now() - started,
-    };
-    const decision = outcome?.blocked
-      ? 'block'
-      : (outcome?.redacted ? 'redact' : verdict.decision);
-    if (decision === 'block') telemetry.blocked += 1;
-    else if (decision === 'redact') telemetry.redacted += 1;
-    else if (decision === 'escalate') telemetry.escalated += 1;
-    else telemetry.allowed += 1;
+      const isInputOnly = stage === 'input';
+      const isOutputOnly = stage === 'output';
+      const outputResponse = payload && typeof payload === 'object' ? payload : { text: String(text || '') };
+      const outputPackets = !isInputOnly
+        ? (() => {
+            const list = Array.isArray(modalityPackets) ? [...modalityPackets] : [];
+            const rawText = typeof text === 'string' ? text : '';
+            if (rawText) {
+              const responseText = typeof outputResponse?.text === 'string' ? outputResponse.text : null;
+              const alreadyInPackets = list.some(
+                p => p && typeof p === 'object' && p.modality === 'text' && (!p.refKind || p.refKind === 'inline') && p.inlineData === rawText,
+              );
+              if (!alreadyInPackets && (list.length > 0 || responseText !== rawText) && list.length < 64) {
+                list.unshift({ modality: 'text', refKind: 'inline', inlineData: rawText });
+              }
+            }
+            return list.length > 0 ? list : null;
+          })()
+        : null;
 
-    pushTelemetry({
-      route,
-      stage,
-      decision,
-      ruleId: verdict.ruleId || 'ALLOW',
-      latencyMs: Date.now() - started,
-    });
-    if (decision !== 'allow') {
-      emitAlertHit(alertContext, {
+      const invocation = Object.freeze({
         requestId,
         route,
-        rule: verdict.ruleId || 'MODERATION-HIT',
-        action: decision,
-        stage,
-        source: stage === 'input' ? 'input' : stage === 'combined' ? 'combined' : 'output',
+        model,
+        text: isOutputOnly ? '' : String(text || ''),
+        payload: isOutputOnly ? null : (payload ?? { text: String(text || '') }),
+        modalityPackets: isOutputOnly ? null : modalityPackets,
+        skipInput: isOutputOnly,
+        skipOutput: isInputOnly,
+        forceStage: stage,
+        alertContext,
+        signal: controller.signal,
       });
+
+      const outcome = await slots.contentInspect.run(invocation, async current => {
+        if (current?.blocked === true) {
+          return {
+            blocked: true,
+            code: current.code || 'MODERATION_BLOCKED',
+            rule: current.rule || current.verdict?.ruleId || 'MODERATION-BLOCKED',
+            reason: current.reason || current.verdict?.reason || 'Blocked by moderation pipeline.',
+            verdict: current.verdict || {
+              protocolVersion: 2,
+              decision: 'block',
+              categories: ['moderation.blocked'],
+              ruleId: current.rule || 'MODERATION-BLOCKED',
+              reason: current.reason || 'Blocked by moderation pipeline.',
+              score: 0.95,
+              requestId,
+            },
+            telemetry: current.telemetry || { engineUsed: 'pipeline' },
+          };
+        }
+        if (isInputOnly) {
+          const verdict = current.inputVerdict || {
+            protocolVersion: 2,
+            decision: current.escalated ? 'escalate' : 'allow',
+            categories: [],
+            score: current.escalated ? 0.72 : 0.02,
+            requestId,
+            latencyMs: Date.now() - started,
+          };
+          return {
+            blocked: false,
+            escalated: Boolean(current.escalated || verdict.decision === 'escalate'),
+            verdict,
+            telemetry: current.inputTelemetry || { engineUsed: 'pipeline' },
+          };
+        }
+        return {
+          response: outputResponse,
+          ...(outputPackets ? { modalityPackets: outputPackets } : {}),
+          escalated: Boolean(current.escalated),
+          inputVerdict: current.inputVerdict || null,
+        };
+      });
+
+      const mergedVerdict = pickHigherSeverityVerdict(outcome?.inputVerdict, outcome?.verdict);
+      const baseVerdict = mergedVerdict || {
+        protocolVersion: 2,
+        decision: outcome?.blocked ? 'block' : (outcome?.redacted ? 'redact' : (outcome?.escalated ? 'escalate' : 'allow')),
+        categories: [],
+        score: outcome?.blocked ? 0.95 : (outcome?.escalated ? 0.72 : 0.02),
+        ruleId: outcome?.rule || null,
+        reason: outcome?.reason || '',
+        requestId,
+        latencyMs: Date.now() - started,
+      };
+      const decision = outcome?.blocked
+        ? 'block'
+        : (outcome?.redacted
+            ? 'redact'
+            : (baseVerdict.decision === 'block' || baseVerdict.decision === 'redact'
+                ? baseVerdict.decision
+                : (outcome?.escalated || baseVerdict.decision === 'escalate' ? 'escalate' : 'allow')));
+      const verdict = decision !== baseVerdict.decision
+        ? { ...baseVerdict, decision }
+        : baseVerdict;
+      if (decision === 'block') telemetry.blocked += 1;
+      else if (decision === 'redact') telemetry.redacted += 1;
+      else if (decision === 'escalate') telemetry.escalated += 1;
+      else telemetry.allowed += 1;
+
+      pushTelemetry({
+        route,
+        stage,
+        decision,
+        ruleId: verdict.ruleId || 'ALLOW',
+        latencyMs: Date.now() - started,
+      });
+      if (decision !== 'allow' && !skipAlerts) {
+        emitAlertHit(alertContext, {
+          requestId,
+          route,
+          rule: verdict.ruleId || 'MODERATION-HIT',
+          action: decision,
+          stage,
+          source: stage === 'input' ? 'input' : stage === 'combined' ? 'combined' : 'output',
+        });
+      }
+
+      const redactedText = decision === 'redact'
+        ? (typeof outcome?.response?.text === 'string'
+          ? outcome.response.text
+          : (typeof verdict?.redactedPayload === 'string' ? verdict.redactedPayload : null))
+        : null;
+
+      return {
+        blocked: decision === 'block',
+        redacted: decision === 'redact',
+        escalated: decision === 'escalate',
+        decision,
+        ruleId: verdict.ruleId || null,
+        score: verdict.score ?? null,
+        categories: Array.isArray(verdict.categories) ? verdict.categories : [],
+        reason: verdict.reason || '',
+        ...(redactedText !== null ? { redactedText } : {}),
+        verdict,
+        response: outcome?.response ?? null,
+        telemetry: outcome?.telemetry || { engineUsed: 'pipeline' },
+      };
+    } catch (error) {
+      if (!controller.signal.aborted) controller.abort(error);
+      throw error;
+    } finally {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      inflight.delete(requestId);
     }
-
-    const redactedText = decision === 'redact'
-      ? (typeof outcome?.response?.text === 'string'
-        ? outcome.response.text
-        : (typeof verdict?.redactedPayload === 'string' ? verdict.redactedPayload : null))
-      : null;
-
-    return {
-      blocked: decision === 'block',
-      redacted: decision === 'redact',
-      escalated: decision === 'escalate',
-      decision,
-      ruleId: verdict.ruleId || null,
-      score: verdict.score ?? null,
-      categories: Array.isArray(verdict.categories) ? verdict.categories : [],
-      reason: verdict.reason || '',
-      ...(redactedText !== null ? { redactedText } : {}),
-      verdict,
-      response: outcome?.response ?? null,
-      telemetry: outcome?.telemetry || { engineUsed: 'pipeline' },
-    };
   }
 
   /**
@@ -271,6 +361,8 @@ export function createModerationDispatchPipeline({
     signal = null,
     escalateAction = 'block',
     streaming = false,
+    skipInput = false,
+    skipAlerts = false,
     onChunk = null,
     executeUpstream,
   } = {}) {
@@ -290,15 +382,16 @@ export function createModerationDispatchPipeline({
     const alertContext = buildAlertContext(channelId, conversation);
 
     try {
-      const policy = await evaluatePolicyRules({ requestId, route, stage: "input", model, signal: controller.signal });
-      if (policy.decision !== "allow") throw new ContentBlockedError(policy.reason || "Request blocked by policy rule.", { code: policy.code || "POLICY_DENIED", rule: policy.rule || null, stage: "input" });
+      const policy = await evaluatePolicyRules({ requestId, route, stage: skipInput ? 'stream' : 'input', model, signal: controller.signal });
+      if (policy.decision !== "allow") throw new ContentBlockedError(policy.reason || "Request blocked by policy rule.", { code: policy.code || "POLICY_DENIED", rule: policy.rule || null, stage: skipInput ? 'stream' : 'input' });
       const invocation = Object.freeze({
         requestId,
         route,
         model,
-        text: String(text || ''),
-        payload: payload ?? { text: String(text || '') },
-        modalityPackets,
+        text: skipInput ? '' : String(text || ''),
+        payload: skipInput ? null : (payload ?? { text: String(text || '') }),
+        modalityPackets: skipInput ? null : modalityPackets,
+        skipInput: Boolean(skipInput),
         alertContext,
         streaming: Boolean(streaming),
         signal: controller.signal,
@@ -344,9 +437,25 @@ export function createModerationDispatchPipeline({
           }
 
           let inSeq = 0;
+          let streamRedacted = false;
+          let lastStreamVerdict = null;
+          const trackStreamGate = (gateRes, emittedChunks) => {
+            if (gateRes?.redacted === true || gateRes?.verdict?.decision === 'redact') {
+              streamRedacted = true;
+            }
+            if (Array.isArray(emittedChunks) && emittedChunks.some(c => c && typeof c === 'object' && c.redacted === true)) {
+              streamRedacted = true;
+            }
+            if (gateRes?.verdict) {
+              lastStreamVerdict = pickHigherSeverityVerdict(lastStreamVerdict, gateRes.verdict);
+            }
+          };
+          trackStreamGate(startGate, null);
+
           const emitRawChunk = async rawChunk => {
             controller.signal.throwIfAborted();
             const seq = inSeq++;
+            const sanitizedChunk = sanitizeRawStreamChunk(rawChunk);
             const gated = await runStreamSlot({
               phase: 'stream_chunk',
               alertContext,
@@ -356,11 +465,11 @@ export function createModerationDispatchPipeline({
               model,
               seq,
               signal: controller.signal,
-            }, rawChunk && typeof rawChunk === 'object' ? { ...rawChunk } : { type: 'text', text: String(rawChunk ?? '') });
+            }, sanitizedChunk);
             if (gated?.blocked === true) {
               const blockErr = new ContentBlockedError(gated.reason || 'Stream output blocked by moderation policy.', {
                 code: gated.code || 'MODERATION_STREAM_BLOCKED',
-                rule: gated.rule || null,
+                rule: gated.rule || gated.verdict?.ruleId || null,
                 categories: gated.verdict?.categories || [],
                 score: gated.verdict?.score ?? null,
                 stage: 'stream_chunk',
@@ -370,12 +479,17 @@ export function createModerationDispatchPipeline({
             }
             controller.signal.throwIfAborted();
             if (Array.isArray(gated?.releaseChunks)) {
+              trackStreamGate(gated, gated.releaseChunks);
               for (const rel of gated.releaseChunks) await onChunk(rel);
               return;
             }
             if (gated?.heldBack !== true) {
-              await onChunk(gated?.chunk !== undefined ? gated.chunk : gated);
+              const emitted = gated?.chunk !== undefined ? gated.chunk : gated;
+              trackStreamGate(gated, [emitted]);
+              await onChunk(emitted);
+              return;
             }
+            trackStreamGate(gated, null);
           };
 
           const rawFinal = await executeUpstream({ signal: controller.signal, emit: emitRawChunk, escalated: Boolean(current?.escalated) });
@@ -392,20 +506,23 @@ export function createModerationDispatchPipeline({
           if (endGate?.blocked === true) {
             throw new ContentBlockedError(endGate.reason || 'Stream tail blocked by moderation policy.', {
               code: endGate.code || 'MODERATION_STREAM_BLOCKED',
-              rule: endGate.rule || null,
+              rule: endGate.rule || endGate.verdict?.ruleId || null,
               categories: endGate.verdict?.categories || [],
               score: endGate.verdict?.score ?? null,
               stage: 'stream_end',
             });
           }
+          trackStreamGate(endGate, endGate?.releaseChunks);
           if (Array.isArray(endGate?.releaseChunks)) {
             for (const rel of endGate.releaseChunks) await onChunk(rel);
           }
           return {
             streamHandled: true,
+            redacted: streamRedacted,
             response: endGate?.result !== undefined ? endGate.result : rawFinal,
-            verdict: endGate?.verdict || current.inputVerdict || null,
+            verdict: lastStreamVerdict || endGate?.verdict || current?.inputVerdict || null,
             escalated: Boolean(current?.escalated),
+            inputVerdict: current?.inputVerdict || null,
           };
         }
 
@@ -427,7 +544,11 @@ export function createModerationDispatchPipeline({
         });
       }
 
+      const mergedExchangeVerdict = pickHigherSeverityVerdict(outcome?.inputVerdict, outcome?.verdict);
       const decision = outcome?.redacted ? 'redact' : (outcome?.escalated ? 'escalate' : 'allow');
+      const finalExchangeVerdict = mergedExchangeVerdict && (VERDICT_SEVERITY[decision] ?? 0) > (VERDICT_SEVERITY[mergedExchangeVerdict.decision] ?? 0)
+        ? { ...mergedExchangeVerdict, decision }
+        : mergedExchangeVerdict;
       if (decision === 'redact') telemetry.redacted += 1;
       else if (decision === 'escalate') telemetry.escalated += 1;
       else telemetry.allowed += 1;
@@ -436,14 +557,14 @@ export function createModerationDispatchPipeline({
         route,
         stage: streaming ? 'stream' : 'combined',
         decision,
-        ruleId: outcome?.verdict?.ruleId || 'ALLOW',
+        ruleId: finalExchangeVerdict?.ruleId || 'ALLOW',
         latencyMs: Date.now() - started,
       });
-      if (decision !== 'allow') {
+      if (decision !== 'allow' && !skipAlerts) {
         emitAlertHit(alertContext, {
           requestId,
           route,
-          rule: outcome?.verdict?.ruleId || 'MODERATION-HIT',
+          rule: finalExchangeVerdict?.ruleId || 'MODERATION-HIT',
           action: decision,
           stage: streaming ? 'stream' : 'output',
           source: streaming ? 'output' : 'combined',
@@ -454,7 +575,7 @@ export function createModerationDispatchPipeline({
         response: outcome?.response,
         redacted: Boolean(outcome?.redacted),
         escalated: Boolean(outcome?.escalated),
-        verdict: outcome?.verdict || outcome?.inputVerdict || null,
+        verdict: finalExchangeVerdict || null,
       };
     } catch (error) {
       if (!controller.signal.aborted) controller.abort(error);
@@ -467,14 +588,16 @@ export function createModerationDispatchPipeline({
           ruleId: error.rule || error.code,
           latencyMs: Date.now() - started,
         });
-        emitAlertHit(alertContext, {
-          requestId,
-          route,
-          rule: error.rule || error.code || 'MODERATION-BLOCKED',
-          action: 'block',
-          stage: error.stage || 'input',
-          source: error.stage === 'input' ? 'input' : 'output',
-        });
+        if (!skipAlerts) {
+          emitAlertHit(alertContext, {
+            requestId,
+            route,
+            rule: error.rule || error.code || 'MODERATION-BLOCKED',
+            action: 'block',
+            stage: error.stage || 'input',
+            source: error.stage === 'input' ? 'input' : 'output',
+          });
+        }
       }
       throw error;
     } finally {
@@ -494,6 +617,7 @@ export function createModerationDispatchPipeline({
     channelId = 'default',
     conversation = null,
     signal = null,
+    skipAlerts = false,
   } = {}) {
     const released = [];
     try {
@@ -506,15 +630,24 @@ export function createModerationDispatchPipeline({
         conversation,
         signal,
         streaming: true,
+        skipInput: true,
+        skipAlerts,
         onChunk: async chunk => { released.push(chunk); },
         executeUpstream: async ({ emit }) => {
           for (const item of chunks) {
-            await emit(typeof item === 'string' ? { type: 'text', text: item } : item);
+            await emit(sanitizeRawStreamChunk(item));
           }
           return { completed: true };
         },
       });
-      return { blocked: false, decision: released.some(c => c?.redacted) ? 'redact' : 'allow', releaseChunks: released, verdict: res.verdict };
+      const wasRedacted = Boolean(res.redacted || released.some(c => c?.redacted));
+      return {
+        blocked: false,
+        redacted: wasRedacted,
+        decision: wasRedacted ? 'redact' : 'allow',
+        releaseChunks: released,
+        verdict: res.verdict,
+      };
     } catch (error) {
       if (error instanceof ContentBlockedError) {
         return {

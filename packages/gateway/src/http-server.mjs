@@ -8,14 +8,23 @@ import http from 'node:http';
 import https from 'node:https';
 import { StringDecoder } from 'node:string_decoder';
 import { once } from 'node:events';
-import { normalizeTextChatRequest, normalizeTextChatResponse, normalizeTextStreamDelta } from './proxy-contract.mjs';
+import {
+  normalizeModelsListResponse,
+  normalizeTextChatRequest,
+  normalizeTextChatResponse,
+  normalizeTextStreamDelta,
+} from './proxy-contract.mjs';
+import { sanitizeRawStreamChunk } from './pipeline.mjs';
 import {
   ContentBlockedError,
   assertSafeTargetUrl,
   classifyIpLiteral,
   extractConversationFromHeaders,
   extractOpenAiModalityPackets,
+  isBlockedResolvedTarget,
+  isLoopbackHost,
   normalizeConversationContext,
+  normalizeModalityPackets,
 } from '@aegis-core/shared';
 
 export const DEFAULT_GATEWAY_PORT = 18800;
@@ -31,7 +40,7 @@ function timingSafeEqualText(a, b) {
 }
 
 function sendJson(res, status, data, extraHeaders = {}) {
-  if (res.writableEnded) return;
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
   const raw = Buffer.from(JSON.stringify(data), 'utf8');
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -81,19 +90,30 @@ async function readJsonBody(req, { maxBytes = MAX_REQUEST_BYTES, timeoutMs = 150
   }
 }
 
-async function resolvePinnedUpstream(targetUrl, { allowLoopbackHttp, allowPrivateNetwork, blockedOrigins }) {
+export async function resolvePinnedUpstream(targetUrl, { allowLoopbackHttp, allowPrivateNetwork, blockedOrigins, dnsLookup = dns.promises.lookup }) {
   const { parsed, bareHost, ipClass, isLoopback, isHttps } = assertSafeTargetUrl(targetUrl, {
     allowLoopbackHttp,
     allowPrivateNetwork,
     blockedOrigins,
   });
+  const targetPort = parsed.port ? Number(parsed.port) : (isHttps ? 443 : 80);
+  const checkBlocked = address => {
+    if (isBlockedResolvedTarget({ protocol: parsed.protocol, address, port: targetPort, blockedOrigins })) {
+      throw Object.assign(new Error('Target origin is in the blockedOrigins exclusion list.'), {
+        code: 'UNSAFE_TARGET_URL',
+        status: 502,
+      });
+    }
+  };
   if (ipClass !== 'domain') {
-    return { parsed, address: bareHost, family: bareHost.includes(':') ? 6 : 4, servername: bareHost, isHttps };
+    checkBlocked(bareHost);
+    return { parsed, address: bareHost, family: bareHost.includes(':') ? 6 : 4, servername: null, isHttps, port: targetPort };
   }
   if (isLoopback) {
-    return { parsed, address: '127.0.0.1', family: 4, servername: 'localhost', isHttps };
+    checkBlocked('127.0.0.1');
+    return { parsed, address: '127.0.0.1', family: 4, servername: 'localhost', isHttps, port: targetPort };
   }
-  const records = await dns.promises.lookup(bareHost, { all: true });
+  const records = await dnsLookup(bareHost, { all: true });
   const list = Array.isArray(records) ? records : [records];
   if (!list.length) throw new Error(`DNS resolution returned no addresses for upstream ${bareHost}.`);
   for (const rec of list) {
@@ -102,8 +122,9 @@ async function resolvePinnedUpstream(targetUrl, { allowLoopbackHttp, allowPrivat
     if (cls === 'loopback' && !allowLoopbackHttp && !allowPrivateNetwork) throw new Error('Upstream resolved to loopback.');
     if (cls === 'private' && !allowPrivateNetwork) throw new Error('Upstream resolved to private network IP.');
     if (!isHttps && cls === 'public') throw new Error('Plaintext http:// cannot target public upstream IP.');
+    checkBlocked(rec.address);
   }
-  return { parsed, address: list[0].address, family: list[0].family === 6 ? 6 : 4, servername: bareHost, isHttps };
+  return { parsed, address: list[0].address, family: list[0].family === 6 ? 6 : 4, servername: bareHost, isHttps, port: targetPort };
 }
 
 function buildUpstreamUrl(baseUrl, pathSuffix) {
@@ -119,7 +140,7 @@ async function forwardUpstreamJson(urlStr, { method = 'POST', body, headers = {}
   const pinned = await resolvePinnedUpstream(urlStr, proxyOpts);
   const payloadBuf = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : null;
   const transport = pinned.isHttps ? https : http;
-  const targetPort = pinned.parsed.port ? Number(pinned.parsed.port) : (pinned.isHttps ? 443 : 80);
+  const targetPort = pinned.port;
 
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new Error('Upstream request aborted.')); return; }
@@ -139,7 +160,7 @@ async function forwardUpstreamJson(urlStr, { method = 'POST', body, headers = {}
       port: targetPort,
       path: pinned.parsed.pathname + pinned.parsed.search,
       method,
-      ...(pinned.isHttps ? { servername: pinned.servername, minVersion: 'TLSv1.2' } : {}),
+      ...(pinned.isHttps ? { ...(pinned.servername ? { servername: pinned.servername } : {}), minVersion: 'TLSv1.2' } : {}),
       headers: {
         Host: pinned.parsed.host,
         Accept: 'application/json',
@@ -182,7 +203,7 @@ async function forwardUpstreamSse(urlStr, { body, headers = {}, timeoutMs = 1200
   const pinned = await resolvePinnedUpstream(urlStr, proxyOpts);
   const payloadBuf = Buffer.from(JSON.stringify(body), 'utf8');
   const transport = pinned.isHttps ? https : http;
-  const targetPort = pinned.parsed.port ? Number(pinned.parsed.port) : (pinned.isHttps ? 443 : 80);
+  const targetPort = pinned.port;
 
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new Error('Upstream stream aborted.')); return; }
@@ -213,7 +234,7 @@ async function forwardUpstreamSse(urlStr, { body, headers = {}, timeoutMs = 1200
       port: targetPort,
       path: pinned.parsed.pathname + pinned.parsed.search,
       method: 'POST',
-      ...(pinned.isHttps ? { servername: pinned.servername, minVersion: 'TLSv1.2' } : {}),
+      ...(pinned.isHttps ? { ...(pinned.servername ? { servername: pinned.servername } : {}), minVersion: 'TLSv1.2' } : {}),
       headers: {
         Host: pinned.parsed.host,
         Accept: 'text/event-stream, application/json',
@@ -353,12 +374,13 @@ export async function createAegisHttpServer({
   let boundPort = port;
   let activeRequests = 0;
   if (!Number.isInteger(maxInFlightRequests) || maxInFlightRequests < 1 || maxInFlightRequests > 1024) throw new RangeError("Invalid maximum concurrent requests.");
-  if (allowUnauthenticatedLoopback && !["127.0.0.1", "::1"].includes(host)) throw new Error("Unauthenticated preview is restricted to loopback.");
+  if (allowUnauthenticatedLoopback && !isLoopbackHost(host)) throw new Error("Unauthenticated preview is restricted to loopback.");
 
   function authorizeApiKey(req, admin = false) {
     const requiredKey = admin ? getGatewayAdminApiKey() : getGatewayApiKey();
     if (admin && requiredKey && timingSafeEqualText(requiredKey, getGatewayApiKey())) return false;
-    if (!requiredKey) return allowUnauthenticatedLoopback && ["127.0.0.1", "::1"].includes(req.socket.remoteAddress) && (!admin || !getGatewayApiKey());
+    const remote = String(req.socket.remoteAddress || '').replace(/^::ffff:/i, '');
+    if (!requiredKey) return allowUnauthenticatedLoopback && isLoopbackHost(remote) && (!admin || !getGatewayApiKey());
     const authHeader = String(req.headers.authorization || '');
     const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
     const altKey = String(req.headers['x-aegis-api-key'] || '').trim();
@@ -414,19 +436,62 @@ export async function createAegisHttpServer({
         const stage = ['input', 'output', 'combined'].includes(body.stage) ? body.stage : 'input';
         if (body.route !== undefined && body.route !== pathname) return sendJson(res, 400, { error: 'Client route does not match the request endpoint.' });
         const route = pathname;
-        const extracted = body.messages
-          ? extractOpenAiModalityPackets(body.messages)
-          : {
-              text: typeof body.text === 'string' ? body.text : '',
-              packets: Array.isArray(body.modalityPackets) ? body.modalityPackets : null,
-            };
+        let extracted;
+        if (body.messages) {
+          extracted = extractOpenAiModalityPackets(body.messages);
+        } else {
+          const baseText = typeof body.text === 'string' ? body.text : '';
+          const rawPackets = body.modalityPackets !== undefined && body.modalityPackets !== null
+            ? body.modalityPackets
+            : null;
+          if (rawPackets !== null && !Array.isArray(rawPackets)) {
+            return sendJson(res, 400, { error: 'modalityPackets must be an array of at most 64 items.' });
+          }
+          let normalizedPackets = null;
+          if (rawPackets !== null) {
+            try {
+              normalizedPackets = [...normalizeModalityPackets(rawPackets)];
+            } catch (err) {
+              return sendJson(res, 400, { error: err?.message || 'Invalid modalityPackets payload.' });
+            }
+          }
+          const textParts = [];
+          if (baseText) textParts.push(baseText);
+          if (normalizedPackets) {
+            for (const pkt of normalizedPackets) {
+              if (pkt.modality === 'text' && pkt.refKind === 'inline' && typeof pkt.inlineData === 'string' && pkt.inlineData) {
+                textParts.push(pkt.inlineData);
+              }
+            }
+          }
+          let mergedPackets = normalizedPackets;
+          if (normalizedPackets && baseText) {
+            const hasBase = normalizedPackets.some(
+              p => p.modality === 'text' && (!p.refKind || p.refKind === 'inline') && p.inlineData === baseText,
+            );
+            if (!hasBase) {
+              if (normalizedPackets.length >= 64) {
+                return sendJson(res, 400, { error: 'modalityPackets exceeds maximum 64 items when combined with text.' });
+              }
+              mergedPackets = [{ modality: 'text', refKind: 'inline', inlineData: baseText }, ...normalizedPackets];
+            }
+          }
+          extracted = {
+            text: textParts.join('\n'),
+            packets: mergedPackets,
+          };
+        }
+        const rawPayload = body.payload !== undefined ? body.payload : null;
+        if (extracted.text && extracted.packets === null && rawPayload && typeof rawPayload === 'object' && rawPayload.text !== extracted.text) {
+          extracted.packets = [{ modality: 'text', refKind: 'inline', inlineData: extracted.text }];
+        }
         const result = await dispatch.inspect({
           stage,
           route,
           model: typeof body.model === 'string' ? body.model : null,
           requestId,
           text: extracted.text,
-          payload: body.payload ?? { text: extracted.text },
+          payload: rawPayload ?? { text: extracted.text },
           modalityPackets: extracted.packets,
           channelId: typeof body.channelId === 'string' && body.channelId.trim() ? body.channelId.trim() : channelId,
           conversation: normalizeConversationContext(body.conversation) || conversation,
@@ -445,12 +510,21 @@ export async function createAegisHttpServer({
         if (!Array.isArray(body.chunks)) {
           return sendJson(res, 400, { error: 'chunks array is required for /v1/inspect/stream.' });
         }
+        if (body.chunks.length > MAX_STREAM_FRAMES) {
+          return sendJson(res, 400, { error: `chunks length exceeds maximum allowed frames (${MAX_STREAM_FRAMES}).` });
+        }
         if (body.route !== undefined && body.route !== pathname) return sendJson(res, 400, { error: 'Client route does not match the request endpoint.' });
+        let sanitizedChunks;
+        try {
+          sanitizedChunks = body.chunks.map(item => sanitizeRawStreamChunk(item, { strict: true }));
+        } catch (err) {
+          return sendJson(res, 400, { error: err?.message || 'Invalid stream chunk entry.' });
+        }
         const out = await dispatch.inspectStream({
           route: pathname,
           model: typeof body.model === 'string' ? body.model : null,
           requestId,
-          chunks: body.chunks,
+          chunks: sanitizedChunks,
           channelId: typeof body.channelId === 'string' && body.channelId.trim() ? body.channelId.trim() : channelId,
           conversation: normalizeConversationContext(body.conversation) || conversation,
           signal: reqAbort.signal,
@@ -491,17 +565,26 @@ export async function createAegisHttpServer({
         const storedKey = getUpstreamApiKey();
         if (storedKey) headers.Authorization = `Bearer ${storedKey}`;
 
-        const upstreamRes = await forwardUpstreamJson(upstreamUrl, {
-          method: 'GET',
-          headers,
-          timeoutMs: proxyCfg.timeoutMs || 15000,
-          proxyOpts: {
-            allowLoopbackHttp: proxyCfg.allowLoopbackHttp === true,
-            allowPrivateNetwork: proxyCfg.allowPrivateNetwork === true,
-            blockedOrigins: getBlockedOrigins(),
-          },
-        });
-        return sendJson(res, upstreamRes.status, upstreamRes.data || { object: 'list', data: [] });
+        try {
+          const upstreamRes = await forwardUpstreamJson(upstreamUrl, {
+            method: 'GET',
+            headers,
+            timeoutMs: proxyCfg.timeoutMs || 15000,
+            signal: reqAbort.signal,
+            proxyOpts: {
+              allowLoopbackHttp: proxyCfg.allowLoopbackHttp === true,
+              allowPrivateNetwork: proxyCfg.allowPrivateNetwork === true,
+              blockedOrigins: getBlockedOrigins(),
+            },
+          });
+          if (upstreamRes.status < 200 || upstreamRes.status >= 300) {
+            return sendJson(res, 502, { error: { message: 'Upstream models request failed.', type: 'upstream_error' } });
+          }
+          return sendJson(res, 200, normalizeModelsListResponse(upstreamRes.data));
+        } catch (err) {
+          const status = err?.status === 503 ? 503 : 502;
+          return sendJson(res, status, { error: { message: 'Upstream models request failed.', type: 'upstream_error' } });
+        }
       }
 
       if (req.method === 'POST' && pathname === '/v1/chat/completions') {
@@ -548,18 +631,29 @@ export async function createAegisHttpServer({
               streaming: false,
               signal: reqAbort.signal,
               executeUpstream: async ({ signal }) => {
-                const up = await forwardUpstreamJson(upstreamUrl, {
-                  method: 'POST',
-                  body,
-                  headers: upstreamHeaders,
-                  timeoutMs: proxyCfg.timeoutMs || 60000,
-                  signal,
-                  proxyOpts,
-                });
-                if (up.status < 200 || up.status >= 300) {
-                  throw Object.assign(new Error('Upstream model request failed.'), { status: 502 });
+                try {
+                  const up = await forwardUpstreamJson(upstreamUrl, {
+                    method: 'POST',
+                    body,
+                    headers: upstreamHeaders,
+                    timeoutMs: proxyCfg.timeoutMs || 60000,
+                    signal,
+                    proxyOpts,
+                  });
+                  if (up.status < 200 || up.status >= 300) {
+                    throw Object.assign(new Error('Upstream model request failed.'), { status: 502 });
+                  }
+                  return normalizeTextChatResponse(up.data, { requestId, model: body.model });
+                } catch (upErr) {
+                  if (upErr instanceof ContentBlockedError) throw upErr;
+                  if (!Number.isInteger(upErr?.status)) {
+                    throw Object.assign(new Error(upErr?.message || 'Upstream model request failed.'), {
+                      status: 502,
+                      code: upErr?.code || 'UPSTREAM_ERROR',
+                    });
+                  }
+                  throw upErr;
                 }
-                return normalizeTextChatResponse(up.data, { requestId, model: body.model });
               },
             });
             return sendJson(res, 200, guarded.response, {
@@ -573,8 +667,14 @@ export async function createAegisHttpServer({
                 'X-Aegis-Action': 'block',
               });
             }
-            if (Number.isInteger(err?.status)) {
+            if (err?.status === 503) {
+              return sendJson(res, 503, { error: { message: err?.message || 'Moderation service is not ready.', type: 'service_unavailable' } });
+            }
+            if (err?.status === 502 || err?.code === 'UNSAFE_TARGET_URL') {
               return sendJson(res, 502, { error: { message: 'Upstream model request failed.', type: 'upstream_error' } });
+            }
+            if (Number.isInteger(err?.status)) {
+              return sendJson(res, err.status, { error: { message: err?.message || 'Upstream model request failed.', type: 'upstream_error' } });
             }
             throw err;
           }
@@ -582,6 +682,7 @@ export async function createAegisHttpServer({
 
         // Transparent SSE Streaming Reverse Proxy with Holdback & Mid-Stream Abort
         let headersSent = false;
+        let streamEscalated = false;
         const lastStreamMeta = { id: `chatcmpl-${requestId}`, model: body.model, created: Math.floor(Date.now() / 1000) };
         let finishReason = 'stop';
         const ensureSseHeaders = () => {
@@ -592,6 +693,7 @@ export async function createAegisHttpServer({
             'Cache-Control': 'no-store',
             Connection: 'keep-alive',
             'X-Aegis-Request-Id': requestId,
+            ...(streamEscalated ? { 'X-Aegis-Action': 'escalate-allow' } : {}),
           });
         };
         const writeSseChunk = async (content, finishReason = null) => {
@@ -629,7 +731,8 @@ export async function createAegisHttpServer({
               const txt = typeof rel === 'string' ? rel : (typeof rel?.text === 'string' ? rel.text : '');
               if (txt) await writeSseChunk(txt, null);
             },
-            executeUpstream: async ({ signal, emit }) => {
+            executeUpstream: async ({ signal, emit, escalated }) => {
+              streamEscalated = Boolean(escalated);
               const completed = await forwardUpstreamSse(upstreamUrl, {
                 body,
                 headers: upstreamHeaders,
@@ -646,8 +749,10 @@ export async function createAegisHttpServer({
           });
           ensureSseHeaders();
           await writeSseChunk(null, finishReason);
-          res.write('data: [DONE]\n\n');
-          res.end();
+          if (!res.destroyed && !res.writableEnded) {
+            res.write('data: [DONE]\n\n');
+            res.end();
+          }
           return;
         } catch (err) {
           if (err instanceof ContentBlockedError) {
@@ -670,14 +775,20 @@ export async function createAegisHttpServer({
                 reason: 'Blocked by content moderation policy.',
               },
             };
-            res.write(`data: ${JSON.stringify(stopFrame)}\n\n`);
-            res.write('data: [DONE]\n\n');
-            res.end();
+            if (!res.destroyed && !res.writableEnded) {
+              res.write(`data: ${JSON.stringify(stopFrame)}\n\n`);
+              res.write('data: [DONE]\n\n');
+              res.end();
+            }
             return;
           }
           if (!headersSent) {
-            return sendJson(res, Number.isInteger(err?.status) ? err.status : 502, {
-              error: { message: 'Upstream streaming error.', type: 'upstream_error' },
+            const status = err?.status === 503 ? 503 : (Number.isInteger(err?.status) ? err.status : 502);
+            return sendJson(res, status, {
+              error: {
+                message: status === 503 ? (err?.message || 'Moderation service is not ready.') : 'Upstream streaming error.',
+                type: status === 503 ? 'service_unavailable' : 'upstream_error',
+              },
             });
           }
           // A transport or inspection failure is not successful stream completion.
@@ -688,9 +799,11 @@ export async function createAegisHttpServer({
 
       return sendJson(res, 404, { error: { message: `Route not found: ${pathname}`, type: 'not_found' } });
     } catch (err) {
-      if (!res.writableEnded && !res.destroyed) {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
         const status = Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599 ? err.status : 500;
         sendJson(res, status, { error: { message: status < 500 ? (err?.message || 'Invalid request.') : 'Internal gateway error.', type: 'gateway_error' } });
+      } else if (!res.destroyed) {
+        try { res.destroy(); } catch {}
       }
     } finally {
       if (admitted) activeRequests -= 1;
@@ -714,6 +827,9 @@ export async function createAegisHttpServer({
     host,
     port: boundPort,
     url,
-    close: () => new Promise(resolve => server.close(resolve)),
+    close: () => new Promise(resolve => {
+      server.closeIdleConnections?.();
+      server.close(resolve);
+    }),
   });
 }

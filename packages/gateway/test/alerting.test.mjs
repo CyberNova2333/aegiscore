@@ -6,6 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import {
   ALERT_SECRET_UNIT_ID,
   PLUGIN_SECRETS_ADMIN_SERVICE,
@@ -344,5 +345,130 @@ test('startAegisDaemon automatically sends signed webhook alerts for targeted co
     await daemon.stop();
     await webhook.close();
     fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('alert store re-alerts after cooldown on sustained attacks below prior peak and degrades readOnly legacy DBs', () => {
+  const stateDir = makeTempStateDir('aegis-core-realert-');
+  let fakeNow = 1_760_000_000_000;
+  const fired = [];
+  const alertCfg = validateAlertConfig({
+    enabled: true,
+    triggerOnDecisions: ['block'],
+    globalRule: { enabled: true, threshold: 3, windowSeconds: 60, cooldownSeconds: 30, severity: 'high' },
+    defaultChannelRule: { enabled: false, threshold: 99, windowSeconds: 60, cooldownSeconds: 30 },
+    defaultConversationRule: { enabled: false, threshold: 99, windowSeconds: 60, cooldownSeconds: 30 },
+  });
+  const store = createInjectionAlertStore({
+    stateDir,
+    requirePrivateState: true,
+    now: () => fakeNow,
+    onAlertTriggered: alert => fired.push(alert),
+  });
+  try {
+    // Burst of 6 hits at t=0..5s: triggers at hit 3, then hits 4..6 arrive during cooldown
+    for (let i = 1; i <= 6; i++) {
+      store.record({ channelId: 'c1', requestId: `b-${i}`, route: '/v1/inspect', rule: 'INJ', action: 'block', stage: 'input' }, alertCfg);
+      fakeNow += 1000;
+    }
+    assert.equal(fired.length, 1);
+
+    // At t=35s (past 30s cooldown): 3 more hits -> re-alert fires with peak count 9
+    fakeNow += 30_000;
+    for (let i = 7; i <= 9; i++) {
+      store.record({ channelId: 'c1', requestId: `b-${i}`, route: '/v1/inspect', rule: 'INJ', action: 'block', stage: 'input' }, alertCfg);
+      fakeNow += 1000;
+    }
+    assert.equal(fired.length, 2);
+    assert.equal(fired[1].hitCount, 7);
+
+    // Advance so initial 6 hits expire from 60s window, while alert stays active from t=35..38s hits.
+    // Sustained attack arrives at t=72s (past cooldown from t=35s): window count is 4 (>=3, < prior peak 7).
+    fakeNow += 34_000;
+    store.record({ channelId: 'c1', requestId: 'sustained-1', route: '/v1/inspect', rule: 'INJ', action: 'block', stage: 'input' }, alertCfg);
+    assert.equal(fired.length, 3, 'Sustained attack below prior peak must still re-alert after cooldown');
+    assert.equal(fired[2].isReAlert, true);
+  } finally {
+    store.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+
+  // Legacy readOnly SQLite DB missing alert_deliveries table degrades cleanly to []
+  const legacyDir = makeTempStateDir('aegis-core-legacy-db-');
+  const legacyDbFile = path.join(legacyDir, 'injection-alerts.sqlite');
+  const rawDb = new DatabaseSync(legacyDbFile);
+  rawDb.exec('CREATE TABLE hits (channel TEXT, conversation TEXT, request TEXT, firstAt INTEGER, sources INTEGER, source TEXT, route TEXT, rule TEXT, action TEXT, stage TEXT);');
+  rawDb.exec('CREATE TABLE alerts (id INTEGER PRIMARY KEY AUTOINCREMENT, scopeKey TEXT, threshold INTEGER, openedAt INTEGER, updatedAt INTEGER, activeUntil INTEGER, details TEXT);');
+  rawDb.close();
+  if (process.platform !== 'win32') fs.chmodSync(legacyDbFile, 0o600);
+
+  const roStore = createInjectionAlertStore({ stateDir: legacyDir, readOnly: true, requirePrivateState: true });
+  try {
+    assert.deepEqual(roStore.listDeliveries({ limit: 10 }), []);
+  } finally {
+    roStore.close();
+    fs.rmSync(legacyDir, { recursive: true, force: true });
+  }
+});
+
+test('alert notifier blocks loopback aliases in blockedOrigins, destroys oversized responses, and redacts URL tokens', async () => {
+  const bigServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('A'.repeat(128 * 1024));
+  });
+  await new Promise(resolve => bigServer.listen(0, '127.0.0.1', resolve));
+  const { port } = bigServer.address();
+
+  try {
+    // 1. Oversized response (> 64 KiB) is destroyed and marked failed
+    const oversizedNotifier = createAlertNotifier({
+      getAlertConfig: () => validateAlertConfig({
+        targets: [{
+          id: 'big',
+          kind: 'dingtalk',
+          url: `http://127.0.0.1:${port}/robot/send?access_token=ding_secret_tok&sign=sig_xyz`,
+          allowLoopbackHttp: true,
+        }],
+      }),
+    });
+    const bigRes = await oversizedNotifier.sendTestAlert({ targetId: 'big' });
+    assert.equal(bigRes.ok, false);
+    assert.equal(bigRes.status, 'failed');
+    assert.match(bigRes.error, /exceeded/i);
+    assert.ok(!bigRes.error.includes('ding_secret_tok'));
+
+    // 2. http://localhost:<port> and DNS-rebound domain resolving to 127.0.0.1 are both blocked against blockedOrigins
+    const blockedNotifier = createAlertNotifier({
+      getBlockedOrigins: () => [`http://127.0.0.1:${port}`],
+      dnsLookup: async () => [{ address: '::ffff:127.0.0.1', family: 6 }],
+      getAlertConfig: () => validateAlertConfig({
+        targets: [
+          {
+            id: 'self-loop',
+            kind: 'webhook',
+            url: `http://localhost:${port}/hook?key=wecom_secret_key`,
+            allowLoopbackHttp: true,
+          },
+          {
+            id: 'dns-rebind',
+            kind: 'webhook',
+            url: `http://rebind.internal:${port}/hook?secret=rebind_sec`,
+            allowLoopbackHttp: true,
+            allowPrivateNetwork: true,
+          },
+        ],
+      }),
+    });
+    const blockedRes = await blockedNotifier.sendTestAlert({ targetId: 'self-loop' });
+    assert.equal(blockedRes.ok, false);
+    assert.match(blockedRes.error, /blockedOrigins|blocked origin/i);
+    assert.ok(!blockedRes.error.includes('wecom_secret_key'));
+
+    const rebindRes = await blockedNotifier.sendTestAlert({ targetId: 'dns-rebind' });
+    assert.equal(rebindRes.ok, false);
+    assert.match(rebindRes.error, /blocked origin/i);
+    assert.ok(!rebindRes.error.includes('rebind_sec'));
+  } finally {
+    await new Promise(resolve => bigServer.close(resolve));
   }
 });

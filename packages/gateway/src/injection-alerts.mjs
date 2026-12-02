@@ -334,7 +334,7 @@ export function createInjectionAlertStore({
     }
   }
 
-  function updateRule(rule, { channelRef, conversationRef, time }) {
+  function updateRule(rule, { channelRef, conversationRef, time, isNewHit = false }) {
     const windowMs = Math.max(10_000, rule.windowSeconds * 1000);
     const cooldownMs = Math.max(0, rule.cooldownSeconds * 1000);
     const where = ' WHERE firstAt > ?' + (rule.filterColumn ? ` AND ${rule.filterColumn} = ?` : '');
@@ -371,9 +371,21 @@ export function createInjectionAlertStore({
     const prevNotifiedCount = isExistingActive ? (lastDetails?.lastNotifiedCount ?? 0) : 0;
     const prevNotifyCount = isExistingActive ? (lastDetails?.notifyCount ?? 0) : 0;
 
+    let hasNewHitSinceNotify = false;
+    if (isExistingActive && prevNotifiedAt !== null) {
+      if (isNewHit) {
+        hasNewHitSinceNotify = true;
+      } else {
+        const sinceArgs = [Math.max(time - windowMs, prevNotifiedAt)];
+        if (rule.filterColumn) sinceArgs.push(rule.filterValue);
+        const sinceRow = db.prepare(`SELECT count(*) AS count FROM hits${where}`).get(...sinceArgs);
+        hasNewHitSinceNotify = Number(sinceRow?.count || 0) > 0;
+      }
+    }
+
     const shouldNotify = !isExistingActive
       || prevNotifiedAt === null
-      || (totals.count > prevNotifiedCount && (time - prevNotifiedAt) >= cooldownMs);
+      || (hasNewHitSinceNotify && (time - prevNotifiedAt) >= cooldownMs);
 
     const nextNotifiedAt = shouldNotify ? time : prevNotifiedAt;
     const nextNotifiedCount = shouldNotify ? totals.count : prevNotifiedCount;
@@ -478,6 +490,8 @@ export function createInjectionAlertStore({
     try {
       conn.prepare('DELETE FROM hits WHERE firstAt < ?').run(time - HISTORY_MS);
       conn.prepare('DELETE FROM alerts WHERE updatedAt < ?').run(time - HISTORY_MS);
+      const existed = Boolean(conn.prepare('SELECT 1 FROM hits WHERE channel=? AND conversation=? AND request=?').get(channel, conversation, request));
+      const isNewHit = !existed;
       conn.prepare(`INSERT INTO hits(channel, conversation, request, firstAt, sources, source, route, rule, action, stage)
         VALUES(?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(channel, conversation, request) DO UPDATE SET
@@ -488,7 +502,7 @@ export function createInjectionAlertStore({
         .run(channel, conversation, request, time, bit, source, route, rule, action, stage);
 
       for (const evalRule of plan.rules) {
-        const fired = updateRule(evalRule, { channelRef: channel, conversationRef: conversation, time });
+        const fired = updateRule(evalRule, { channelRef: channel, conversationRef: conversation, time, isNewHit });
         if (fired) triggered.push(fired);
       }
       conn.exec('COMMIT');
@@ -547,8 +561,15 @@ export function createInjectionAlertStore({
     const conn = connection();
     if (!conn) return [];
     const safeLimit = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 50)));
-    return conn.prepare(`SELECT id, alertId, ruleId, scope, targetId, targetName, targetKind, status, httpStatus, latencyMs, error, createdAt
-      FROM alert_deliveries ORDER BY id DESC LIMIT ?`).all(safeLimit);
+    try {
+      return conn.prepare(`SELECT id, alertId, ruleId, scope, targetId, targetName, targetKind, status, httpStatus, latencyMs, error, createdAt
+        FROM alert_deliveries ORDER BY id DESC LIMIT ?`).all(safeLimit);
+    } catch (err) {
+      if (readOnly && /no such table:\s*alert_deliveries/i.test(String(err?.message || ''))) {
+        return [];
+      }
+      throw err;
+    }
   }
 
   function close() {

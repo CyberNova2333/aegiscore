@@ -15,10 +15,16 @@ import {
   assertPrivateState,
   atomicWritePrivateJsonSync,
   readBoundedPrivateJsonSync,
+  validateStoreRootSync,
 } from './host-safety.mjs';
 
 const MAX_PLUGIN_SECRET_FILE_BYTES = 256 * 1024;
+const MAX_RECORD_CACHE_ENTRIES = 64;
 const PLUGIN_SECRETS_DIR = 'plugin-secrets';
+
+function statBigIntSig(st) {
+  return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.mode}:${st.uid}:${st.nlink}`;
+}
 
 export function createPluginSecretsStore({
   stateDir = null,
@@ -27,13 +33,80 @@ export function createPluginSecretsStore({
 } = {}) {
   const memoryStore = new Map();
   const scopedCache = new Map();
+  const recordCache = new Map();
   const resolvedState = stateDir ? path.resolve(stateDir) : null;
   const secretsRoot = resolvedState ? path.join(resolvedState, PLUGIN_SECRETS_DIR) : null;
+
+  function recordCacheSet(unitId, entry) {
+    if (recordCache.has(unitId)) recordCache.delete(unitId);
+    while (recordCache.size >= MAX_RECORD_CACHE_ENTRIES) {
+      const oldest = recordCache.keys().next().value;
+      recordCache.delete(oldest);
+    }
+    recordCache.set(unitId, entry);
+  }
 
   function filePathForUnit(unitId) {
     assertValidPluginNamespace(unitId);
     if (!secretsRoot) return null;
     return path.join(secretsRoot, `${unitId}.secrets.json`);
+  }
+
+  function statDirAndAncestorsSig(dirPath) {
+    if (!requirePrivateState || process.platform === 'win32') {
+      const st = fs.lstatSync(dirPath, { bigint: true, throwIfNoEntry: false });
+      return st ? statBigIntSig(st) : 'ENOENT';
+    }
+    const myUid = typeof process.getuid === 'function' ? BigInt(process.getuid()) : null;
+    const dirStat = fs.lstatSync(dirPath, { bigint: true, throwIfNoEntry: false });
+    if (dirStat) {
+      if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return null;
+      if (myUid !== null && dirStat.uid !== myUid) return null;
+      if ((dirStat.mode & 0o077n) !== 0n) return null;
+    }
+    const stateStat = fs.lstatSync(resolvedState, { bigint: true, throwIfNoEntry: false });
+    if (stateStat) {
+      if (!stateStat.isDirectory() || stateStat.isSymbolicLink()) return null;
+      if (myUid !== null && stateStat.uid !== myUid) return null;
+      if ((stateStat.mode & 0o077n) !== 0n) return null;
+    }
+    const ancParts = [];
+    let cursor = path.dirname(resolvedState);
+    while (cursor && cursor !== path.dirname(cursor)) {
+      const anc = fs.lstatSync(cursor, { bigint: true, throwIfNoEntry: false });
+      if (!anc || anc.isSymbolicLink() || !anc.isDirectory()) return null;
+      ancParts.push(`${anc.dev}:${anc.ino}`);
+      cursor = path.dirname(cursor);
+    }
+    return `${dirStat ? statBigIntSig(dirStat) : 'ENOENT'}|${stateStat ? statBigIntSig(stateStat) : 'ENOENT'}|${ancParts.join(',')}`;
+  }
+
+  function statRecordSignature(filePath) {
+    const fileStat = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+    if (!fileStat) return { exists: false, sig: null };
+    if (
+      !fileStat.isFile()
+      || fileStat.isSymbolicLink()
+      || fileStat.nlink !== 1n
+      || fileStat.size > BigInt(MAX_PLUGIN_SECRET_FILE_BYTES)
+    ) {
+      return { exists: true, sig: null };
+    }
+    if (requirePrivateState && process.platform !== 'win32') {
+      const myUid = typeof process.getuid === 'function' ? BigInt(process.getuid()) : null;
+      if (myUid !== null && fileStat.uid !== myUid) return { exists: true, sig: null };
+      if ((fileStat.mode & 0o077n) !== 0n) return { exists: true, sig: null };
+      const dirSig = statDirAndAncestorsSig(path.dirname(filePath));
+      if (!dirSig) return { exists: true, sig: null };
+      return {
+        exists: true,
+        sig: `${statBigIntSig(fileStat)}|${dirSig}`,
+      };
+    }
+    return {
+      exists: true,
+      sig: statBigIntSig(fileStat),
+    };
   }
 
   function loadUnitRecord(unitId) {
@@ -42,11 +115,28 @@ export function createPluginSecretsStore({
     if (!filePath) {
       return memoryStore.get(unitId) ?? { version: 1, unitId, updatedAt: null, secrets: {} };
     }
+    validateStoreRootSync(resolvedState, { requirePrivateState });
+    const probe = statRecordSignature(filePath);
+    if (!probe.exists) {
+      const cached = recordCache.get(unitId);
+      if (cached && cached.sig === 'ENOENT') {
+        const dirSig = statDirAndAncestorsSig(path.dirname(filePath));
+        if (dirSig && cached.dirSig === dirSig) return cached.record;
+      }
+    } else if (probe.sig) {
+      const cached = recordCache.get(unitId);
+      if (cached && cached.sig === probe.sig) return cached.record;
+    }
     const existing = readBoundedPrivateJsonSync(filePath, {
       maxBytes: MAX_PLUGIN_SECRET_FILE_BYTES,
       requirePrivateState,
     });
-    if (!existing) return { version: 1, unitId, updatedAt: null, secrets: {} };
+    if (!existing) {
+      const emptyRecord = { version: 1, unitId, updatedAt: null, secrets: {} };
+      const dirSig = statDirAndAncestorsSig(path.dirname(filePath));
+      if (dirSig) recordCacheSet(unitId, { sig: 'ENOENT', dirSig, record: emptyRecord });
+      return emptyRecord;
+    }
     const safeSecrets = {};
     for (const [k, v] of Object.entries(existing.secrets || {})) {
       try {
@@ -55,12 +145,17 @@ export function createPluginSecretsStore({
         safeSecrets[k] = v;
       } catch {}
     }
-    return {
+    const record = {
       version: 1,
       unitId,
       updatedAt: typeof existing.updatedAt === 'string' ? existing.updatedAt : null,
       secrets: safeSecrets,
     };
+    const afterProbe = statRecordSignature(filePath);
+    if (afterProbe.exists && afterProbe.sig) {
+      recordCacheSet(unitId, { sig: afterProbe.sig, dirSig: null, record });
+    }
+    return record;
   }
 
   function saveUnitRecord(unitId, record) {
@@ -69,7 +164,9 @@ export function createPluginSecretsStore({
       memoryStore.set(unitId, record);
       return;
     }
+    validateStoreRootSync(resolvedState, { requirePrivateState, create: true });
     atomicWritePrivateJsonSync(filePath, record, { requirePrivateState });
+    recordCache.delete(unitId);
   }
 
   function metaForRecord(record) {
@@ -93,6 +190,7 @@ export function createPluginSecretsStore({
         }
         return Object.freeze(units.sort((a, b) => a.unitId.localeCompare(b.unitId)));
       }
+      validateStoreRootSync(resolvedState, { requirePrivateState });
       if (!fs.existsSync(secretsRoot)) return Object.freeze([]);
       if (requirePrivateState) assertPrivateState(secretsRoot, { requirePrivateState });
       for (const entry of fs.readdirSync(secretsRoot, { withFileTypes: true })) {

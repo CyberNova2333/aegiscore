@@ -2,6 +2,7 @@
 // Unified daemon launcher: verifies frozen RPM, boots Cordis 4 kernel, mounts out-of-process rule-fence & llm-guard plugins.
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -9,6 +10,7 @@ import {
   DEFAULT_ALERT_CONFIG,
   PLUGIN_SECRETS_ADMIN_SERVICE,
   validateAlertConfig,
+  validateFenceConfig,
   validateModerationConfig,
 } from '@aegis-core/shared';
 import {
@@ -22,6 +24,7 @@ import { createInjectionAlertStore } from './injection-alerts.mjs';
 import { createOllamaController } from './ollama.mjs';
 import {
   readAlertConfigSync,
+  readFenceConfigForConsoleSync,
   readFenceConfigSync,
   readModerationConfigSync,
   writeAlertConfigSync,
@@ -31,6 +34,41 @@ import {
 import { appendSanitizedAuditLog, readRecentAuditLogsSync } from './host-safety.mjs';
 
 const MAX_RPM_FILE_BYTES = 2 * 1024 * 1024;
+
+function expandBoundOrigin(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return [];
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return [];
+  }
+  const origins = new Set([parsed.origin]);
+  const bareHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const isWildcard = bareHost === '0.0.0.0' || bareHost === '::' || bareHost === '0:0:0:0:0:0:0:0';
+  if (!isWildcard) return [...origins];
+
+  const proto = parsed.protocol.toLowerCase();
+  const portSuffix = parsed.port ? `:${parsed.port}` : '';
+  origins.add(`${proto}//127.0.0.1${portSuffix}`);
+  origins.add(`${proto}//localhost${portSuffix}`);
+  origins.add(`${proto}//[::1]${portSuffix}`);
+  try {
+    const ifaces = os.networkInterfaces();
+    for (const entries of Object.values(ifaces || {})) {
+      if (!Array.isArray(entries)) continue;
+      for (const info of entries) {
+        if (!info || typeof info.address !== 'string' || !info.address) continue;
+        const cleanAddr = info.address.split('%')[0].trim();
+        if (!cleanAddr) continue;
+        const isV6 = info.family === 'IPv6' || info.family === 6 || cleanAddr.includes(':');
+        const hostPart = isV6 ? `[${cleanAddr}]` : cleanAddr;
+        origins.add(`${proto}//${hostPart}${portSuffix}`);
+      }
+    }
+  } catch {}
+  return [...origins];
+}
 
 async function loadOrBuildFrozenRpm(resolvedRoot, explicitRpm, requireFrozenRpm) {
   if (explicitRpm) return explicitRpm;
@@ -96,30 +134,57 @@ export async function startAegisDaemon({
   let gatewayServerUrl = null;
   let consoleServerUrl = null;
   let alertSecretsFacade = null;
+  let validateRuleFenceRegexes = null;
 
   const getEffectiveBlockedOrigins = () => [
     ...new Set([
-      gatewayServerUrl,
-      consoleServerUrl,
-      ...(Array.isArray(blockedOrigins) ? blockedOrigins : []),
+      ...expandBoundOrigin(gatewayServerUrl),
+      ...expandBoundOrigin(consoleServerUrl),
+      ...(Array.isArray(blockedOrigins) ? blockedOrigins.flatMap(expandBoundOrigin) : []),
     ].filter(Boolean)),
   ];
 
-  const validatedInlineAlert = inlineAlertConfig
-    ? validateAlertConfig(inlineAlertConfig, { blockedOrigins })
-    : null;
+  let cachedInlineAlertKey = null;
+  let cachedInlineAlertVal = null;
+  const getValidatedInlineAlert = () => {
+    if (!inlineAlertConfig) return null;
+    const origins = getEffectiveBlockedOrigins();
+    const key = origins.join('\0');
+    if (cachedInlineAlertVal && cachedInlineAlertKey === key) return cachedInlineAlertVal;
+    cachedInlineAlertVal = validateAlertConfig(inlineAlertConfig, { blockedOrigins: origins });
+    cachedInlineAlertKey = key;
+    return cachedInlineAlertVal;
+  };
+
+  let cachedInlineModKey = null;
+  let cachedInlineModVal = null;
+  const getValidatedInlineModeration = () => {
+    if (!inlineModerationConfig) return null;
+    const origins = getEffectiveBlockedOrigins();
+    const key = origins.join('\0');
+    if (cachedInlineModVal && cachedInlineModKey === key) return cachedInlineModVal;
+    cachedInlineModVal = validateModerationConfig(inlineModerationConfig, { blockedOrigins: origins });
+    cachedInlineModKey = key;
+    return cachedInlineModVal;
+  };
+
+  // Fail fast on syntactically invalid inline configurations before booting kernel servers.
+  getValidatedInlineAlert();
+  getValidatedInlineModeration();
 
   const getEffectiveAlertConfig = () => {
-    if (validatedInlineAlert) return validatedInlineAlert;
+    const inlineAlert = getValidatedInlineAlert();
+    if (inlineAlert) return inlineAlert;
+    const origins = getEffectiveBlockedOrigins();
     const stored = readAlertConfigSync(stateDir, {
-      blockedOrigins: getEffectiveBlockedOrigins(),
+      blockedOrigins: origins,
       fallback: null,
       requirePrivateState,
     });
     if (stored) return stored;
     const modCfg = inlineModerationConfig
-      ? validateModerationConfig(inlineModerationConfig, { blockedOrigins: getEffectiveBlockedOrigins() })
-      : readModerationConfigSync(stateDir, { blockedOrigins: getEffectiveBlockedOrigins(), requirePrivateState });
+      ? getValidatedInlineModeration()
+      : readModerationConfigSync(stateDir, { blockedOrigins: origins, requirePrivateState });
     const legacy = modCfg?.injectionAlerts;
     if (!legacy) return DEFAULT_ALERT_CONFIG;
     return validateAlertConfig({
@@ -127,7 +192,7 @@ export async function startAegisDaemon({
       globalRule: { ...DEFAULT_ALERT_CONFIG.globalRule, threshold: legacy.globalThreshold },
       defaultChannelRule: { ...DEFAULT_ALERT_CONFIG.defaultChannelRule, threshold: legacy.channelThreshold },
       defaultConversationRule: { ...DEFAULT_ALERT_CONFIG.defaultConversationRule, threshold: legacy.conversationThreshold },
-    }, { blockedOrigins: getEffectiveBlockedOrigins() });
+    }, { blockedOrigins: origins });
   };
 
   let alertNotifier = null;
@@ -172,16 +237,25 @@ export async function startAegisDaemon({
     },
   });
 
-  const recordAlertHitSafe = (event, overrideLimits = null) => {
+  const recordAlertHitSafe = event => {
     try {
       const cfg = getEffectiveAlertConfig();
-      const effectiveCfg = overrideLimits && !validatedInlineAlert && !readAlertConfigSync(stateDir, { fallback: null, requirePrivateState })
-        ? overrideLimits
-        : cfg;
-      injectionAlerts.record(event, effectiveCfg);
+      injectionAlerts.record(event, cfg);
     } catch {
       appendSanitizedAuditLog(stateDir, 'injection_alert_store_failed', { outcome: 'write_failed' });
     }
+  };
+
+  let fenceWriteQueue = Promise.resolve();
+  const extractFenceRegexList = cfgObj => {
+    if (!cfgObj || typeof cfgObj !== 'object') return [];
+    return [
+      ...(Array.isArray(cfgObj.forbiddenPatterns) ? cfgObj.forbiddenPatterns : []),
+      ...(Array.isArray(cfgObj.allowlistPatterns) ? cfgObj.allowlistPatterns : []),
+      ...(Array.isArray(cfgObj.redactPatterns)
+        ? cfgObj.redactPatterns.map(entry => (typeof entry === 'string' ? entry : entry?.pattern || ''))
+        : []),
+    ];
   };
 
   const ollamaController = createOllamaController({ getBlockedOrigins: getEffectiveBlockedOrigins });
@@ -218,8 +292,41 @@ export async function startAegisDaemon({
           blockedOrigins: getEffectiveBlockedOrigins(),
           requirePrivateState,
         }),
-        readFenceConfig: () => readFenceConfigSync(stateDir, { requirePrivateState }),
-        writeFenceConfig: raw => writeFenceConfigSync(stateDir, raw, { requirePrivateState }),
+        readFenceConfig: () => readFenceConfigForConsoleSync(stateDir, { requirePrivateState }),
+        writeFenceConfig: raw => {
+          const run = async () => {
+            const validated = validateFenceConfig(raw);
+            const allPatterns = extractFenceRegexList(validated);
+            if (allPatterns.length > 0) {
+              let skipEngineValidation = false;
+              if (validated.enabled === false) {
+                try {
+                  const current = readFenceConfigForConsoleSync(stateDir, { requirePrivateState });
+                  const curPatterns = extractFenceRegexList(current?.config);
+                  if (
+                    curPatterns.length === allPatterns.length
+                    && curPatterns.every((pat, idx) => pat === allPatterns[idx])
+                  ) {
+                    skipEngineValidation = true;
+                  }
+                } catch {}
+              }
+              if (!skipEngineValidation) {
+                if (typeof validateRuleFenceRegexes !== 'function') {
+                  throw Object.assign(
+                    new Error('Rule-fence regex validator is unavailable because the rule-fence plugin is not active.'),
+                    { status: 503 },
+                  );
+                }
+                await validateRuleFenceRegexes(allPatterns);
+              }
+            }
+            return writeFenceConfigSync(stateDir, validated, { requirePrivateState });
+          };
+          const next = fenceWriteQueue.then(run, run);
+          fenceWriteQueue = next.catch(() => {});
+          return next;
+        },
         appendAuditLog: (event, fields) => appendSanitizedAuditLog(stateDir, event, fields),
         ...consoleConfig,
       }
@@ -239,7 +346,8 @@ export async function startAegisDaemon({
         maxInFlightRequests,
         isReady: () => moderationReady,
         upstreamApiKey,
-        inlineModerationConfig: inlineModerationConfig ? validateModerationConfig(inlineModerationConfig, { blockedOrigins }) : null,
+        inlineModerationConfig: inlineModerationConfig ? getValidatedInlineModeration() : null,
+        getInlineModerationConfig: inlineModerationConfig ? getValidatedInlineModeration : null,
         getBlockedOrigins: getEffectiveBlockedOrigins,
         getStatusMeta: () => ({
           roots: kernelControl ? kernelControl.roots().map(r => r.id) : [],
@@ -269,7 +377,9 @@ export async function startAegisDaemon({
     gatewayServerUrl = gwServer?.url || null;
     consoleServerUrl = consoleSvc?.url || null;
 
-    const recordInjectionSafe = (event, limits) => recordAlertHitSafe(event, limits);
+    // Re-validate inline configs now that dynamic gateway & console loopback URLs are bound.
+    getValidatedInlineAlert();
+    getValidatedInlineModeration();
 
     if (enableRuleFence) {
       const fenceContractPath = path.join(resolvedRoot, 'plugins/rule-fence/src/contract.mjs');
@@ -283,7 +393,9 @@ export async function startAegisDaemon({
           inlineConfig: inlineFenceConfig,
           preferInlineConfig: Boolean(inlineFenceConfig),
           readStoredConfig: () => readFenceConfigSync(stateDir, { fallback: null, requirePrivateState }),
-          recordInjection: event => recordInjectionSafe(event, readModerationConfigSync(stateDir, { requirePrivateState }).injectionAlerts),
+          onRegisterRegexValidator: fn => {
+            validateRuleFenceRegexes = typeof fn === 'function' ? fn : null;
+          },
           ...(ruleFence && typeof ruleFence === 'object' ? ruleFence : {}),
         },
         trust: { signed: true, trustLevel: 'official', autoApproveTrusted: true },
@@ -307,7 +419,6 @@ export async function startAegisDaemon({
             fallback: null,
             requirePrivateState,
           }),
-          recordInjection: recordInjectionSafe,
           ...(llmGuard && typeof llmGuard === 'object' ? llmGuard : {}),
         },
         trust: { signed: true, trustLevel: 'official', autoApproveTrusted: true },

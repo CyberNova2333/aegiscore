@@ -7,6 +7,7 @@ import https from 'node:https';
 import {
   assertSafeTargetUrl,
   classifyIpLiteral,
+  isBlockedResolvedTarget,
 } from '@aegis-core/shared';
 import { redactSecretsFromText } from './host-safety.mjs';
 
@@ -208,11 +209,19 @@ async function resolvePinnedAlertTarget(urlStr, { allowLoopbackHttp, allowPrivat
     allowPrivateNetwork,
     blockedOrigins,
   });
+  const targetPort = parsed.port ? Number(parsed.port) : (isHttps ? 443 : 80);
+  const checkBlocked = address => {
+    if (isBlockedResolvedTarget({ protocol: parsed.protocol, address, port: targetPort, blockedOrigins })) {
+      throw new Error(`Alert target ${bareHost} resolved to a blocked origin (${address}:${targetPort}).`);
+    }
+  };
   if (ipClass !== 'domain') {
-    return { parsed, address: bareHost, family: bareHost.includes(':') ? 6 : 4, servername: bareHost, isHttps };
+    checkBlocked(bareHost);
+    return { parsed, address: bareHost, family: bareHost.includes(':') ? 6 : 4, servername: null, isHttps, port: targetPort };
   }
   if (isLoopback) {
-    return { parsed, address: '127.0.0.1', family: 4, servername: 'localhost', isHttps };
+    checkBlocked('127.0.0.1');
+    return { parsed, address: '127.0.0.1', family: 4, servername: 'localhost', isHttps, port: targetPort };
   }
   const records = await dnsLookup(bareHost, { all: true });
   const list = Array.isArray(records) ? records : [records];
@@ -224,19 +233,22 @@ async function resolvePinnedAlertTarget(urlStr, { allowLoopbackHttp, allowPrivat
       if (!allowLoopbackHttp && !allowPrivateNetwork) {
         throw new Error(`Resolved loopback IP (${rec.address}) is blocked for alert target ${bareHost}.`);
       }
+      checkBlocked(rec.address);
       continue;
     }
     if (cls === 'private') {
       if (!allowPrivateNetwork) {
         throw new Error(`Resolved private IP (${rec.address}) requires allowPrivateNetwork.`);
       }
+      checkBlocked(rec.address);
       continue;
     }
     if (!isHttps) {
       throw new Error(`Plaintext http:// alert target cannot connect to public IP (${rec.address}).`);
     }
+    checkBlocked(rec.address);
   }
-  return { parsed, address: list[0].address, family: list[0].family === 6 ? 6 : 4, servername: bareHost, isHttps };
+  return { parsed, address: list[0].address, family: list[0].family === 6 ? 6 : 4, servername: bareHost, isHttps, port: targetPort };
 }
 
 async function postPinnedJson(urlStr, { rawBody, headers, timeoutMs, allowLoopbackHttp, allowPrivateNetwork, blockedOrigins, dnsLookup }) {
@@ -248,7 +260,7 @@ async function postPinnedJson(urlStr, { rawBody, headers, timeoutMs, allowLoopba
   });
   const payloadBuf = Buffer.from(rawBody, 'utf8');
   const transport = pinned.isHttps ? https : http;
-  const targetPort = pinned.parsed.port ? Number(pinned.parsed.port) : (pinned.isHttps ? 443 : 80);
+  const targetPort = pinned.port;
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -267,7 +279,7 @@ async function postPinnedJson(urlStr, { rawBody, headers, timeoutMs, allowLoopba
       port: targetPort,
       path: pinned.parsed.pathname + pinned.parsed.search,
       method: 'POST',
-      ...(pinned.isHttps ? { servername: pinned.servername, minVersion: 'TLSv1.2' } : {}),
+      ...(pinned.isHttps ? { ...(pinned.servername ? { servername: pinned.servername } : {}), minVersion: 'TLSv1.2' } : {}),
       headers: {
         Host: pinned.parsed.host,
         'Content-Type': 'application/json; charset=utf-8',
@@ -285,10 +297,17 @@ async function postPinnedJson(urlStr, { rawBody, headers, timeoutMs, allowLoopba
       const chunks = [];
       let bytes = 0;
       res.on('data', chunk => {
+        if (settled) return;
         bytes += chunk.length;
-        if (bytes <= MAX_RESPONSE_BYTES) chunks.push(chunk);
+        if (bytes > MAX_RESPONSE_BYTES) {
+          req.destroy();
+          done(new Error(`Alert response exceeded ${MAX_RESPONSE_BYTES} byte limit.`));
+          return;
+        }
+        chunks.push(chunk);
       });
       res.on('end', () => {
+        if (settled) return;
         const text = Buffer.concat(chunks).toString('utf8');
         done(null, { status: res.statusCode || 0, body: text });
       });
