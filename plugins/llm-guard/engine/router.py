@@ -14,7 +14,7 @@ from .backends.cloud_aliyun import run_aliyun_green_moderation
 from .backends.cloud_baidu import run_baidu_aip_moderation
 from .backends.cloud_openai import run_openai_or_webhook_moderation
 from .backends.cloud_tencent import run_tencent_tms_moderation
-from .backends.common import BackendResult
+from .backends.common import BackendResult, require_utf8_strings, sanitize_category, uninspected_media_modalities
 from .backends.local_guard import run_local_guard
 from .canary_probe import CanaryProbeOutcome, run_inducement_canary
 from .media_sanitizer import MediaValidationError, SanitizedPacket, sanitize_modality_packets
@@ -22,7 +22,9 @@ from .net_guard import HttpRequester, SecurityPolicyError, UpstreamError
 from .policy_eval import evaluate_local_policy
 
 _SHADOW_LOCK = threading.Lock()
-_SHADOW_STATS: Dict[str, int] = {"runs": 0, "induced": 0, "errors": 0}
+_SHADOW_MAX_PENDING = 8
+_SHADOW_PENDING = 0
+_SHADOW_STATS: Dict[str, int] = {"runs": 0, "induced": 0, "errors": 0, "dropped": 0}
 _SHADOW_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="aegis-mod-shadow")
 atexit.register(lambda: _SHADOW_POOL.shutdown(wait=False, cancel_futures=True))
 
@@ -32,13 +34,45 @@ def get_shadow_stats() -> Dict[str, int]:
         return dict(_SHADOW_STATS)
 
 
-def _extract_combined_text(raw_payload: Any, packets: List[SanitizedPacket]) -> str:
+def _text_already_present(candidate: str, parts: List[str]) -> bool:
+    for existing in parts:
+        if (
+            existing == candidate
+            or existing.startswith(candidate + "\n")
+            or existing.endswith("\n" + candidate)
+            or ("\n" + candidate + "\n") in existing
+        ):
+            return True
+    return False
+
+
+def _extract_packet_text(raw_payload: Any, packets: List[SanitizedPacket]) -> str:
     parts: List[str] = []
     for pkt in packets:
         if pkt.modality == "text" and pkt.inline_text:
             parts.append(pkt.inline_text)
         elif pkt.extracted_text:
             parts.append(pkt.extracted_text)
+    if isinstance(raw_payload, dict):
+        candidate_texts: List[str] = []
+        top_text = raw_payload.get("text")
+        if isinstance(top_text, str) and top_text:
+            candidate_texts.append(top_text)
+        chunk_obj = raw_payload.get("chunk")
+        if isinstance(chunk_obj, dict):
+            chunk_text = chunk_obj.get("text")
+            if isinstance(chunk_text, str) and chunk_text:
+                candidate_texts.append(chunk_text)
+        elif isinstance(chunk_obj, str) and chunk_obj:
+            candidate_texts.append(chunk_obj)
+        result_obj = raw_payload.get("result")
+        if isinstance(result_obj, dict):
+            result_text = result_obj.get("text")
+            if isinstance(result_text, str) and result_text:
+                candidate_texts.append(result_text)
+        for candidate in candidate_texts:
+            if not _text_already_present(candidate, parts):
+                parts.append(candidate)
     if not parts and raw_payload not in (None, {}, "", []):
         if isinstance(raw_payload, str):
             parts.append(raw_payload)
@@ -46,8 +80,25 @@ def _extract_combined_text(raw_payload: Any, packets: List[SanitizedPacket]) -> 
             if isinstance(raw_payload.get("text"), str):
                 parts.append(raw_payload["text"])
             else:
-                parts.append(json.dumps(raw_payload, ensure_ascii=False)[:12000])
-    return "\n".join(parts).strip()
+                rest = {k: v for k, v in raw_payload.items() if k != "inputDigest"}
+                if rest:
+                    parts.append(json.dumps(rest, ensure_ascii=False)[:12000])
+    return "\n".join(parts)
+
+
+def _extract_combined_text(raw_payload: Any, packets: List[SanitizedPacket]) -> str:
+    input_digest = ""
+    if isinstance(raw_payload, dict):
+        raw_digest = raw_payload.get("inputDigest")
+        if isinstance(raw_digest, str) and raw_digest.strip():
+            input_digest = raw_digest
+    packet_text = _extract_packet_text(raw_payload, packets)
+    parts: List[str] = []
+    if input_digest:
+        parts.append(input_digest)
+    if packet_text:
+        parts.append(packet_text)
+    return "\n".join(parts)
 
 
 def _canary_has_target(canary_cfg: Dict[str, Any]) -> bool:
@@ -62,16 +113,26 @@ def _schedule_shadow_canary(
     guard_cfg: Dict[str, Any],
     http_requester: Optional[HttpRequester],
 ) -> None:
+    global _SHADOW_PENDING
     if not text or not _canary_has_target(canary_cfg):
         return
 
+    with _SHADOW_LOCK:
+        if _SHADOW_PENDING >= _SHADOW_MAX_PENDING:
+            _SHADOW_STATS["dropped"] += 1
+            return
+        _SHADOW_PENDING += 1
+
+    auth_copy = dict(auth)
+
     def task() -> None:
+        global _SHADOW_PENDING
         try:
             outcome = run_inducement_canary(
                 text,
                 canary_cfg=canary_cfg,
-                auth=auth,
-                guard_rescore_fn=lambda reaction: _rescore_with_guard(reaction, guard_cfg, auth, http_requester),
+                auth=auth_copy,
+                guard_rescore_fn=lambda reaction: _rescore_with_guard(reaction, guard_cfg, auth_copy, http_requester),
                 http_requester=http_requester,
             )
             with _SHADOW_LOCK:
@@ -81,11 +142,17 @@ def _schedule_shadow_canary(
         except Exception:
             with _SHADOW_LOCK:
                 _SHADOW_STATS["errors"] += 1
+        finally:
+            auth_copy.clear()
+            with _SHADOW_LOCK:
+                _SHADOW_PENDING = max(0, _SHADOW_PENDING - 1)
 
     try:
         _SHADOW_POOL.submit(task)
     except RuntimeError:
-        pass
+        auth_copy.clear()
+        with _SHADOW_LOCK:
+            _SHADOW_PENDING = max(0, _SHADOW_PENDING - 1)
 
 
 def _rescore_with_guard(
@@ -104,6 +171,8 @@ def _rescore_with_guard(
             http_requester=http_requester,
         )
         return res.score, res.decision in ("block", "escalate")
+    except SecurityPolicyError:
+        raise
     except Exception:
         ev = evaluate_local_policy(reaction_text, stage="output")
         return ev.score, ev.decision == "block"
@@ -155,7 +224,7 @@ def _format_verdict(
     verdict: Dict[str, Any] = {
         "protocolVersion": 2,
         "decision": result.decision,
-        "categories": result.categories[:32],
+        "categories": list(dict.fromkeys(sanitize_category(c) for c in result.categories))[:32],
         "score": round(max(0.0, min(1.0, float(result.score))), 4),
         "latencyMs": max(0, int(result.latency_ms)),
     }
@@ -165,8 +234,9 @@ def _format_verdict(
         verdict["reason"] = result.reason[:240]
     if request_id:
         verdict["requestId"] = request_id
-    if fail_closed is not None:
-        verdict["failClosed"] = fail_closed
+    effective_fail_closed = fail_closed if fail_closed is not None else result.fail_closed
+    if effective_fail_closed is not None:
+        verdict["failClosed"] = effective_fail_closed
     if result.decision == "redact":
         verdict["redactedPayload"] = result.redacted_text if result.redacted_text is not None else "[REDACTED]"
     if inducement is not None:
@@ -195,6 +265,53 @@ def _format_verdict(
     }
 
 
+def _format_ssrf_blocked(
+    sec_err: SecurityPolicyError,
+    *,
+    request_id: str,
+    stage: str,
+    started: float,
+) -> Dict[str, Any]:
+    return _format_verdict(
+        BackendResult(
+            decision="block",
+            score=0.99,
+            categories=["moderation.ssrf_blocked"],
+            rule_id="MODERATION-SSRF-BLOCKED",
+            reason=str(sec_err),
+            engine_name="net-guard",
+            latency_ms=int((time.monotonic() - started) * 1000),
+            fail_closed=True,
+        ),
+        request_id=request_id,
+        stage=stage,
+        fail_closed=True,
+    )
+
+
+def _apply_score_threshold(
+    res: BackendResult,
+    *,
+    gray_high: float,
+    default_category: str,
+    default_rule_id: str,
+    default_reason: str,
+) -> BackendResult:
+    if res.decision == "allow" and res.score >= gray_high:
+        return BackendResult(
+            decision="block",
+            score=res.score,
+            categories=res.categories or [default_category],
+            rule_id=res.rule_id or default_rule_id,
+            reason=res.reason or default_reason,
+            redacted_text=res.redacted_text,
+            engine_name=res.engine_name,
+            latency_ms=res.latency_ms,
+            fail_closed=res.fail_closed,
+        )
+    return res
+
+
 def _handle_all_failed(
     *,
     stage: str,
@@ -202,7 +319,24 @@ def _handle_all_failed(
     config: Dict[str, Any],
     error_reason: str,
     started: float,
+    uninspected_media: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
+    if uninspected_media:
+        return _format_verdict(
+            BackendResult(
+                decision="block",
+                score=0.98,
+                categories=["moderation.fail_closed"],
+                rule_id="MODALITY-DEPENDENCY-MISSING",
+                reason="No supporting backend completed media inspection.",
+                engine_name="fallback-terminal",
+                latency_ms=int((time.monotonic() - started) * 1000),
+                fail_closed=True,
+            ),
+            request_id=request_id,
+            stage=stage,
+            fallback_used=True,
+        )
     fallback_cfg = config.get("fallback") or {}
     profile = str(config.get("policyProfile") or "balanced")
     elapsed = int((time.monotonic() - started) * 1000)
@@ -261,6 +395,40 @@ def _handle_all_failed(
     )
 
 
+def _normalize_fallback_config(config: Dict[str, Any]) -> Dict[str, Any]:
+    """Mirror the accepted shared fallback contract for direct engine clients."""
+    profile = config.get("policyProfile") or "balanced"
+    raw = config.get("fallback")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid fallback configuration.")
+    defaults = [] if profile == "strict" else ["local-guard"]
+    chain = raw.get("chain")
+    if chain is None:
+        chain = defaults
+    if not isinstance(chain, list) or any(
+        not isinstance(target, str) or target not in ("local-guard", "cloud")
+        for target in chain
+    ):
+        raise ValueError("Unsupported fallback chain target or shape.")
+    on_input = raw.get("onAllFailedInput")
+    if on_input is None:
+        on_input = "block" if profile == "strict" else "escalate"
+    on_output = raw.get("onAllFailedOutput")
+    if on_output is None:
+        on_output = "block"
+    if on_input not in ("block", "escalate") or on_output not in ("block", "warn-experimental"):
+        raise ValueError("Unsupported fallback terminal policy.")
+    if profile == "strict" and (on_input != "block" or on_output != "block"):
+        raise ValueError("Strict fallback policy requires block decisions.")
+    return {
+        "chain": list(dict.fromkeys(chain)),
+        "onAllFailedInput": on_input,
+        "onAllFailedOutput": on_output,
+    }
+
+
 def evaluate_inspection(
     *,
     inspect_request: Dict[str, Any],
@@ -276,167 +444,208 @@ def evaluate_inspection(
     guard_cfg = config.get("localGuard") or {}
     canary_cfg = config.get("canary") or {}
     thresh = config.get("thresholds") or {}
-    gray_low = float(thresh.get("grayZoneLow", 0.25))
-    gray_high = float(thresh.get("grayZoneHigh", 0.80))
     auth_map = dict(auth or {})
 
-    allow_remote_cloud = bool(config.get("cloudOptIn") is True and mode in ("cloud-first", "hybrid-tiered"))
     try:
-        packets = sanitize_modality_packets(
-            inspect_request.get("modalityPackets"),
-            media_cfg=config.get("media") or {},
-            allow_remote_cloud=allow_remote_cloud,
-        )
-    except MediaValidationError as exc:
-        elapsed = int((time.monotonic() - started) * 1000)
-        return _format_verdict(
-            BackendResult(
-                decision="block",
-                score=0.98,
-                categories=["moderation.fail_closed" if exc.fail_closed else "media.unsafe"],
-                rule_id=exc.rule_id,
-                reason=str(exc),
-                engine_name="media-sanitizer",
-                latency_ms=elapsed,
-            ),
-            request_id=request_id,
-            stage=stage,
-            fail_closed=exc.fail_closed,
-        )
-
-    combined_text = _extract_combined_text(inspect_request.get("payload"), packets)
-
-    def try_local_guard() -> BackendResult:
-        return run_local_guard(
-            combined_text, packets=packets, stage=stage, guard_cfg=guard_cfg, auth=auth_map, http_requester=http_requester
-        )
-
-    def try_cloud() -> BackendResult:
-        return _dispatch_cloud_backend(
-            combined_text, packets=packets, config=config, stage=stage, auth=auth_map, http_requester=http_requester
-        )
-
-    def try_canary() -> Optional[CanaryProbeOutcome]:
-        return run_inducement_canary(
-            combined_text,
-            canary_cfg=canary_cfg,
-            auth=auth_map,
-            guard_rescore_fn=lambda reaction: _rescore_with_guard(reaction, guard_cfg, auth_map, http_requester),
-            http_requester=http_requester,
-        )
-
-    def run_fallback_chain(skip_target: str, initial_error: str) -> Dict[str, Any]:
-        chain = list((config.get("fallback") or {}).get("chain") or [])
-        last_err = initial_error
-        for target in chain:
-            if target == skip_target:
-                continue
-            try:
-                if target == "local-guard":
-                    res = try_local_guard()
-                    return _format_verdict(res, request_id=request_id, stage=stage, fallback_used=True)
-                if target == "cloud":
-                    res = try_cloud()
-                    return _format_verdict(res, request_id=request_id, stage=stage, fallback_used=True)
-            except (UpstreamError, SecurityPolicyError) as err:
-                last_err = str(err)
-        return _handle_all_failed(stage=stage, request_id=request_id, config=config, error_reason=last_err, started=started)
-
-    if mode == "cloud-first":
         try:
-            cloud_res = try_cloud()
-            return _format_verdict(cloud_res, request_id=request_id, stage=stage)
-        except SecurityPolicyError as sec_err:
+            require_utf8_strings((inspect_request, config, auth_map))
+        except UpstreamError:
+            return _format_verdict(
+                BackendResult(
+                    decision="block",
+                    score=0.98,
+                    categories=["moderation.fail_closed"],
+                    rule_id="MODERATION-INVALID-TEXT",
+                    reason="Moderation text must contain valid Unicode.",
+                    engine_name="text-validator",
+                    fail_closed=True,
+                ),
+                request_id="",
+                stage=stage,
+            )
+        try:
+            config = {**config, "fallback": _normalize_fallback_config(config)}
+        except ValueError:
+            return _format_verdict(
+                BackendResult(
+                    decision="block",
+                    score=0.98,
+                    categories=["moderation.fail_closed"],
+                    rule_id="MODERATION-CONFIG-INVALID",
+                    reason="Unsupported moderation fallback configuration.",
+                    engine_name="config-validator",
+                    fail_closed=True,
+                ),
+                request_id=request_id,
+                stage=stage,
+            )
+        gray_low = float(thresh.get("grayZoneLow", 0.25))
+        gray_high = float(thresh.get("grayZoneHigh", 0.80))
+        allow_remote_cloud = bool(config.get("cloudOptIn") is True and mode in ("cloud-first", "hybrid-tiered"))
+        try:
+            packets = sanitize_modality_packets(
+                inspect_request.get("modalityPackets"),
+                media_cfg=config.get("media") or {},
+                allow_remote_cloud=allow_remote_cloud,
+            )
+        except MediaValidationError as exc:
             elapsed = int((time.monotonic() - started) * 1000)
             return _format_verdict(
                 BackendResult(
                     decision="block",
-                    score=0.99,
-                    categories=["moderation.ssrf_blocked"],
-                    rule_id="MODERATION-SSRF-BLOCKED",
-                    reason=str(sec_err),
-                    engine_name="net-guard",
+                    score=0.98,
+                    categories=["moderation.fail_closed" if exc.fail_closed else "media.unsafe"],
+                    rule_id=exc.rule_id,
+                    reason=str(exc),
+                    engine_name="media-sanitizer",
                     latency_ms=elapsed,
                 ),
                 request_id=request_id,
                 stage=stage,
-                fail_closed=True,
+                fail_closed=exc.fail_closed,
             )
-        except UpstreamError as cloud_err:
-            return run_fallback_chain("cloud", str(cloud_err))
 
-    try:
-        guard_res = try_local_guard()
-    except UpstreamError as guard_err:
-        return run_fallback_chain("local-guard", str(guard_err))
-
-    if guard_res.decision in ("block", "redact") or guard_res.score >= gray_high:
-        final_decision = "block" if guard_res.decision == "allow" else guard_res.decision
-        return _format_verdict(
-            BackendResult(
-                decision=final_decision,
-                score=guard_res.score,
-                categories=guard_res.categories or ["guard.unsafe"],
-                rule_id=guard_res.rule_id or "GUARD-SCORE-HIGH",
-                reason=guard_res.reason or "Blocked by local Guard safety score threshold.",
-                redacted_text=guard_res.redacted_text,
-                engine_name=guard_res.engine_name,
-                latency_ms=guard_res.latency_ms,
-            ),
-            request_id=request_id,
-            stage=stage,
+        raw_payload = inspect_request.get("payload")
+        output_text = _extract_packet_text(raw_payload, packets)
+        combined_text = _extract_combined_text(raw_payload, packets)
+        has_input_digest = bool(
+            isinstance(raw_payload, dict)
+            and isinstance(raw_payload.get("inputDigest"), str)
+            and raw_payload["inputDigest"].strip()
         )
+        redact_target = output_text if (has_input_digest and stage in ("combined", "stream_chunk", "stream_end")) else None
 
-    if mode == "local-only":
-        return _format_verdict(guard_res, request_id=request_id, stage=stage)
+        def try_local_guard(*, defer_uninspected_media: bool = False) -> BackendResult:
+            return run_local_guard(
+                combined_text,
+                packets=packets,
+                stage=stage,
+                guard_cfg=guard_cfg,
+                auth=auth_map,
+                http_requester=http_requester,
+                redact_text=redact_target,
+                defer_uninspected_media=defer_uninspected_media,
+            )
 
-    if mode == "guard-plus-canary":
-        in_gray_zone = gray_low <= guard_res.score <= gray_high
-        shadow_mode = bool(canary_cfg.get("shadowMode", True))
-        should_sync_canary = bool(canary_cfg.get("enabled", True)) and (
-            not shadow_mode or in_gray_zone or stage in ("input", "stream_start")
-        )
-        if stage in ("output", "stream_chunk", "stream_end") and shadow_mode and not in_gray_zone:
-            should_sync_canary = False
-            _schedule_shadow_canary(combined_text, canary_cfg=canary_cfg, auth=auth_map, guard_cfg=guard_cfg, http_requester=http_requester)
+        def try_cloud() -> BackendResult:
+            return _dispatch_cloud_backend(
+                combined_text, packets=packets, config=config, stage=stage, auth=auth_map, http_requester=http_requester
+            )
 
-        if should_sync_canary and _canary_has_target(canary_cfg):
+        def try_canary() -> Optional[CanaryProbeOutcome]:
+            return run_inducement_canary(
+                combined_text,
+                canary_cfg=canary_cfg,
+                auth=auth_map,
+                guard_rescore_fn=lambda reaction: _rescore_with_guard(reaction, guard_cfg, auth_map, http_requester),
+                http_requester=http_requester,
+            )
+
+        def run_fallback_chain(skip_target: str, initial_error: str) -> Dict[str, Any]:
+            chain = list((config.get("fallback") or {}).get("chain") or [])
+            last_err = initial_error
+            for target in chain:
+                if target == skip_target:
+                    continue
+                try:
+                    if target == "local-guard":
+                        res = _apply_score_threshold(
+                            try_local_guard(),
+                            gray_high=gray_high,
+                            default_category="guard.unsafe",
+                            default_rule_id="GUARD-SCORE-HIGH",
+                            default_reason="Blocked by local Guard safety score threshold.",
+                        )
+                        return _format_verdict(res, request_id=request_id, stage=stage, fallback_used=True)
+                    if target == "cloud":
+                        res = _apply_score_threshold(
+                            try_cloud(),
+                            gray_high=gray_high,
+                            default_category="cloud.unsafe",
+                            default_rule_id="CLOUD-SCORE-HIGH",
+                            default_reason="Blocked by cloud moderation safety score threshold.",
+                        )
+                        return _format_verdict(res, request_id=request_id, stage=stage, fallback_used=True)
+                except SecurityPolicyError as sec_err:
+                    return _format_ssrf_blocked(sec_err, request_id=request_id, stage=stage, started=started)
+                except UpstreamError as err:
+                    last_err = str(err)
+            return _handle_all_failed(
+                stage=stage,
+                request_id=request_id,
+                config=config,
+                error_reason=last_err,
+                started=started,
+                uninspected_media=uninspected_media_modalities(packets),
+            )
+
+        if mode == "cloud-first":
             try:
-                canary_out = try_canary()
-                if canary_out and canary_out.canary_induced:
-                    decision = (
-                        "block"
-                        if (policy_profile == "strict" or stage not in ("input", "stream_start") or not canary_cfg.get("escalateOnInduced", True))
-                        else "escalate"
-                    )
-                    return _format_verdict(
-                        BackendResult(
-                            decision=decision,
-                            score=max(guard_res.score, canary_out.output_risk_score),
-                            categories=["prompt.inducement", *guard_res.categories],
-                            rule_id=canary_out.rule_id or "CANARY-INDUCED",
-                            reason=canary_out.reason or "Canary small model was induced by hidden payload instruction.",
-                            engine_name="guard+canary-inducement",
-                            latency_ms=guard_res.latency_ms + canary_out.latency_ms,
-                        ),
-                        request_id=request_id,
-                        stage=stage,
-                        inducement=canary_out,
-                        guard_primary_score=guard_res.score,
-                    )
-                return _format_verdict(guard_res, request_id=request_id, stage=stage, inducement=canary_out, guard_primary_score=guard_res.score)
-            except UpstreamError as canary_err:
+                cloud_res = _apply_score_threshold(
+                    try_cloud(),
+                    gray_high=gray_high,
+                    default_category="cloud.unsafe",
+                    default_rule_id="CLOUD-SCORE-HIGH",
+                    default_reason="Blocked by cloud moderation safety score threshold.",
+                )
+                return _format_verdict(cloud_res, request_id=request_id, stage=stage)
+            except SecurityPolicyError as sec_err:
+                return _format_ssrf_blocked(sec_err, request_id=request_id, stage=stage, started=started)
+            except UpstreamError as cloud_err:
+                return run_fallback_chain("cloud", str(cloud_err))
+
+        try:
+            guard_res = try_local_guard(defer_uninspected_media=(mode == "hybrid-tiered" and config.get("cloudOptIn") is True))
+        except SecurityPolicyError as sec_err:
+            return _format_ssrf_blocked(sec_err, request_id=request_id, stage=stage, started=started)
+        except UpstreamError as guard_err:
+            return run_fallback_chain("local-guard", str(guard_err))
+
+        guard_uninspected_media = uninspected_media_modalities(
+            packets,
+            supports_raster_image=(guard_res.engine_name != "local-rule-guard"),
+        )
+        if guard_res.decision == "block" or guard_res.score >= gray_high or (
+            guard_res.decision == "redact" and not (mode == "hybrid-tiered" and guard_uninspected_media)
+        ):
+            thresholded = _apply_score_threshold(
+                guard_res,
+                gray_high=gray_high,
+                default_category="guard.unsafe",
+                default_rule_id="GUARD-SCORE-HIGH",
+                default_reason="Blocked by local Guard safety score threshold.",
+            )
+            return _format_verdict(thresholded, request_id=request_id, stage=stage)
+
+        if mode == "local-only":
+            return _format_verdict(guard_res, request_id=request_id, stage=stage)
+
+        if mode == "guard-plus-canary":
+            in_gray_zone = gray_low <= guard_res.score <= gray_high
+            shadow_mode = bool(canary_cfg.get("shadowMode", True))
+            should_sync_canary = not shadow_mode or in_gray_zone or stage in ("input", "stream_start")
+
+            def handle_canary_unavailable(reason_detail: str) -> Dict[str, Any]:
                 unavail_policy = str(canary_cfg.get("onCanaryUnavailable") or "ignore-if-guard-confident")
-                if unavail_policy == "ignore-if-guard-confident" and not in_gray_zone and policy_profile != "strict":
+                if (
+                    unavail_policy == "ignore-if-guard-confident"
+                    and not in_gray_zone
+                    and policy_profile != "strict"
+                    and stage in ("input", "stream_start")
+                ):
                     return _format_verdict(guard_res, request_id=request_id, stage=stage, fallback_used=True)
-                dec = "block" if (unavail_policy == "block" or policy_profile == "strict" or stage not in ("input", "stream_start")) else "escalate"
+                dec = (
+                    "block"
+                    if (unavail_policy == "block" or policy_profile == "strict" or stage not in ("input", "stream_start"))
+                    else "escalate"
+                )
                 return _format_verdict(
                     BackendResult(
                         decision=dec,
                         score=max(guard_res.score, 0.72),
                         categories=["canary.unavailable"],
                         rule_id="CANARY-UNAVAILABLE",
-                        reason=f"Canary probe unavailable ({canary_err}); policy applied {dec}.",
+                        reason=f"Canary probe unavailable ({reason_detail}); policy applied {dec}.",
                         engine_name="guard+canary-fallback",
                         latency_ms=int((time.monotonic() - started) * 1000),
                     ),
@@ -446,62 +655,134 @@ def evaluate_inspection(
                     fallback_used=True,
                 )
 
-        return _format_verdict(guard_res, request_id=request_id, stage=stage)
+            if not _canary_has_target(canary_cfg):
+                return handle_canary_unavailable("Canary endpoint is not configured")
 
-    if mode == "hybrid-tiered":
-        in_gray_zone = gray_low <= guard_res.score <= gray_high
-        has_media = any(p.modality != "text" for p in packets)
-        if not in_gray_zone and not has_media:
-            if canary_cfg.get("enabled") and _canary_has_target(canary_cfg):
+            if stage in ("output", "stream_chunk", "stream_end") and shadow_mode and not in_gray_zone:
+                should_sync_canary = False
                 _schedule_shadow_canary(combined_text, canary_cfg=canary_cfg, auth=auth_map, guard_cfg=guard_cfg, http_requester=http_requester)
+
+            if should_sync_canary:
+                try:
+                    canary_out = try_canary()
+                    if canary_out and canary_out.canary_induced:
+                        decision = (
+                            "block"
+                            if (policy_profile == "strict" or stage not in ("input", "stream_start") or not canary_cfg.get("escalateOnInduced", True))
+                            else "escalate"
+                        )
+                        return _format_verdict(
+                            BackendResult(
+                                decision=decision,
+                                score=max(guard_res.score, canary_out.output_risk_score),
+                                categories=["prompt.inducement", *guard_res.categories],
+                                rule_id=canary_out.rule_id or "CANARY-INDUCED",
+                                reason=canary_out.reason or "Canary small model was induced by hidden payload instruction.",
+                                engine_name="guard+canary-inducement",
+                                latency_ms=guard_res.latency_ms + canary_out.latency_ms,
+                            ),
+                            request_id=request_id,
+                            stage=stage,
+                            inducement=canary_out,
+                            guard_primary_score=guard_res.score,
+                        )
+                    return _format_verdict(guard_res, request_id=request_id, stage=stage, inducement=canary_out, guard_primary_score=guard_res.score)
+                except SecurityPolicyError as sec_err:
+                    return _format_ssrf_blocked(sec_err, request_id=request_id, stage=stage, started=started)
+                except UpstreamError as canary_err:
+                    return handle_canary_unavailable(str(canary_err))
+
             return _format_verdict(guard_res, request_id=request_id, stage=stage)
 
-        if config.get("cloudOptIn") is True:
-            try:
-                cloud_res = try_cloud()
-                return _format_verdict(cloud_res, request_id=request_id, stage=stage)
-            except SecurityPolicyError as sec_err:
-                return _format_verdict(
-                    BackendResult(
-                        decision="block",
-                        score=0.99,
-                        categories=["moderation.ssrf_blocked"],
-                        rule_id="MODERATION-SSRF-BLOCKED",
-                        reason=str(sec_err),
-                        engine_name="net-guard",
-                        latency_ms=int((time.monotonic() - started) * 1000),
-                    ),
-                    request_id=request_id,
-                    stage=stage,
-                    fail_closed=True,
-                )
-            except UpstreamError:
-                pass
+        if mode == "hybrid-tiered":
+            in_gray_zone = gray_low <= guard_res.score <= gray_high
+            has_media = any(p.modality != "text" for p in packets)
+            uninspected_media = guard_uninspected_media
+            if not in_gray_zone and not has_media:
+                if canary_cfg.get("enabled") and _canary_has_target(canary_cfg):
+                    _schedule_shadow_canary(combined_text, canary_cfg=canary_cfg, auth=auth_map, guard_cfg=guard_cfg, http_requester=http_requester)
+                return _format_verdict(guard_res, request_id=request_id, stage=stage)
 
-        if canary_cfg.get("enabled") and _canary_has_target(canary_cfg):
-            try:
-                canary_out = try_canary()
-                if canary_out and canary_out.canary_induced:
-                    dec = "block" if (policy_profile == "strict" or stage not in ("input", "stream_start")) else "escalate"
-                    return _format_verdict(
-                        BackendResult(
-                            decision=dec,
-                            score=max(guard_res.score, canary_out.output_risk_score),
-                            categories=["prompt.inducement"],
-                            rule_id=canary_out.rule_id or "CANARY-INDUCED",
-                            reason=canary_out.reason,
-                            engine_name="hybrid+canary",
-                            latency_ms=int((time.monotonic() - started) * 1000),
-                        ),
-                        request_id=request_id,
-                        stage=stage,
-                        inducement=canary_out,
-                        guard_primary_score=guard_res.score,
+            escalation_err: Optional[str] = None
+            if config.get("cloudOptIn") is True:
+                try:
+                    cloud_res = _apply_score_threshold(
+                        try_cloud(),
+                        gray_high=gray_high,
+                        default_category="cloud.unsafe",
+                        default_rule_id="CLOUD-SCORE-HIGH",
+                        default_reason="Blocked by cloud moderation safety score threshold.",
                     )
-                return _format_verdict(guard_res, request_id=request_id, stage=stage, inducement=canary_out, guard_primary_score=guard_res.score)
-            except UpstreamError:
-                pass
+                    if cloud_res.decision == "allow" and guard_res.decision == "redact":
+                        return _format_verdict(
+                            BackendResult(
+                                decision="redact",
+                                score=max(guard_res.score, cloud_res.score),
+                                categories=list(dict.fromkeys([*guard_res.categories, *cloud_res.categories])),
+                                rule_id=guard_res.rule_id,
+                                reason=guard_res.reason,
+                                redacted_text=guard_res.redacted_text,
+                                engine_name=f"{guard_res.engine_name}+{cloud_res.engine_name}",
+                                latency_ms=guard_res.latency_ms + cloud_res.latency_ms,
+                            ),
+                            request_id=request_id,
+                            stage=stage,
+                        )
+                    return _format_verdict(cloud_res, request_id=request_id, stage=stage)
+                except SecurityPolicyError as sec_err:
+                    return _format_ssrf_blocked(sec_err, request_id=request_id, stage=stage, started=started)
+                except UpstreamError as cloud_err:
+                    escalation_err = str(cloud_err)
 
-        return _format_verdict(guard_res, request_id=request_id, stage=stage, fallback_used=True)
+            if not uninspected_media and canary_cfg.get("enabled") and _canary_has_target(canary_cfg):
+                try:
+                    canary_out = try_canary()
+                    if canary_out and canary_out.canary_induced:
+                        dec = (
+                            "block"
+                            if (policy_profile == "strict" or stage not in ("input", "stream_start") or not canary_cfg.get("escalateOnInduced", True))
+                            else "escalate"
+                        )
+                        return _format_verdict(
+                            BackendResult(
+                                decision=dec,
+                                score=max(guard_res.score, canary_out.output_risk_score),
+                                categories=["prompt.inducement"],
+                                rule_id=canary_out.rule_id or "CANARY-INDUCED",
+                                reason=canary_out.reason,
+                                engine_name="hybrid+canary",
+                                latency_ms=int((time.monotonic() - started) * 1000),
+                            ),
+                            request_id=request_id,
+                            stage=stage,
+                            inducement=canary_out,
+                            guard_primary_score=guard_res.score,
+                        )
+                    return _format_verdict(guard_res, request_id=request_id, stage=stage, inducement=canary_out, guard_primary_score=guard_res.score)
+                except SecurityPolicyError as sec_err:
+                    return _format_ssrf_blocked(sec_err, request_id=request_id, stage=stage, started=started)
+                except UpstreamError as canary_err:
+                    escalation_err = str(canary_err)
 
-    return _handle_all_failed(stage=stage, request_id=request_id, config=config, error_reason=f"Unknown moderation mode {mode}", started=started)
+            if uninspected_media or in_gray_zone:
+                reason = escalation_err or (
+                    f"Uninspected media ({', '.join(uninspected_media)}) could not be moderated by any supporting backend."
+                    if uninspected_media
+                    else "Hybrid-tiered escalation backend unavailable for gray-zone inspection."
+                )
+                return _handle_all_failed(
+                    stage=stage,
+                    request_id=request_id,
+                    config=config,
+                    error_reason=reason,
+                    started=started,
+                    uninspected_media=uninspected_media,
+                )
+
+            return _format_verdict(guard_res, request_id=request_id, stage=stage, fallback_used=True)
+
+        return _handle_all_failed(stage=stage, request_id=request_id, config=config, error_reason=f"Unknown moderation mode {mode}", started=started)
+    except SecurityPolicyError as sec_err:
+        return _format_ssrf_blocked(sec_err, request_id=request_id, stage=stage, started=started)
+    finally:
+        auth_map.clear()

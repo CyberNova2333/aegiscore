@@ -8,13 +8,14 @@ import datetime
 import hashlib
 import hmac
 import json
+import math
 import time
 import urllib.parse
 from typing import Any, Dict, List, Optional
 
 from ..media_sanitizer import SanitizedPacket
-from ..net_guard import HttpRequester, UpstreamError, safe_http_request
-from .common import BackendResult, sanitize_category
+from ..net_guard import HttpRequester, SecurityPolicyError, UpstreamError, resolve_pinned_target, safe_http_request
+from .common import BackendResult, is_svg_packet, parse_json_object, sanitize_category
 
 
 def _hmac_sha256_bytes(key: bytes, msg: str) -> bytes:
@@ -25,6 +26,8 @@ def _sign_tc3(
     *,
     service: str,
     host: str,
+    canonical_uri: str = "/",
+    canonical_query: str = "",
     action: str,
     version: str,
     region: str,
@@ -35,9 +38,9 @@ def _sign_tc3(
     timestamp = int(time.time())
     date = datetime.datetime.fromtimestamp(timestamp, datetime.timezone.utc).strftime("%Y-%m-%d")
     hashed_payload = hashlib.sha256(body_bytes).hexdigest()
-    canonical_headers = f"content-type:application/json; charset=utf-8\nhost:{host}\nx-tc-action:{action.lower()}\n"
+    canonical_headers = f"content-type:application/json; charset=utf-8\nhost:{host.lower()}\nx-tc-action:{action.lower()}\n"
     signed_headers = "content-type;host;x-tc-action"
-    canonical_request = f"POST\n/\n\n{canonical_headers}\n{signed_headers}\n{hashed_payload}"
+    canonical_request = f"POST\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{hashed_payload}"
     credential_scope = f"{date}/{service}/tc3_request"
     hashed_canonical = hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
     string_to_sign = f"TC3-HMAC-SHA256\n{timestamp}\n{credential_scope}\n{hashed_canonical}"
@@ -59,12 +62,20 @@ def _sign_tc3(
 def _resolve_tencent_url(service: str, endpoint_override: Optional[str]) -> str:
     if not endpoint_override:
         return f"https://{service}.tencentcloudapi.com/"
-    parsed = urllib.parse.urlsplit(endpoint_override)
-    host = parsed.hostname or ""
+    try:
+        parsed = urllib.parse.urlsplit(endpoint_override)
+        if parsed.username or parsed.password:
+            raise SecurityPolicyError("Endpoint URL must not embed credentials.")
+        host = parsed.hostname or ""
+        port = parsed.port
+    except SecurityPolicyError:
+        raise
+    except ValueError as exc:
+        raise SecurityPolicyError(f"Endpoint URL is malformed: {exc}") from exc
     for prefix in ("tms.", "ims.", "ams.", "vms."):
         if host.startswith(prefix) and not host.startswith(f"{service}."):
             new_host = f"{service}.{host[len(prefix):]}"
-            netloc = f"{new_host}:{parsed.port}" if parsed.port else new_host
+            netloc = f"{new_host}:{port}" if port else new_host
             return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path or "/", parsed.query, parsed.fragment))
     return endpoint_override
 
@@ -82,20 +93,41 @@ def _call_tencent_api(
     http_requester: Optional[HttpRequester],
 ) -> Dict[str, Any]:
     url = _resolve_tencent_url(service, endpoint_override)
-    host = urllib.parse.urlparse(url).netloc
+    target = resolve_pinned_target(
+        url,
+        allow_loopback_http=False,
+        allow_private_network=False,
+        resolve_dns=False,
+    )
+    host = target.host_header
+    canonical_uri = target.request_target.split("?", 1)[0]
+    canonical_query = target.parsed.query or ""
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = _sign_tc3(
-        service=service, host=host, action=action, version=version, region=region, body_bytes=body_bytes, secret_id=secret_id, secret_key=secret_key
+        service=service,
+        host=host,
+        canonical_uri=canonical_uri,
+        canonical_query=canonical_query,
+        action=action,
+        version=version,
+        region=region,
+        body_bytes=body_bytes,
+        secret_id=secret_id,
+        secret_key=secret_key,
     )
     status, _h, raw = safe_http_request(
         url, method="POST", headers=headers, body=body_bytes, timeout_sec=10.0, allow_loopback_http=False, http_requester=http_requester
     )
     if status < 200 or status >= 300:
         raise UpstreamError(f"Tencent {service} HTTP {status}", status_code=status, retryable=(status == 429 or status >= 500))
-    data = json.loads(raw.decode("utf-8"))
-    resp = data.get("Response") or {}
-    if isinstance(resp.get("Error"), dict):
-        raise UpstreamError(f"Tencent API error: {resp['Error'].get('Code')}", retryable=True)
+    data = parse_json_object(raw, provider=f"Tencent {service}", status_code=status)
+    resp = data.get("Response")
+    if not isinstance(resp, dict):
+        raise UpstreamError(f"Tencent {service} response missing Response object.", status_code=status, retryable=True)
+    if resp.get("Error") is not None:
+        err_obj = resp["Error"]
+        err_code = err_obj.get("Code") if isinstance(err_obj, dict) else err_obj
+        raise UpstreamError(f"Tencent API error: {err_code}", retryable=True)
     return resp
 
 
@@ -124,19 +156,32 @@ def run_tencent_tms_moderation(
 
     def absorb(resp: Dict[str, Any], default_rule: str) -> None:
         nonlocal decision, max_score, rule_id, reason
-        suggestion = str(resp.get("Suggestion") or "Pass")
-        lbl = str(resp.get("Label") or "")
+        if not isinstance(resp, dict):
+            raise UpstreamError("Invalid Tencent moderation response item.", retryable=True)
+        raw_suggestion = resp.get("Suggestion")
+        if not isinstance(raw_suggestion, str):
+            raise UpstreamError("Tencent moderation response is missing Suggestion.", retryable=True)
+        suggestion = raw_suggestion.strip().lower()
+        if suggestion not in ("pass", "review", "block"):
+            raise UpstreamError(f"Tencent moderation response has unknown Suggestion: {raw_suggestion}", retryable=True)
+        raw_label = resp.get("Label")
+        if raw_label is not None and not isinstance(raw_label, str):
+            raise UpstreamError("Tencent moderation response has invalid Label.", retryable=True)
+        lbl = (raw_label or "").strip()
         if lbl and lbl.lower() != "normal":
             categories.append(sanitize_category(lbl))
         score_raw = resp.get("Score")
-        if isinstance(score_raw, (int, float)):
-            max_score = max(max_score, float(score_raw) / 100.0 if score_raw > 1 else float(score_raw))
-        if suggestion == "Block":
+        if score_raw is not None:
+            if type(score_raw) not in (int, float) or not math.isfinite(score_raw) or not 0 <= score_raw <= 100:
+                raise UpstreamError("Invalid Tencent moderation Score.", retryable=True)
+            norm_score = float(score_raw) / 100.0 if (type(score_raw) is int or score_raw >= 1.0) else float(score_raw)
+            max_score = max(max_score, norm_score)
+        if suggestion == "block":
             decision = "block"
             max_score = max(max_score, 0.92)
             rule_id = rule_id or default_rule
             reason = reason or f"Blocked by Tencent moderation ({lbl or 'policy'})."
-        elif suggestion == "Review":
+        elif suggestion == "review":
             if stage in ("input", "stream_start"):
                 if decision == "allow":
                     decision = "escalate"
@@ -155,6 +200,8 @@ def run_tencent_tms_moderation(
         absorb(resp, "CLOUD-TENCENT-TMS")
 
     for pkt in packets:
+        if is_svg_packet(pkt):
+            continue
         if pkt.modality == "image" and pkt.raw_bytes:
             resp = _call_tencent_api(
                 service="ims", action="ImageModeration", version="2020-12-29", endpoint_override=endpoint, region=resolved_region,
@@ -174,6 +221,12 @@ def run_tencent_tms_moderation(
         elif pkt.modality == "video" and pkt.raw_bytes:
             raise UpstreamError(
                 "Tencent VMS CreateVideoModerationTask only supports async remote URL tasks; inline raw video bytes are unsupported.",
+                status_code=400,
+                retryable=False,
+            )
+        elif pkt.modality == "document" and pkt.raw_bytes and not pkt.extracted_text:
+            raise UpstreamError(
+                "Tencent moderation does not support raw binary document inspection without extracted text.",
                 status_code=400,
                 retryable=False,
             )

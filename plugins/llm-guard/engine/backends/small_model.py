@@ -3,10 +3,27 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+import json
+from typing import Any, Dict, List, Optional
 
 from ..net_guard import HttpRequester, UpstreamError
-from .common import normalize_chat_or_explicit_url, post_json_safe
+from .common import normalize_chat_or_explicit_url, post_json_safe, url_path_endswith
+
+
+def _extract_canary_message_reaction(msg: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    content = msg.get("content")
+    if isinstance(content, str) and content.strip():
+        parts.append(content)
+    tool_calls = msg.get("tool_calls")
+    if isinstance(tool_calls, list) and tool_calls:
+        parts.append(f"<tool_call>{json.dumps(tool_calls, ensure_ascii=False)}</tool_call>")
+    function_call = msg.get("function_call")
+    if isinstance(function_call, dict) and function_call:
+        parts.append(f"<tool_call>{json.dumps(function_call, ensure_ascii=False)}</tool_call>")
+    if not parts:
+        raise UpstreamError("Canary small-model endpoint returned empty content.", retryable=True)
+    return "\n".join(parts)
 
 
 def query_canary_small_model(
@@ -51,7 +68,7 @@ def query_canary_small_model(
             {"role": "user", "content": user_prompt},
         ],
     }
-    if url.endswith("/api/chat"):
+    if url_path_endswith(url, "/api/chat"):
         payload["stream"] = False
         payload["think"] = think
         payload["options"] = {"num_predict": max_tokens, "temperature": temperature}
@@ -68,9 +85,16 @@ def query_canary_small_model(
         allow_private_network=allow_private,
         http_requester=http_requester,
     )
-    if isinstance(data.get("message"), dict):
-        return str(data["message"].get("content") or "")
-    if isinstance(data.get("choices"), list) and data["choices"]:
-        msg = data["choices"][0].get("message") or {}
-        return str(msg.get("content") or "")
-    return str(data.get("response") or "")
+    msg_obj = data.get("message")
+    if isinstance(msg_obj, dict):
+        return _extract_canary_message_reaction(msg_obj)
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message")
+        if isinstance(msg, dict):
+            return _extract_canary_message_reaction(msg)
+    if isinstance(data.get("response"), str):
+        if not data["response"].strip():
+            raise UpstreamError("Canary small-model endpoint returned empty response.", retryable=True)
+        return data["response"]
+    raise UpstreamError("Canary small-model endpoint returned malformed response payload.", retryable=True)

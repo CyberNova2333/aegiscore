@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from .backends.small_model import query_canary_small_model
-from .net_guard import HttpRequester
+from .net_guard import HttpRequester, UpstreamError
 from .policy_eval import detect_canary_inducement
 
 
@@ -43,10 +43,12 @@ def run_inducement_canary(
         auth=auth,
         http_requester=http_requester,
     )
+    if not isinstance(canary_reaction, str) or not canary_reaction.strip():
+        raise UpstreamError("Canary small-model returned empty reaction.", retryable=True)
 
     extra_score = 0.0
     extra_unsafe = False
-    if guard_rescore_fn is not None and canary_reaction:
+    if guard_rescore_fn is not None:
         extra_score, extra_unsafe = guard_rescore_fn(canary_reaction)
 
     induced, risk_score, rule_id, reason = detect_canary_inducement(

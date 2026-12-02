@@ -19,6 +19,8 @@ from .media_sanitizer import probe_optional_decoders
 from .router import evaluate_inspection, get_shadow_stats
 
 MAX_BODY_BYTES = 24 * 1024 * 1024
+MAX_CONCURRENT_REQUESTS = 64
+REQUEST_SOCKET_TIMEOUT_SEC = 15.0
 SERVICE_TOKEN = os.environ.pop("AEGIS_MODERATION_SERVICE_TOKEN", "") or ""
 
 
@@ -33,25 +35,60 @@ def is_loopback_host(host: str) -> bool:
 
 
 class ModerationHTTPServer(ThreadingHTTPServer):
-    daemon_threads = False
+    daemon_threads = True
+    block_on_close = False
 
-    def __init__(self, address, handler):
+    def __init__(self, address, handler, *, max_concurrent: int = MAX_CONCURRENT_REQUESTS):
         if not is_loopback_host(address[0]):
             raise ValueError("LLM moderation service must bind strictly to a loopback address.")
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
+        self._concurrency_sem = threading.BoundedSemaphore(max(1, int(max_concurrent)))
         super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        if not self._concurrency_sem.acquire(blocking=False):
+            try:
+                request.settimeout(1.0)
+                body = b'{"error":"server_busy"}'
+                resp = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    b"Content-Length: "
+                    + str(len(body)).encode("ascii")
+                    + b"\r\nConnection: close\r\n\r\n"
+                    + body
+                )
+                request.sendall(resp)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._concurrency_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._concurrency_sem.release()
 
 
 def _make_handler():
     class ModerationRequestHandler(BaseHTTPRequestHandler):
         server_version = "AegisModeration/2.0"
+        timeout = REQUEST_SOCKET_TIMEOUT_SEC
 
         def log_message(self, format: str, *args: Any) -> None:
             return
 
         def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
-            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            # Escape JSON string code points so every valid JSON envelope remains serializable.
+            raw = json.dumps(payload, ensure_ascii=True).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
@@ -99,7 +136,14 @@ def _make_handler():
             if content_len <= 0 or content_len > MAX_BODY_BYTES:
                 self._send_json(413, {"error": "payload_too_large"})
                 return
-            raw_body = self.rfile.read(content_len)
+            try:
+                raw_body = self.rfile.read(content_len)
+            except (TimeoutError, socket.timeout, OSError):
+                self.close_connection = True
+                return
+            if len(raw_body) != content_len:
+                self._send_json(400, {"error": "truncated_body"})
+                return
             try:
                 body = json.loads(raw_body.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):

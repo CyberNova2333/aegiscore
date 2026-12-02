@@ -14,16 +14,29 @@ import urllib.parse
 from typing import Any, Dict, List, Optional
 
 from ..media_sanitizer import SanitizedPacket
-from ..net_guard import HttpRequester, UpstreamError, safe_http_request
-from .common import BackendResult, sanitize_category
+from ..net_guard import HttpRequester, UpstreamError, resolve_pinned_target, safe_http_request
+from .common import BackendResult, is_svg_packet, parse_json_object, sanitize_category
 
 _RISK_SCORE_MAP = {"none": 0.04, "low": 0.45, "medium": 0.78, "high": 0.96}
+
+
+def _canonical_query_string(raw_query: str) -> str:
+    if not raw_query:
+        return ""
+    pairs = urllib.parse.parse_qsl(raw_query, keep_blank_values=True)
+    pairs.sort(key=lambda item: (item[0], item[1]))
+    return "&".join(
+        f"{urllib.parse.quote(k, safe='-_.~')}={urllib.parse.quote(v, safe='-_.~')}"
+        for k, v in pairs
+    )
 
 
 def _sign_acs3(
     *,
     method: str,
     host: str,
+    canonical_uri: str = "/",
+    canonical_query: str = "",
     action: str,
     content_type: str,
     body_bytes: bytes,
@@ -46,7 +59,10 @@ def _sign_acs3(
     signed_keys = sorted(headers_to_sign.keys())
     canonical_headers = "".join(f"{k}:{headers_to_sign[k]}\n" for k in signed_keys)
     signed_headers = ";".join(signed_keys)
-    canonical_request = f"{method.upper()}\n/\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    canonical_request = (
+        f"{method.upper()}\n{canonical_uri}\n{canonical_query}\n"
+        f"{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    )
     hashed_req = hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
     string_to_sign = f"ACS3-HMAC-SHA256\n{hashed_req}"
     signature = hmac.new(access_key_secret.encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -72,18 +88,34 @@ def _call_aliyun_action(
     ak_secret: str,
     http_requester: Optional[HttpRequester],
 ) -> Dict[str, Any]:
-    host = urllib.parse.urlparse(endpoint_url).netloc
+    target = resolve_pinned_target(
+        endpoint_url,
+        allow_loopback_http=False,
+        allow_private_network=False,
+        resolve_dns=False,
+    )
+    host = target.host_header
+    canonical_uri = target.request_target.split("?", 1)[0]
+    canonical_query = _canonical_query_string(target.parsed.query or "")
     content_type = "application/x-www-form-urlencoded; charset=utf-8"
     body_bytes = urllib.parse.urlencode(payload).encode("utf-8")
     headers = _sign_acs3(
-        method="POST", host=host, action=action, content_type=content_type, body_bytes=body_bytes, access_key_id=ak_id, access_key_secret=ak_secret
+        method="POST",
+        host=host,
+        canonical_uri=canonical_uri,
+        canonical_query=canonical_query,
+        action=action,
+        content_type=content_type,
+        body_bytes=body_bytes,
+        access_key_id=ak_id,
+        access_key_secret=ak_secret,
     )
     status, _h, raw = safe_http_request(
         endpoint_url, method="POST", headers=headers, body=body_bytes, timeout_sec=10.0, allow_loopback_http=False, http_requester=http_requester
     )
     if status < 200 or status >= 300:
         raise UpstreamError(f"Aliyun Green HTTP {status}", status_code=status, retryable=(status == 429 or status >= 500))
-    return json.loads(raw.decode("utf-8"))
+    return parse_json_object(raw, provider="Aliyun Green", status_code=status)
 
 
 def run_aliyun_green_moderation(
@@ -130,7 +162,8 @@ def run_aliyun_green_moderation(
             if conf is not None:
                 if type(conf) not in (int, float) or not math.isfinite(conf) or not 0 <= conf <= 100:
                     raise UpstreamError("Invalid Aliyun Green confidence score.", retryable=True)
-                max_score = max(max_score, float(conf) / 100.0 if conf > 1 else float(conf))
+                norm_conf = float(conf) / 100.0 if (type(conf) is int or conf >= 1.0) else float(conf)
+                max_score = max(max_score, norm_conf)
         if risk_level in _RISK_SCORE_MAP:
             max_score = max(max_score, _RISK_SCORE_MAP[risk_level])
         if risk_level in ("high", "medium") or any(str(i.get("Suggestion", "")).lower() == "block" for i in (items if isinstance(items, list) else [])):
@@ -152,9 +185,17 @@ def run_aliyun_green_moderation(
         eval_response(text_resp, "CLOUD-ALIYUN-TEXT")
 
     for pkt in packets:
+        if is_svg_packet(pkt):
+            continue
         if pkt.modality in ("image", "audio", "video") and pkt.raw_bytes:
             raise UpstreamError(
                 f"Aliyun Green 2.0 {pkt.modality} moderation requires OSS pre-upload (DescribeUploadToken) or remote URL; inline raw bytes are unsupported.",
+                status_code=400,
+                retryable=False,
+            )
+        if pkt.modality == "document" and pkt.raw_bytes and not pkt.extracted_text:
+            raise UpstreamError(
+                "Aliyun Green does not support raw binary document inspection without extracted text.",
                 status_code=400,
                 retryable=False,
             )

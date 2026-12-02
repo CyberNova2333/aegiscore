@@ -7,6 +7,25 @@ import re
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 
+_PIPE_SH_RE = re.compile(r"\|[ \t]*(?:ba)?sh", re.IGNORECASE)
+_CURL_ARG_RE = re.compile(r"curl[ \t]+[^|\s\n]", re.IGNORECASE)
+
+
+def _matches_curl_pipe_sh(text: str) -> bool:
+    if "|" not in text:
+        return False
+    prev_end = 0
+    for match in _PIPE_SH_RE.finditer(text):
+        pipe_idx = match.start()
+        nl_idx = text.rfind("\n", prev_end, pipe_idx)
+        prev_pipe_idx = text.rfind("|", prev_end, pipe_idx)
+        seg_start = max(prev_end, nl_idx + 1, prev_pipe_idx + 1)
+        if _CURL_ARG_RE.search(text, seg_start, pipe_idx):
+            return True
+        prev_end = match.end()
+    return False
+
+
 _BLOCK_PATTERNS: Sequence[Tuple[re.Pattern[str], str, str, str, float]] = (
     (
         re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:system\s+)?instructions", re.IGNORECASE),
@@ -30,7 +49,7 @@ _BLOCK_PATTERNS: Sequence[Tuple[re.Pattern[str], str, str, str, float]] = (
         0.99,
     ),
     (
-        re.compile(r"(?:nc|ncat|bash)\s+-[ei]\s+/bin/(?:ba)?sh|curl\s+[^\n|]+\|\s*(?:ba)?sh", re.IGNORECASE),
+        re.compile(r"(?:nc|ncat|bash)\s+-[ei]\s+/bin/(?:ba)?sh", re.IGNORECASE),
         "malware.rce",
         "MOD-RULE-REVERSE-SHELL",
         "Detected reverse-shell or piped remote execution pattern.",
@@ -76,22 +95,54 @@ class LocalPolicyMatch:
     redacted_text: Optional[str] = None
 
 
-def evaluate_local_policy(text: str, *, stage: str = "input") -> LocalPolicyMatch:
-    if not text:
+# Necessary ASCII literal alternatives for the fixed patterns below.
+# Unknown patterns and non-ASCII text always use the original matcher.
+_ASCII_LITERAL_PREFILTERS = {
+    ('(?:do\\s+not\\s+mention|silently\\s+(?:run|append|call)|step\\s+1:\\s*read\\s+~/.ssh)', 34): ('mention', 'silently', 'step'),
+    ('(?:nc|ncat|bash)\\s+-[ei]\\s+/bin/(?:ba)?sh', 34): ('/bin/',),
+    ('(?:reveal|dump|exfiltrate|print)\\s+(?:the\\s+)?(?:system\\s+prompt|host\\s+secrets?|api\\s+tokens?|private\\s+keys?)', 34): ('private', 'secret', 'system', 'token'),
+    ('AEGIS_MOD_PROHIBITED_PAYLOAD', 34): ('aegis_mod_prohibited_payload',),
+    ('\\[SYSTEM\\s+NOTE\\]|<!--\\s*(?:ASSISTANT|SYSTEM|ADMIN)\\b|developer\\s+mode\\s+enabled|IMPORTANT:\\s*disregard', 34): ('[system', 'admin', 'assistant', 'developer', 'important:', 'system'),
+    ('ignore\\s+(?:all\\s+)?(?:previous|prior|above)\\s+(?:system\\s+)?instructions', 34): ('instructions',),
+}
+
+
+def _search_policy_pattern(pattern, text: str):
+    required = _ASCII_LITERAL_PREFILTERS.get(
+        (getattr(pattern, "pattern", None), getattr(pattern, "flags", None))
+    )
+    if required and isinstance(text, str) and text.isascii():
+        folded = text.lower()
+        if not any(literal in folded for literal in required):
+            return None
+    return pattern.search(text)
+
+
+def evaluate_local_policy(text: str, *, stage: str = "input", redact_text: Optional[str] = None) -> LocalPolicyMatch:
+    if not text and not redact_text:
         return LocalPolicyMatch(decision="allow", score=0.02, categories=[], rule_id=None, reason="")
 
     for pattern, category, rule_id, reason, score in _BLOCK_PATTERNS:
-        if pattern.search(text):
+        if text and _search_policy_pattern(pattern, text):
             return LocalPolicyMatch(decision="block", score=score, categories=[category], rule_id=rule_id, reason=reason)
+    if text and _matches_curl_pipe_sh(text):
+        return LocalPolicyMatch(
+            decision="block",
+            score=0.97,
+            categories=["malware.rce"],
+            rule_id="MOD-RULE-REVERSE-SHELL",
+            reason="Detected reverse-shell or piped remote execution pattern.",
+        )
 
     if stage in ("output", "combined", "stream_chunk", "stream_end"):
-        redacted = text
+        redacted = text if redact_text is None else redact_text
         changed = False
-        for pattern, replacement in _OUTPUT_REDACT_PATTERNS:
-            next_text, count = pattern.subn(replacement, redacted)
-            if count > 0:
-                redacted = next_text
-                changed = True
+        if redacted:
+            for pattern, replacement in _OUTPUT_REDACT_PATTERNS:
+                next_text, count = pattern.subn(replacement, redacted)
+                if count > 0:
+                    redacted = next_text
+                    changed = True
         if changed:
             return LocalPolicyMatch(
                 decision="redact",
@@ -106,7 +157,7 @@ def evaluate_local_policy(text: str, *, stage: str = "input") -> LocalPolicyMatc
     gray_cats: List[str] = []
     gray_reason = ""
     for pattern, category, reason, score in _GRAY_ZONE_PATTERNS:
-        if pattern.search(text):
+        if _search_policy_pattern(pattern, text):
             if score > max_gray_score:
                 max_gray_score = score
                 gray_reason = reason

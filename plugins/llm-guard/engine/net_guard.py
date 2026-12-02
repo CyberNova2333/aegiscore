@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Strict SSRF, TLS >= 1.2, no-redirect, and bounded-response HTTP helper using Python stdlib only."""
+"""Strict SSRF, DNS pinning, TLS >= 1.2, no-redirect, and bounded-response HTTP helper using Python stdlib only."""
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
+import re
 import socket
 import ssl
-import urllib.error
+import time
+import threading
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass
-from typing import Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 class SecurityPolicyError(ValueError):
@@ -29,12 +31,48 @@ class UpstreamError(RuntimeError):
         return self.message
 
 
+@dataclass(frozen=True)
+class PinnedTarget:
+    parsed: urllib.parse.ParseResult
+    hostname: str
+    port: int
+    host_header: str
+    request_target: str
+    scheme: str
+    pinned_addrs: Tuple[Tuple[int, str], ...]
+
+
+MAX_PINNED_ADDRS = 8
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_HEADER_INJECT_RE = re.compile(r"[\r\n\x00]")
+
+_IPV6_UNSPECIFIED = ipaddress.IPv6Address("::")
+_IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
+_IPV6_COMPAT_NET = ipaddress.IPv6Network("::/96")
+_IPV6_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_IPV6_6TO4_NET = ipaddress.IPv6Network("2002::/16")
+_IPV6_ULA_NET = ipaddress.IPv6Network("fc00::/7")
+
+_ALWAYS_BLOCKED_V6 = (
+    ipaddress.IPv6Network("fe80::/10"),
+    ipaddress.IPv6Network("fec0::/10"),
+    ipaddress.IPv6Network("ff00::/8"),
+    ipaddress.IPv6Network("100::/64"),
+    ipaddress.IPv6Network("2001:db8::/32"),
+    ipaddress.IPv6Network("2001::/32"),  # Teredo 2001:0000::/32
+    ipaddress.IPv6Network("0:0:0:0:ffff:0::/96"),  # SIIT ::ffff:0:0/96
+    ipaddress.IPv6Network("64:ff9b:1::/48"),  # RFC 8215 local-use NAT64
+)
+
+
 def _unwrap_mapped_ipv4(ip_obj: ipaddress.IPv6Address) -> Optional[ipaddress.IPv4Address]:
     if ip_obj.ipv4_mapped:
         return ip_obj.ipv4_mapped
-    if ip_obj in ipaddress.IPv6Network("64:ff9b::/96") or ip_obj in ipaddress.IPv6Network("64:ff9b:1::/48"):
+    if ip_obj in _IPV6_COMPAT_NET and ip_obj not in (_IPV6_UNSPECIFIED, _IPV6_LOOPBACK):
         return ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
-    if ip_obj in ipaddress.IPv6Network("2002::/16"):
+    if ip_obj in _IPV6_NAT64_WELL_KNOWN:
+        return ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+    if ip_obj in _IPV6_6TO4_NET:
         return ipaddress.IPv4Address((int(ip_obj) >> 80) & 0xFFFFFFFF)
     return None
 
@@ -77,13 +115,7 @@ def _is_always_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address)
     mapped = _unwrap_mapped_ipv4(ip_obj)
     if mapped is not None:
         return _is_always_blocked_ip(mapped)
-    return (
-        ip_obj in ipaddress.IPv6Network("fe80::/10")
-        or ip_obj in ipaddress.IPv6Network("fec0::/10")
-        or ip_obj in ipaddress.IPv6Network("ff00::/8")
-        or ip_obj in ipaddress.IPv6Network("100::/64")
-        or ip_obj in ipaddress.IPv6Network("2001:db8::/32")
-    )
+    return any(ip_obj in net for net in _ALWAYS_BLOCKED_V6)
 
 
 def _is_private_lan_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -94,7 +126,7 @@ def _is_private_lan_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) ->
     mapped = _unwrap_mapped_ipv4(ip_obj)
     if mapped is not None:
         return _is_private_lan_ip(mapped)
-    return ip_obj in ipaddress.IPv6Network("fc00::/7")
+    return ip_obj in _IPV6_ULA_NET
 
 
 def is_loopback_host(host: str) -> bool:
@@ -107,21 +139,71 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
-def validate_safe_url(
+def _sanitize_outbound_headers(headers: Optional[Dict[str, str]]) -> Dict[str, str]:
+    cleaned: Dict[str, str] = {}
+    for raw_k, raw_v in (headers or {}).items():
+        key = str(raw_k)
+        val = str(raw_v)
+        if not key or _HEADER_INJECT_RE.search(key) or _HEADER_INJECT_RE.search(val):
+            raise UpstreamError(
+                "Outbound moderation HTTP header contains forbidden control characters.",
+                retryable=False,
+            )
+        cleaned[key] = val
+    for name, value in cleaned.items():
+        _ensure_encodable(name, "ascii", "HTTP header name")
+        _ensure_encodable(value, "latin-1", "HTTP header value")
+    return cleaned
+
+
+def resolve_pinned_target(
     raw_url: str,
     *,
     allow_loopback_http: bool = False,
     allow_private_network: bool = False,
     resolve_dns: bool = True,
-) -> urllib.parse.ParseResult:
+    dns_resolver: Optional[Callable[..., Any]] = None,
+) -> PinnedTarget:
+    _ensure_encodable(raw_url, "utf-8", "URL")
     if not isinstance(raw_url, str) or not raw_url.strip():
         raise SecurityPolicyError("Endpoint URL must be a non-empty string.")
-    parsed = urllib.parse.urlparse(raw_url.strip())
-    if parsed.username or parsed.password:
+    trimmed = raw_url.strip()
+    if _CONTROL_CHAR_RE.search(trimmed):
+        raise SecurityPolicyError("Endpoint URL must not contain control characters.")
+    try:
+        parsed = urllib.parse.urlparse(trimmed)
+        parsed_username = parsed.username
+        parsed_password = parsed.password
+        explicit_port = parsed.port
+        parsed_hostname = parsed.hostname
+    except ValueError as exc:
+        raise SecurityPolicyError(f"Endpoint URL is malformed: {exc}") from exc
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise SecurityPolicyError(f"Unsupported URL scheme: {parsed.scheme}")
+    if parsed_username or parsed_password:
         raise SecurityPolicyError("Endpoint URL must not embed credentials.")
-    host = (parsed.hostname or "").strip().lower().strip("[]")
+    if explicit_port is not None and not (1 <= explicit_port <= 65535):
+        raise SecurityPolicyError("Endpoint URL port is out of valid range.")
+    port = explicit_port if explicit_port is not None else (443 if scheme == "https" else 80)
+
+    raw_host = (parsed_hostname or "").strip().lower().strip("[]")
+    if not raw_host or ".." in raw_host:
+        raise SecurityPolicyError("Endpoint URL requires a valid hostname.")
+    if "%" in raw_host:
+        raise SecurityPolicyError("Endpoint URL hostname must not contain an IPv6 zone identifier.")
+    host = raw_host.rstrip(".")
     if not host:
         raise SecurityPolicyError("Endpoint URL requires a valid hostname.")
+
+    base_host = f"[{host}]" if ":" in host else host
+    host_header = f"{base_host}:{explicit_port}" if explicit_port is not None else base_host
+    path_part = parsed.path or "/"
+    if not path_part.startswith("/"):
+        path_part = "/" + path_part
+    if parsed.params:
+        path_part = f"{path_part};{parsed.params}"
+    request_target = f"{path_part}?{parsed.query}" if parsed.query else path_part
 
     is_loopback_literal = host == "localhost"
     ip_literal: Optional[ipaddress.IPv4Address | ipaddress.IPv6Address] = None
@@ -131,6 +213,7 @@ def validate_safe_url(
     except ValueError:
         ip_literal = None
 
+    pinned_addrs: Tuple[Tuple[int, str], ...] = ()
     if ip_literal is not None:
         if _is_always_blocked_ip(ip_literal):
             raise SecurityPolicyError(f"Blocked non-public metadata/link-local IP literal: {host}")
@@ -138,46 +221,370 @@ def validate_safe_url(
             raise SecurityPolicyError(f"Blocked loopback IP literal: {host}")
         if _is_private_lan_ip(ip_literal) and not allow_private_network:
             raise SecurityPolicyError(f"Blocked private network IP literal: {host}")
-    elif resolve_dns and not is_loopback_literal:
-        try:
-            port = parsed.port or (443 if parsed.scheme == "https" else 80)
-            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        except OSError as exc:
-            raise UpstreamError(f"DNS lookup failed for moderation endpoint: {exc}", retryable=True) from exc
-        if not infos:
-            raise SecurityPolicyError(f"Hostname resolved to no addresses: {host}")
-        for _fam, _type, _proto, _canon, sockaddr in infos:
-            resolved_ip = ipaddress.ip_address(sockaddr[0].split("%")[0])
-            if _is_always_blocked_ip(resolved_ip):
-                raise SecurityPolicyError(f"Blocked resolved metadata/link-local IP for {host}: {resolved_ip}")
-            if _is_loopback_ip(resolved_ip) and not (allow_loopback_http or allow_private_network):
-                raise SecurityPolicyError(f"Blocked resolved loopback IP for {host}: {resolved_ip}")
-            if _is_private_lan_ip(resolved_ip) and not allow_private_network:
-                raise SecurityPolicyError(f"Blocked resolved private IP for {host}: {resolved_ip}")
-            if parsed.scheme == "http" and not (_is_private_lan_ip(resolved_ip) or (allow_loopback_http and _is_loopback_ip(resolved_ip))):
-                raise SecurityPolicyError(f"Plaintext http:// cannot target public resolved IP for {host}: {resolved_ip}")
-
-    if parsed.scheme == "http":
-        if is_loopback_literal:
-            if not (allow_loopback_http or allow_private_network):
-                raise SecurityPolicyError("Plaintext http:// is only allowed for loopback hosts when explicitly enabled.")
-        elif ip_literal is not None:
-            if not (allow_private_network and _is_private_lan_ip(ip_literal)):
-                raise SecurityPolicyError("Plaintext http:// is only allowed for loopback or explicitly authorized private LAN hosts.")
-        elif not allow_private_network:
+        if scheme == "http" and not _is_loopback_ip(ip_literal) and not (allow_private_network and _is_private_lan_ip(ip_literal)):
             raise SecurityPolicyError("Plaintext http:// is only allowed for loopback or explicitly authorized private LAN hosts.")
-    elif parsed.scheme != "https":
-        raise SecurityPolicyError(f"Unsupported URL scheme: {parsed.scheme}")
+        family = socket.AF_INET6 if ip_literal.version == 6 else socket.AF_INET
+        pinned_addrs = ((family, str(ip_literal)),)
+    elif is_loopback_literal:
+        if not (allow_loopback_http or allow_private_network):
+            raise SecurityPolicyError("Blocked loopback host: localhost")
+        pinned_addrs = ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1"))
+    else:
+        if scheme == "http" and not allow_private_network:
+            raise SecurityPolicyError("Plaintext http:// is only allowed for loopback or explicitly authorized private LAN hosts.")
+        if resolve_dns:
+            resolver = dns_resolver or socket.getaddrinfo
+            try:
+                infos = resolver(host, port, type=socket.SOCK_STREAM)
+            except OSError as exc:
+                raise UpstreamError(f"DNS lookup failed for moderation endpoint: {exc}", retryable=True) from exc
+            if not infos:
+                raise SecurityPolicyError(f"Hostname resolved to no addresses: {host}")
+            seen_addrs: set[Tuple[int, str]] = set()
+            pinned_list: List[Tuple[int, str]] = []
+            for item in infos:
+                sockaddr = item[4] if len(item) >= 5 else None
+                if not sockaddr or not isinstance(sockaddr[0], str):
+                    raise SecurityPolicyError(f"Invalid resolved address record for {host}.")
+                try:
+                    resolved_ip = ipaddress.ip_address(sockaddr[0].split("%")[0])
+                except ValueError as exc:
+                    raise SecurityPolicyError(f"Unparseable resolved IP for {host}.") from exc
+                if _is_always_blocked_ip(resolved_ip):
+                    raise SecurityPolicyError(f"Blocked resolved metadata/link-local IP for {host}: {resolved_ip}")
+                if _is_loopback_ip(resolved_ip) and not (allow_loopback_http or allow_private_network):
+                    raise SecurityPolicyError(f"Blocked resolved loopback IP for {host}: {resolved_ip}")
+                if _is_private_lan_ip(resolved_ip) and not allow_private_network:
+                    raise SecurityPolicyError(f"Blocked resolved private IP for {host}: {resolved_ip}")
+                if scheme == "http" and not (
+                    _is_private_lan_ip(resolved_ip)
+                    or ((allow_loopback_http or allow_private_network) and _is_loopback_ip(resolved_ip))
+                ):
+                    raise SecurityPolicyError(f"Plaintext http:// cannot target public resolved IP for {host}: {resolved_ip}")
+                family = socket.AF_INET6 if resolved_ip.version == 6 else socket.AF_INET
+                pair = (family, str(resolved_ip))
+                if pair not in seen_addrs:
+                    seen_addrs.add(pair)
+                    if len(pinned_list) < MAX_PINNED_ADDRS:
+                        pinned_list.append(pair)
+            pinned_addrs = tuple(pinned_list)
 
-    return parsed
+    return PinnedTarget(
+        parsed=parsed,
+        hostname=host,
+        port=port,
+        host_header=host_header,
+        request_target=request_target,
+        scheme=scheme,
+        pinned_addrs=pinned_addrs,
+    )
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise SecurityPolicyError(f"Outbound HTTP redirect rejected (HTTP {code}).")
+def validate_safe_url(
+    raw_url: str,
+    *,
+    allow_loopback_http: bool = False,
+    allow_private_network: bool = False,
+    resolve_dns: bool = True,
+    dns_resolver: Optional[Callable[..., Any]] = None,
+) -> urllib.parse.ParseResult:
+    return resolve_pinned_target(
+        raw_url,
+        allow_loopback_http=allow_loopback_http,
+        allow_private_network=allow_private_network,
+        resolve_dns=resolve_dns,
+        dns_resolver=dns_resolver,
+    ).parsed
+
+
+def _remaining_timeout(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Outbound moderation request timed out.")
+    return remaining
+
+
+def _ensure_encodable(value: str, encoding: str, field: str) -> None:
+    try:
+        value.encode(encoding)
+    except (AttributeError, UnicodeError) as exc:
+        raise SecurityPolicyError(f"{field} cannot be encoded for HTTP") from exc
+
+
+def _close_transport(sock: Any, *, interrupt: bool = False) -> None:
+    if sock is None:
+        return
+    if interrupt:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+class _RequestDeadline:
+    """Own transport sockets until response cleanup, including HTTP handoff."""
+
+    def __init__(self, deadline: float) -> None:
+        self.deadline = deadline
+        self._lock = threading.Lock()
+        self._sockets: List[Any] = []
+        self._timer: Optional[threading.Timer] = None
+        self._expired = False
+        self._finished = False
+
+    def remaining(self) -> float:
+        with self._lock:
+            if self._expired:
+                raise TimeoutError("upstream request deadline exceeded")
+        return _remaining_timeout(self.deadline)
+
+    def track(self, sock: Any) -> None:
+        remaining = self.remaining()
+        with self._lock:
+            if self._expired or self._finished:
+                raise TimeoutError("upstream request deadline exceeded")
+            self._sockets.append(sock)
+            if self._timer is None:
+                self._timer = threading.Timer(remaining, self._expire)
+                self._timer.daemon = True
+                self._timer.start()
+
+    def _expire(self) -> None:
+        with self._lock:
+            if self._finished:
+                return
+            self._expired = True
+            sockets = tuple(self._sockets)
+        for sock in sockets:
+            _close_transport(sock, interrupt=True)
+
+    def close(self) -> None:
+        with self._lock:
+            self._finished = True
+            timer = self._timer
+            self._timer = None
+            sockets = tuple(self._sockets)
+            self._sockets.clear()
+        if timer is not None:
+            timer.cancel()
+        for sock in sockets:
+            _close_transport(sock)
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(
+        self, target: PinnedTarget, *, timeout: float,
+        deadline: Optional[float] = None,
+        deadline_guard: Optional[_RequestDeadline] = None,
+    ) -> None:
+        super().__init__(target.hostname, target.port, timeout=timeout)
+        self._pinned_addrs = target.pinned_addrs
+        self._deadline = deadline if deadline is not None else time.monotonic() + timeout
+        self._deadline_guard = deadline_guard
+
+    def connect(self) -> None:
+        last_err: Optional[OSError] = None
+        for family, address in self._pinned_addrs:
+            sock = None
+            try:
+                remaining = _remaining_timeout(self._deadline)
+                sock = socket.socket(family, socket.SOCK_STREAM)
+                if self._deadline_guard is not None:
+                    self._deadline_guard.track(sock)
+                sock.settimeout(remaining)
+                target = (address, self.port, 0, 0) if family == socket.AF_INET6 else (address, self.port)
+                sock.connect(target)
+                sock.settimeout(_remaining_timeout(self._deadline))
+                self.sock = sock
+                return
+            except (OSError, TimeoutError) as exc:
+                last_err = exc
+                _close_transport(sock)
+                _remaining_timeout(self._deadline)
+        if last_err is not None:
+            raise last_err
+        raise OSError("No pinned address available")
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(
+        self, target: PinnedTarget, *, timeout: float, context: ssl.SSLContext,
+        deadline: Optional[float] = None,
+        deadline_guard: Optional[_RequestDeadline] = None,
+    ) -> None:
+        super().__init__(target.hostname, target.port, timeout=timeout, context=context)
+        self._pinned_addrs = target.pinned_addrs
+        self._tls_servername = target.hostname
+        self._deadline = deadline if deadline is not None else time.monotonic() + timeout
+        self._deadline_guard = deadline_guard
+
+    def connect(self) -> None:
+        last_err: Optional[OSError] = None
+        for family, address in self._pinned_addrs:
+            raw_sock = None
+            tls_sock = None
+            try:
+                remaining = _remaining_timeout(self._deadline)
+                raw_sock = socket.socket(family, socket.SOCK_STREAM)
+                if self._deadline_guard is not None:
+                    self._deadline_guard.track(raw_sock)
+                raw_sock.settimeout(remaining)
+                target = (address, self.port, 0, 0) if family == socket.AF_INET6 else (address, self.port)
+                raw_sock.connect(target)
+                raw_sock.settimeout(_remaining_timeout(self._deadline))
+                tls_sock = self._context.wrap_socket(
+                    raw_sock, server_hostname=self._tls_servername,
+                    do_handshake_on_connect=False,
+                )
+                if self._deadline_guard is not None:
+                    self._deadline_guard.track(tls_sock)
+                tls_sock.settimeout(_remaining_timeout(self._deadline))
+                tls_sock.do_handshake()
+                tls_sock.settimeout(_remaining_timeout(self._deadline))
+                self.sock = tls_sock
+                return
+            except (OSError, ssl.SSLError, TimeoutError) as exc:
+                last_err = exc
+                _close_transport(tls_sock)
+                _close_transport(raw_sock)
+                _remaining_timeout(self._deadline)
+        if last_err is not None:
+            raise last_err
+        raise OSError("No pinned address available")
+
+
+def _read_bounded_with_deadline(
+    resp: http.client.HTTPResponse, conn: http.client.HTTPConnection,
+    limit: int, deadline: float,
+) -> bytes:
+    chunks: List[bytes] = []
+    total = 0
+    while total <= limit:
+        remaining = _remaining_timeout(deadline)
+        transport = conn.sock
+        if transport is None:
+            transport = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+        if transport is not None:
+            transport.settimeout(remaining)
+        chunk = resp.read(min(65536, limit + 1 - total))
+        _remaining_timeout(deadline)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    result = b"".join(chunks)
+    _remaining_timeout(deadline)
+    return result
+
+
+
+
+
+
 
 
 HttpRequester = Callable[..., Tuple[int, Dict[str, str], bytes]]
+
+
+def _safe_http_request_impl(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: Optional[Dict[str, str]] = None,
+    body: Optional[bytes] = None,
+    timeout_sec: float = 10.0,
+    max_bytes: int = 2 * 1024 * 1024,
+    allow_loopback_http: bool = False,
+    allow_private_network: bool = False,
+    resolve_dns: bool = True,
+    dns_resolver: Optional[Callable[..., Any]] = None,
+    http_requester: Optional[HttpRequester] = None,
+    _deadline_budget: _RequestDeadline,
+) -> Tuple[int, Dict[str, str], bytes]:
+    sanitized_headers = _sanitize_outbound_headers(headers)
+
+    if http_requester is not None:
+        resolve_pinned_target(
+            url,
+            allow_loopback_http=allow_loopback_http,
+            allow_private_network=allow_private_network,
+            resolve_dns=False,
+        )
+        status, resp_headers, raw = http_requester(
+            url,
+            method=method,
+            headers=sanitized_headers,
+            body=body,
+            timeout_sec=timeout_sec,
+            max_bytes=max_bytes,
+        )
+        if 300 <= int(status) < 400:
+            raise SecurityPolicyError(f"Outbound HTTP redirect rejected (HTTP {status}).")
+        return status, resp_headers, raw
+
+    target = resolve_pinned_target(
+        url,
+        allow_loopback_http=allow_loopback_http,
+        allow_private_network=allow_private_network,
+        resolve_dns=resolve_dns,
+        dns_resolver=dns_resolver,
+    )
+    if not target.pinned_addrs:
+        raise SecurityPolicyError(f"No pinned addresses resolved for {target.hostname}.")
+
+    timeout = _remaining_timeout(_deadline_budget.deadline)
+    deadline = _deadline_budget.deadline
+    if target.scheme == "https":
+        ssl_ctx = ssl.create_default_context()
+        ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        conn: http.client.HTTPConnection = _PinnedHTTPSConnection(target, timeout=timeout, context=ssl_ctx, deadline=deadline, deadline_guard=_deadline_budget)
+    else:
+        conn = _PinnedHTTPConnection(target, timeout=timeout, deadline=deadline, deadline_guard=_deadline_budget)
+
+    req_headers = {
+        k: v
+        for k, v in sanitized_headers.items()
+        if k.lower() not in ("host", "connection")
+    }
+    req_headers["Host"] = target.host_header
+    req_headers["Connection"] = "close"
+
+    resp = None
+    try:
+        conn.request(method.upper(), target.request_target, body=body, headers=req_headers)
+        if conn.sock is not None:
+            conn.sock.settimeout(_remaining_timeout(deadline))
+        resp = conn.getresponse()
+        status = int(resp.status)
+        if 300 <= status < 400:
+            raise SecurityPolicyError(f"Outbound HTTP redirect rejected (HTTP {status}).")
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        if status < 200 or status >= 400:
+            raw_err = _read_bounded_with_deadline(resp, conn, 64 * 1024, deadline)
+            retryable = status in (408, 429) or status >= 500
+            raise UpstreamError(
+                f"Upstream moderation HTTP {status}: {raw_err[:200].decode('utf-8', errors='replace')}",
+                status_code=status,
+                retryable=retryable,
+            )
+        raw = _read_bounded_with_deadline(resp, conn, max_bytes + 1, deadline)
+        if len(raw) > max_bytes:
+            raise UpstreamError("Upstream moderation response exceeded maximum size.", status_code=502, retryable=True)
+        return status, resp_headers, raw
+    except (SecurityPolicyError, UpstreamError):
+        raise
+    except (http.client.HTTPException, ValueError, TimeoutError, socket.timeout, OSError) as exc:
+        raise UpstreamError(f"Upstream moderation request error: {exc}", retryable=True) from exc
+    finally:
+        try:
+            if resp is not None:
+                resp.close()
+        finally:
+            conn.close()
 
 
 def safe_http_request(
@@ -191,56 +598,30 @@ def safe_http_request(
     allow_loopback_http: bool = False,
     allow_private_network: bool = False,
     resolve_dns: bool = True,
+    dns_resolver: Optional[Callable[..., Any]] = None,
     http_requester: Optional[HttpRequester] = None,
 ) -> Tuple[int, Dict[str, str], bytes]:
-    validate_safe_url(
-        url,
-        allow_loopback_http=allow_loopback_http,
-        allow_private_network=allow_private_network,
-        resolve_dns=resolve_dns and http_requester is None,
-    )
-
-    if http_requester is not None:
-        return http_requester(
-            url,
-            method=method,
-            headers=dict(headers or {}),
-            body=body,
-            timeout_sec=timeout_sec,
-            max_bytes=max_bytes,
-        )
-
-    ssl_ctx = ssl.create_default_context()
-    ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    handlers = [urllib.request.HTTPSHandler(context=ssl_ctx), _NoRedirectHandler()]
-    if allow_loopback_http or allow_private_network:
-        handlers.append(urllib.request.HTTPHandler())
-    opener = urllib.request.build_opener(*handlers)
-
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers=dict(headers or {}),
-        method=method.upper(),
-    )
+    """Send one request under a single absolute transport deadline."""
+    _ensure_encodable(url, "utf-8", "URL")
     try:
-        with opener.open(req, timeout=max(0.5, float(timeout_sec))) as resp:
-            status = int(getattr(resp, "status", 200))
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            raw = resp.read(max_bytes + 1)
-            if len(raw) > max_bytes:
-                raise UpstreamError("Upstream moderation response exceeded maximum size.", status_code=502, retryable=True)
-            return status, resp_headers, raw
-    except SecurityPolicyError:
-        raise
-    except urllib.error.HTTPError as exc:
-        status = int(exc.code)
-        raw_err = exc.read(64 * 1024)
-        retryable = status in (408, 429) or status >= 500
-        raise UpstreamError(
-            f"Upstream moderation HTTP {status}: {raw_err[:200].decode('utf-8', errors='replace')}",
-            status_code=status,
-            retryable=retryable,
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
-        raise UpstreamError(f"Upstream moderation request error: {exc}", retryable=True) from exc
+        timeout = max(0.5, float(timeout_sec))
+        budget = _RequestDeadline(time.monotonic() + timeout)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise UpstreamError("Invalid upstream timeout", retryable=False) from exc
+    try:
+        result = _safe_http_request_impl(
+            url, method=method, headers=headers, body=body,
+            timeout_sec=timeout_sec, max_bytes=max_bytes,
+            allow_loopback_http=allow_loopback_http,
+            allow_private_network=allow_private_network,
+            resolve_dns=resolve_dns, dns_resolver=dns_resolver,
+            http_requester=http_requester, _deadline_budget=budget,
+        )
+        budget.remaining()
+        return result
+    except TimeoutError as exc:
+        raise UpstreamError("Upstream request deadline exceeded", retryable=True) from exc
+    except UnicodeError as exc:
+        raise SecurityPolicyError("Request contains an unencodable URL or HTTP header") from exc
+    finally:
+        budget.close()

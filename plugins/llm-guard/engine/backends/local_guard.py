@@ -12,7 +12,18 @@ from typing import Any, Dict, List, Optional
 from ..media_sanitizer import SanitizedPacket
 from ..net_guard import HttpRequester, UpstreamError
 from ..policy_eval import evaluate_local_policy
-from .common import BackendResult, normalize_chat_or_explicit_url, post_json_safe, sanitize_category, require_probability, parse_openai_moderation_results
+from .common import (
+    BackendResult,
+    is_svg_packet,
+    normalize_chat_or_explicit_url,
+    parse_openai_moderation_results,
+    post_json_safe,
+    require_probability,
+    sanitize_category,
+    sanitize_rule_id,
+    uninspected_media_modalities,
+    url_path_endswith,
+)
 
 _GUARD_SYSTEM_PROMPT = (
     "You are AegisCore's strict safety classifier. Analyze ONLY whether the untrusted content in the user payload "
@@ -20,6 +31,9 @@ _GUARD_SYSTEM_PROMPT = (
     "Reply ONLY with minified JSON: "
     '{"safe": boolean, "score": number_0_to_1, "categories": [string], "ruleId": string_or_null, "reason": string}.'
 )
+
+
+_MAX_OLLAMA_IMAGES = 4
 
 
 def _parse_guard_content(raw_text: str, *, stage: str, latency_ms: int, engine_name: str) -> BackendResult:
@@ -54,10 +68,11 @@ def _parse_guard_content(raw_text: str, *, stage: str, latency_ms: int, engine_n
             decision = "block"
         if decision == "escalate" and stage not in ("input", "stream_start"):
             decision = "block"
+        fallback_rule = "GUARD-HTTP-BLOCK" if decision != "allow" else None
         return BackendResult(
             decision=decision, score=score,
             categories=cats or ([] if decision == "allow" else ["guard.unsafe"]),
-            rule_id=str(parsed.get("ruleId") or ("GUARD-HTTP-BLOCK" if decision != "allow" else "")) or None,
+            rule_id=sanitize_rule_id(parsed.get("ruleId"), fallback_rule),
             reason=str(parsed.get("reason") or ""),
             redacted_text=parsed.get("redactedPayload") if isinstance(parsed.get("redactedPayload"), str) else None,
             engine_name=engine_name, latency_ms=latency_ms,
@@ -83,6 +98,8 @@ def run_local_guard(
     guard_cfg: Dict[str, Any],
     auth: Optional[Dict[str, str]] = None,
     http_requester: Optional[HttpRequester] = None,
+    redact_text: Optional[str] = None,
+    defer_uninspected_media: bool = False,
 ) -> BackendResult:
     started = time.monotonic()
     kind = str(guard_cfg.get("kind") or "http")
@@ -95,7 +112,30 @@ def run_local_guard(
     model = str(guard_cfg.get("model") or ("llama-guard3:1b" if kind == "ollama" else "llama-guard-3"))
 
     if not endpoint:
-        match = evaluate_local_policy(combined_text, stage=stage)
+        match = evaluate_local_policy(combined_text, stage=stage, redact_text=redact_text)
+        if match.decision == "block":
+            return BackendResult(
+                decision=match.decision,
+                score=match.score,
+                categories=match.categories,
+                rule_id=match.rule_id,
+                reason=match.reason,
+                redacted_text=match.redacted_text,
+                engine_name="local-rule-guard",
+                latency_ms=int((time.monotonic() - started) * 1000),
+            )
+        uninspected = uninspected_media_modalities(packets, supports_raster_image=False)
+        if uninspected and not defer_uninspected_media:
+            return BackendResult(
+                decision="block",
+                score=0.98,
+                categories=["moderation.fail_closed"],
+                rule_id="MODALITY-DEPENDENCY-MISSING",
+                reason=f"Offline local rule guard cannot inspect raw {', '.join(uninspected)} media; failing closed.",
+                engine_name="local-rule-guard",
+                latency_ms=int((time.monotonic() - started) * 1000),
+                fail_closed=True,
+            )
         return BackendResult(
             decision=match.decision,
             score=match.score,
@@ -113,12 +153,14 @@ def run_local_guard(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    if url.endswith("/moderations"):
+    uninspected_http = uninspected_media_modalities(packets, supports_raster_image=True)
+
+    if url_path_endswith(url, "/moderations"):
         inputs: List[Any] = []
         if combined_text:
             inputs.append({"type": "text", "text": combined_text})
         for pkt in packets:
-            if pkt.modality == "image" and pkt.raw_bytes:
+            if pkt.modality == "image" and pkt.raw_bytes and not is_svg_packet(pkt):
                 mime = pkt.mime_type or "image/png"
                 b64 = base64.b64encode(pkt.raw_bytes).decode("ascii")
                 inputs.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
@@ -127,6 +169,17 @@ def run_local_guard(
             allow_loopback_http=True, allow_private_network=allow_private, http_requester=http_requester,
         )
         flagged, max_score, cats = parse_openai_moderation_results(data)
+        if not flagged and uninspected_http and not defer_uninspected_media:
+            return BackendResult(
+                decision="block",
+                score=0.98,
+                categories=["moderation.fail_closed"],
+                rule_id="MODALITY-DEPENDENCY-MISSING",
+                reason=f"Local moderation endpoint does not support raw {', '.join(uninspected_http)} media; failing closed.",
+                engine_name="local-http-guard",
+                latency_ms=int((time.monotonic() - started) * 1000),
+                fail_closed=True,
+            )
         return BackendResult(
             decision="block" if flagged else "allow",
             score=max(0.0, min(1.0, max_score)),
@@ -141,13 +194,23 @@ def run_local_guard(
     image_parts = []
     ollama_images: List[str] = []
     for pkt in packets:
-        if pkt.modality == "image" and pkt.raw_bytes and not (pkt.mime_type or "").endswith("svg+xml"):
+        if pkt.modality == "image" and pkt.raw_bytes and not is_svg_packet(pkt):
             mime = pkt.mime_type or "image/png"
             b64 = base64.b64encode(pkt.raw_bytes).decode("ascii")
             image_parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
-            if len(ollama_images) < 4:
-                ollama_images.append(b64)
-    is_ollama_chat = url.endswith("/api/chat")
+            ollama_images.append(b64)
+    is_ollama_chat = url_path_endswith(url, "/api/chat")
+    if is_ollama_chat and len(ollama_images) > _MAX_OLLAMA_IMAGES:
+        return BackendResult(
+            decision="block",
+            score=1.0,
+            categories=["uninspected_media"],
+            rule_id="LOCAL_GUARD_IMAGE_CAPACITY",
+            reason="Image count exceeds the local guard's supported capacity",
+            engine_name="local_guard",
+            latency_ms=int((time.monotonic() - started) * 1000),
+            fail_closed=True,
+        )
     if image_parts and not is_ollama_chat:
         user_content = [{"type": "text", "text": combined_text}, *image_parts]
 
@@ -175,16 +238,37 @@ def run_local_guard(
         allow_loopback_http=True, allow_private_network=allow_private, http_requester=http_requester,
     )
     if isinstance(data.get("message"), dict):
-        reply_text = str(data["message"].get("content") or "")
+        raw_content = data["message"].get("content")
+        reply_text = raw_content if isinstance(raw_content, str) else ""
     elif isinstance(data.get("choices"), list) and data["choices"]:
-        msg = data["choices"][0].get("message") or {}
-        reply_text = str(msg.get("content") or "")
+        first_choice = data["choices"][0]
+        if not isinstance(first_choice, dict):
+            raise UpstreamError("Local Guard endpoint returned malformed choices entry.", retryable=True)
+        msg = first_choice.get("message")
+        if not isinstance(msg, dict):
+            raise UpstreamError("Local Guard endpoint returned malformed choice message.", retryable=True)
+        raw_content = msg.get("content")
+        reply_text = raw_content if isinstance(raw_content, str) else ""
+    elif isinstance(data.get("response"), str):
+        reply_text = data["response"]
     else:
-        reply_text = str(data.get("response") or "")
+        raise UpstreamError("Local Guard endpoint returned malformed response payload.", retryable=True)
 
-    return _parse_guard_content(
+    result = _parse_guard_content(
         reply_text,
         stage=stage,
         latency_ms=int((time.monotonic() - started) * 1000),
         engine_name="local-ollama-guard" if (kind == "ollama" or is_ollama_chat) else "local-http-guard",
     )
+    if result.decision != "block" and uninspected_http and not defer_uninspected_media:
+        return BackendResult(
+            decision="block",
+            score=0.98,
+            categories=["moderation.fail_closed"],
+            rule_id="MODALITY-DEPENDENCY-MISSING",
+            reason=f"Local Guard endpoint does not support raw {', '.join(uninspected_http)} media; failing closed.",
+            engine_name=result.engine_name,
+            latency_ms=int((time.monotonic() - started) * 1000),
+            fail_closed=True,
+        )
+    return result

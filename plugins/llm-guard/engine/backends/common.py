@@ -3,13 +3,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import re
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from ..net_guard import HttpRequester, UpstreamError, safe_http_request
+from ..media_sanitizer import SanitizedPacket
+from ..net_guard import HttpRequester, SecurityPolicyError, UpstreamError, safe_http_request
+
+_RULE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 
 @dataclass
@@ -22,16 +28,91 @@ class BackendResult:
     redacted_text: Optional[str] = None
     engine_name: str = "backend"
     latency_ms: int = 0
+    fail_closed: Optional[bool] = None
+
+
+def sanitize_rule_id(raw: Any, fallback: Optional[str] = None) -> Optional[str]:
+    if isinstance(raw, str):
+        trimmed = raw.strip()
+        if _RULE_ID_RE.match(trimmed):
+            return trimmed
+    return fallback
+
+
+def url_path_endswith(url: str, suffix: str) -> bool:
+    try:
+        path = (urllib.parse.urlparse(url).path or "").rstrip("/")
+    except ValueError as exc:
+        raise SecurityPolicyError(f"Endpoint URL is malformed: {exc}") from exc
+    return path.endswith(suffix.rstrip("/"))
+
+
+def is_svg_packet(pkt: SanitizedPacket) -> bool:
+    if pkt.modality != "image":
+        return False
+    if (pkt.mime_type or "").strip().lower() == "image/svg+xml":
+        return True
+    return bool(pkt.raw_bytes and pkt.raw_bytes.lstrip().startswith(b"<"))
+
+
+def uninspected_media_modalities(
+    packets: List[SanitizedPacket],
+    *,
+    supports_raster_image: bool = False,
+) -> List[str]:
+    uninspected: List[str] = []
+    for pkt in packets:
+        if pkt.modality == "text":
+            continue
+        if pkt.modality == "image":
+            if is_svg_packet(pkt):
+                continue
+            if not supports_raster_image and pkt.raw_bytes:
+                if "image" not in uninspected:
+                    uninspected.append("image")
+        elif pkt.modality in ("audio", "video"):
+            if pkt.modality not in uninspected:
+                uninspected.append(pkt.modality)
+        elif pkt.modality == "document":
+            if pkt.raw_bytes and not pkt.extracted_text:
+                if "document" not in uninspected:
+                    uninspected.append("document")
+        else:
+            if pkt.modality not in uninspected:
+                uninspected.append(pkt.modality)
+    return uninspected
 
 
 def normalize_chat_or_explicit_url(raw_endpoint: str, default_path: str = "/v1/chat/completions", *, kind: str = "http") -> str:
-    parsed = urllib.parse.urlparse(raw_endpoint.strip())
+    trimmed = raw_endpoint.strip()
+    try:
+        parsed = urllib.parse.urlparse(trimmed)
+    except ValueError as exc:
+        raise SecurityPolicyError(f"Endpoint URL is malformed: {exc}") from exc
     path = parsed.path or "/"
     if kind == "ollama" and path in ("", "/", "/api"):
         return urllib.parse.urlunparse(parsed._replace(path="/api/chat"))
     if path == "/":
         return urllib.parse.urlunparse(parsed._replace(path=default_path))
-    return raw_endpoint.strip()
+    return trimmed
+
+
+def parse_json_object(raw: bytes, *, provider: str, status_code: Optional[int] = None) -> Dict[str, Any]:
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise UpstreamError(
+            f"{provider} returned invalid JSON moderation payload.",
+            status_code=status_code,
+            retryable=True,
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise UpstreamError(
+            f"{provider} moderation response must be a JSON object.",
+            status_code=status_code,
+            retryable=True,
+        )
+    return parsed
 
 
 def post_json_safe(
@@ -44,7 +125,11 @@ def post_json_safe(
     allow_private_network: bool = False,
     http_requester: Optional[HttpRequester] = None,
 ) -> Dict[str, Any]:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    require_utf8_strings(payload)
+    try:
+        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise UpstreamError("Invalid JSON moderation request.", retryable=False) from exc
     merged_headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -63,21 +148,46 @@ def post_json_safe(
     if status < 200 or status >= 300:
         retryable = status in (408, 429) or status >= 500
         raise UpstreamError(f"Upstream HTTP {status}", status_code=status, retryable=retryable)
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise UpstreamError("Upstream returned invalid JSON moderation payload.", status_code=status, retryable=True) from exc
-    if not isinstance(parsed, dict):
-        raise UpstreamError("Upstream moderation response must be a JSON object.", status_code=status, retryable=True)
-    return parsed
+    return parse_json_object(raw, provider="Upstream", status_code=status)
+
+
+def require_utf8_strings(value: Any) -> None:
+    """Reject non-scalar Unicode before a request reaches an encoder."""
+    pending = [value]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise UpstreamError("Moderation text must contain valid Unicode.", retryable=False) from exc
+        elif isinstance(current, (dict, list, tuple)):
+            marker = id(current)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            if isinstance(current, dict):
+                pending.extend(current.keys())
+                pending.extend(current.values())
+            else:
+                pending.extend(current)
 
 
 def sanitize_category(raw: str) -> str:
-    cleaned = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in str(raw or "").strip().lower())
-    if not cleaned or not cleaned[0].isalpha():
+    """Produce a stable category matching the shared ASCII category schema."""
+    normalized = unicodedata.normalize("NFKC", str(raw or "")).strip().lower()
+    if not normalized:
+        return "mod_general"
+    cleaned = re.sub(r"[^a-z0-9._-]", "_", normalized)
+    if not cleaned or not ("a" <= cleaned[0] <= "z"):
         cleaned = f"mod_{cleaned or 'general'}"
+    if not normalized.isascii():
+        # Keep unrelated multilingual labels distinct without exporting Unicode
+        # identifiers that consumers cannot validate.
+        suffix = hashlib.sha256(normalized.encode("utf-8", errors="surrogatepass")).hexdigest()[:12]
+        cleaned = f"{cleaned[:35].rstrip('._-')}_{suffix}"
     return cleaned[:48]
-
 
 def require_probability(value: Any, *, field: str) -> float:
     if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:

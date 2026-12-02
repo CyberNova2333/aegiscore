@@ -9,7 +9,15 @@ from typing import Any, Dict, List, Optional
 
 from ..media_sanitizer import SanitizedPacket
 from ..net_guard import HttpRequester, UpstreamError
-from .common import BackendResult, post_json_safe, sanitize_category, require_probability, parse_openai_moderation_results
+from .common import (
+    BackendResult,
+    is_svg_packet,
+    parse_openai_moderation_results,
+    post_json_safe,
+    require_probability,
+    sanitize_category,
+    sanitize_rule_id,
+)
 
 DEFAULT_OPENAI_MODERATION_URL = "https://api.openai.com/v1/moderations"
 
@@ -62,7 +70,7 @@ def run_openai_or_webhook_moderation(
             decision=decision,
             score=score,
             categories=[sanitize_category(c) for c in categories],
-            rule_id=str(data.get("ruleId") or "CLOUD-WEBHOOK") if decision != "allow" else None,
+            rule_id=sanitize_rule_id(data.get("ruleId"), "CLOUD-WEBHOOK") if decision != "allow" else None,
             reason=str(data.get("reason") or ("Blocked by cloud webhook moderation." if decision != "allow" else "")),
             redacted_text=data.get("redactedPayload") if isinstance(data.get("redactedPayload"), str) else None,
             engine_name="cloud-webhook",
@@ -78,19 +86,24 @@ def run_openai_or_webhook_moderation(
         inputs.append({"type": "text", "text": combined_text})
     unsupported_binary = False
     for pkt in packets:
-        if pkt.modality == "image" and pkt.raw_bytes and not (pkt.mime_type or "").endswith("svg+xml"):
+        if is_svg_packet(pkt):
+            continue
+        if pkt.modality == "image" and pkt.raw_bytes:
             mime = pkt.mime_type or "image/png"
             b64 = base64.b64encode(pkt.raw_bytes).decode("ascii")
             inputs.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
-        elif pkt.raw_bytes and pkt.modality in ("audio", "video"):
+        elif pkt.raw_bytes and (
+            pkt.modality in ("audio", "video")
+            or (pkt.modality == "document" and not pkt.extracted_text)
+        ):
             unsupported_binary = True
+    if unsupported_binary:
+        raise UpstreamError(
+            "OpenAI /v1/moderations only supports text and non-SVG image inputs; inline audio/video/binary-document bytes require transcription, frame extraction, or text extraction.",
+            status_code=400,
+            retryable=False,
+        )
     if not inputs:
-        if unsupported_binary:
-            raise UpstreamError(
-                "OpenAI /v1/moderations only supports text and non-SVG image inputs; inline audio/video bytes require transcription or frame extraction.",
-                status_code=400,
-                retryable=False,
-            )
         inputs.append({"type": "text", "text": "(empty)"})
 
     data = post_json_safe(
