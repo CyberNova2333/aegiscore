@@ -23,8 +23,9 @@
     "start": "node scripts/aegis-cli.mjs start",
     "cli": "node scripts/aegis-cli.mjs",
     "eval": "node scripts/aegis-cli.mjs eval",
+    "check:regex-tables": "python3 -B scripts/sync-regex-unicode-tables.py --check",
     "check:workspace": "pnpm -r --if-present run check",
-    "check": "pnpm run check:workspace && node --check scripts/aegis-cli.mjs && node --check scripts/generate-rpm.mjs && node --check scripts/preview-console.mjs"
+    "check": "pnpm run check:workspace && pnpm run check:regex-tables && node --check scripts/aegis-cli.mjs && node --check scripts/generate-rpm.mjs && node --check scripts/preview-console.mjs"
   },
   "dependencies": {
     "@aegis-core/console": "workspace:*",

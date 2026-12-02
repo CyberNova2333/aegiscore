@@ -4,10 +4,16 @@
 from __future__ import annotations
 
 import functools
+import os
 import re
 import time
 import unicodedata
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+
+try:
+    import re2 as _re2
+except ImportError:
+    _re2 = None
 
 _SECRET_RULES: Sequence[Tuple[re.Pattern[str], str, str, str, Tuple[str, ...]]] = (
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "FENCE-SECRET-AWS", "secret.aws_key", "[REDACTED:AWS_KEY]", ("AKIA",)),
@@ -1487,10 +1493,88 @@ def check_regex_safety(pattern: str) -> Optional[str]:
     return None
 
 
+def _is_re2_enabled() -> bool:
+    raw = os.environ.get("AEGIS_FENCE_USE_RE2", "")
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _can_use_re2(pattern: str) -> bool:
+    if not pattern:
+        return False
+    n = len(pattern)
+    i = 0
+    while i < n:
+        ch = pattern[i]
+        if ord(ch) >= 128:
+            return False
+        if ch == "\\":
+            if i + 1 >= n:
+                return False
+            nxt = pattern[i + 1]
+            if nxt in "wWdDsSbBuUxNpP0123456789":
+                return False
+            i += 2
+            continue
+        if ch == "(" and i + 1 < n and pattern[i + 1] == "?":
+            if not pattern.startswith("(?:", i):
+                return False
+        i += 1
+    return True
+
+
+class _Re2PatternWrapper:
+    """Adapter normalizing optional google-re2 patterns for search and literal sub."""
+
+    def __init__(self, compiled_re2: Any, pattern: str) -> None:
+        self._rx = compiled_re2
+        self.pattern = pattern
+
+    def search(self, text: str) -> Any:
+        return self._rx.search(text)
+
+    def sub(self, repl: Any, text: str) -> str:
+        if callable(repl) and hasattr(self._rx, "finditer"):
+            parts: List[str] = []
+            last = 0
+            for match in self._rx.finditer(text):
+                start, end = match.span()
+                parts.append(text[last:start])
+                parts.append(str(repl(match)))
+                last = end
+            parts.append(text[last:])
+            return "".join(parts)
+        return self._rx.sub(repl, text)
+
+
+def _compile_with_re2(cleaned: str) -> _Re2PatternWrapper:
+    if _re2 is None:
+        raise RuntimeError("re2 backend is unavailable")
+    if hasattr(_re2, "Options"):
+        opts = _re2.Options()
+        opts.case_sensitive = False
+        if hasattr(opts, "log_errors"):
+            opts.log_errors = False
+        compiled = _re2.compile(cleaned, options=opts)
+    else:
+        compiled = _re2.compile(cleaned, re.IGNORECASE)
+    return _Re2PatternWrapper(compiled, cleaned)
+
+
 @functools.lru_cache(maxsize=512)
-def _compile_safe_regex_cached(cleaned: str) -> re.Pattern[str]:
+def _compile_safe_regex_cached(cleaned: str) -> Any:
     _check_regex_preconditions(cleaned)
     _analyze_regex_safety(cleaned)
+    if _re2 is not None and _is_re2_enabled() and _can_use_re2(cleaned):
+        re2_err = getattr(_re2, "error", None)
+        fallback_errors: Tuple[type, ...] = (
+            (re.error, ValueError, RuntimeError, re2_err)
+            if isinstance(re2_err, type) and issubclass(re2_err, BaseException)
+            else (re.error, ValueError, RuntimeError)
+        )
+        try:
+            return _compile_with_re2(cleaned)
+        except fallback_errors:
+            pass
     try:
         return re.compile(cleaned, re.IGNORECASE)
     except (re.error, ValueError, RecursionError) as exc:

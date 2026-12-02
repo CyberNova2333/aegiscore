@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aegis-core-engines"
+version = "1.0.0a0"
+description = "Python offline rule-fence and multimodal LLM moderation engines for AegisCore"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "AGPL-3.0-only" }
+dependencies = []
+
+[project.optional-dependencies]
+media = ["Pillow>=10.0.0"]
+regex = ["google-re2>=1.1"]
+all = ["Pillow>=10.0.0", "google-re2>=1.1"]
+dev = ["Pillow>=10.0.0"]
+
+[tool.setuptools]
+packages = []

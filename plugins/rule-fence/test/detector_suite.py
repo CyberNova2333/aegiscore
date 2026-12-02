@@ -5,9 +5,11 @@ import re
 import subprocess
 import unicodedata
 import functools
+import os
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
@@ -384,6 +386,88 @@ console.log(JSON.stringify({
         evaluate_fence("test two", stage="input", config={"forbiddenPatterns": ["^cache-hit-[0-9]+$"]})
         info = _compile_safe_regex_cached.cache_info()
         self.assertGreaterEqual(info.hits, 1)
+
+    def test_optional_re2_backend_routing_and_safe_fallback(self):
+        class _FakeRe2Error(Exception):
+            pass
+
+        class _FakeOptions:
+            def __init__(self):
+                self.case_sensitive = True
+                self.log_errors = True
+
+        class _FakeRe2Compiled:
+            def __init__(self, rx, opts):
+                self._rx = rx
+                self.opts = opts
+
+            def search(self, text):
+                return self._rx.search(text)
+
+            def finditer(self, text):
+                return self._rx.finditer(text)
+
+        class _FakeRe2Module:
+            error = _FakeRe2Error
+            Options = _FakeOptions
+
+            def __init__(self):
+                self.compiled_patterns = []
+
+            def compile(self, pattern, options=None):
+                self.compiled_patterns.append((pattern, options))
+                if pattern == r"(?:force-re2-err)[a-z]+":
+                    raise _FakeRe2Error("simulated re2 unsupported feature")
+                flags = 0 if (options and options.case_sensitive) else re.IGNORECASE
+                return _FakeRe2Compiled(re.compile(pattern, flags), options)
+
+        fake_re2 = _FakeRe2Module()
+        self.assertTrue(detector_module._can_use_re2(r"(?:foo|bar)-[a-z0-9]+"))
+        self.assertFalse(detector_module._can_use_re2(r"\w+\s+\d+"))
+        self.assertFalse(detector_module._can_use_re2("中文+"))
+        self.assertFalse(detector_module._can_use_re2(r"foo(?=bar)"))
+        self.assertFalse(detector_module._can_use_re2(r"(a)\1"))
+        self.assertFalse(detector_module._can_use_re2(r"(?P=grp)"))
+
+        with mock.patch.object(detector_module, "_re2", fake_re2):
+            _compile_safe_regex_cached.cache_clear()
+            try:
+                # Default disabled when AEGIS_FENCE_USE_RE2 is unset.
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("AEGIS_FENCE_USE_RE2", None)
+                    rx_default = _compile_safe_regex_cached(r"(?:ascii)-[a-z]+")
+                    self.assertIsInstance(rx_default, re.Pattern)
+                    self.assertEqual(fake_re2.compiled_patterns, [])
+
+                # Enabled with pure ASCII pattern uses optional RE2 wrapper and preserves literal sub.
+                _compile_safe_regex_cached.cache_clear()
+                with mock.patch.dict(os.environ, {"AEGIS_FENCE_USE_RE2": "1"}):
+                    out = evaluate_fence(
+                        "Token SECRET-ABC here",
+                        stage="output",
+                        config={
+                            "redactPatterns": [
+                                {"pattern": r"(?:secret)-[a-z]+", "replacement": r"\1\\literal", "ruleId": "FENCE-RE2"}
+                            ],
+                            "forbiddenPatterns": [r"\w+\s+forbidden"],
+                        },
+                    )
+                    self.assertEqual(out["verdict"]["decision"], "redact")
+                    self.assertEqual(out["verdict"]["redactedPayload"], r"Token \1\\literal here")
+                    self.assertEqual(len(fake_re2.compiled_patterns), 1)
+                    self.assertEqual(fake_re2.compiled_patterns[0][0], r"(?:secret)-[a-z]+")
+                    self.assertFalse(fake_re2.compiled_patterns[0][1].case_sensitive)
+
+                    # RE2 compile error cleanly falls back to stdlib re.
+                    rx_fallback = _compile_safe_regex_cached(r"(?:force-re2-err)[a-z]+")
+                    self.assertIsInstance(rx_fallback, re.Pattern)
+
+                    # AST safety precheck still blocks ReDoS patterns before RE2 compilation.
+                    ok_redos, _ = validate_regex_patterns(["(a+)+$"])
+                    self.assertFalse(ok_redos)
+                    self.assertNotIn("(a+)+$", [p for p, _ in fake_re2.compiled_patterns])
+            finally:
+                _compile_safe_regex_cached.cache_clear()
 
 
 if __name__ == "__main__":

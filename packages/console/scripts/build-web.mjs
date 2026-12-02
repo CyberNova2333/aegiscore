@@ -5,6 +5,7 @@ import path from 'node:path';
 import esbuild from 'esbuild';
 
 const PKG_ROOT = path.resolve(import.meta.dirname, '..');
+const REPO_ROOT = path.resolve(PKG_ROOT, '..', '..');
 const WEB_DIR = path.join(PKG_ROOT, 'web');
 const DIST_DIR = path.join(PKG_ROOT, 'dist');
 
@@ -13,6 +14,7 @@ async function build() {
   await Promise.all([
     esbuild.build({
       entryPoints: [path.join(WEB_DIR, 'console', 'main.mjs')],
+      absWorkingDir: REPO_ROOT,
       bundle: true,
       format: 'iife',
       platform: 'browser',
@@ -23,6 +25,7 @@ async function build() {
     }),
     esbuild.build({
       entryPoints: [path.join(WEB_DIR, 'console', 'console.css')],
+      absWorkingDir: REPO_ROOT,
       bundle: true,
       minify: false,
       outfile: path.join(DIST_DIR, 'console.css'),
