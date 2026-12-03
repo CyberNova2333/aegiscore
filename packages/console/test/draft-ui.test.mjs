@@ -49,16 +49,24 @@ for (const variant of ['fence', 'moderation']) {
       const draftValue = () => variant === 'fence' ? ui.state[draftKey].keywordsText : String(ui.state[draftKey].config.streaming.holdbackChars);
       const savedValue = () => variant === 'fence' ? ui.state[configKey].blockedKeywords.join('\n') : String(ui.state[configKey].streaming.holdbackChars);
       let submissions = 0;
+      let submittedFamily;
       let respond;
       globalThis.fetch = async (_url, options) => {
         submissions += 1;
         const submitted = JSON.parse(options.body);
+        submittedFamily = submitted.config.aliyunApiFamily;
         return new Promise(resolve => { respond = () => resolve({ ok: true, status: 200, text: async () => JSON.stringify({ config: submitted.config }) }); });
       };
 
       const sent = variant === 'fence' ? 'submitted rule' : '256';
       const newer = variant === 'fence' ? 'new edit during save' : '512';
       let form = renderEditor();
+      if (variant === 'moderation') {
+        const selector = find(form, node => node.tag === 'select' && node.children.some(child => child.value === 'ai-guardrails'))[0];
+        assert.ok(selector, 'Aliyun family has an actual editor control');
+        selector.value = 'ai-guardrails';
+        selector.events.change({ target: selector });
+      }
       let input = inputOf(form);
       assert.ok(input);
       input.value = sent;
@@ -70,6 +78,7 @@ for (const variant of ['fence', 'moderation']) {
       const pending = button.events.click();
       await button.events.click();
       assert.equal(submissions, 1, 'a second save cannot race the first');
+      if (variant === 'moderation') assert.equal(submittedFamily, 'ai-guardrails', 'selected family survives re-render and save');
       input.value = newer;
       input.events.input({ target: input });
       const currentDraft = ui.state[draftKey];

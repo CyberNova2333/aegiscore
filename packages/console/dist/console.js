@@ -1603,7 +1603,7 @@
             },
             el("option", { value: "openai-compat", selected: draft.cloudProvider === "openai-compat" }, "openai-compat \xB7 OpenAI \u517C\u5BB9"),
             el("option", { value: "webhook", selected: draft.cloudProvider === "webhook" }, "webhook \xB7 \u81EA\u5B9A\u4E49 HTTPS Webhook"),
-            el("option", { value: "aliyun-green", selected: draft.cloudProvider === "aliyun-green" }, "aliyun-green \xB7 \u963F\u91CC\u4E91\u5185\u5BB9\u5B89\u5168 2.0"),
+            el("option", { value: "aliyun-green", selected: draft.cloudProvider === "aliyun-green" }, "aliyun-green \xB7 \u963F\u91CC\u4E91"),
             el("option", { value: "tencent-tms", selected: draft.cloudProvider === "tencent-tms" }, "tencent-tms \xB7 \u817E\u8BAF\u4E91 TMS/IMS/AMS"),
             el("option", { value: "baidu-aip", selected: draft.cloudProvider === "baidu-aip" }, "baidu-aip \xB7 \u767E\u5EA6\u667A\u80FD\u4E91\u5185\u5BB9\u5BA1\u6838")
           )
@@ -1611,7 +1611,25 @@
       ),
       el(
         "div",
-        { className: "ag-grid-2" },
+        { className: "ag-grid-3" },
+        el(
+          "div",
+          { className: "ag-field" },
+          el("label", { className: "ag-label" }, "\u963F\u91CC\u4E91\u5BA1\u6838\u65B9\u6848"),
+          el(
+            "select",
+            {
+              className: "ag-select",
+              value: draft.aliyunApiFamily,
+              onChange: (e) => {
+                draft.aliyunApiFamily = e.target.value;
+              }
+            },
+            el("option", { value: "content-security", selected: draft.aliyunApiFamily === "content-security" }, "\u5185\u5BB9\u5B89\u5168\u589E\u5F3A\u7248 \xB7 \u6587\u672C PLUS + \u56FE\u7247"),
+            el("option", { value: "ai-guardrails", selected: draft.aliyunApiFamily === "ai-guardrails" }, "AI \u5B89\u5168\u62A4\u680F \xB7 \u6587\u672C + \u56FE\u7247 / \u56FE\u6587")
+          ),
+          el("p", { className: "ag-hint" }, "\u4F7F\u7528\u963F\u91CC\u4E91\u65F6\u751F\u6548\uFF1B\u5BA1\u6838\u5931\u8D25\u4E0D\u4F1A\u5207\u6362\u5230\u53E6\u4E00\u65B9\u6848\u3002")
+        ),
         el(
           "div",
           { className: "ag-field" },
