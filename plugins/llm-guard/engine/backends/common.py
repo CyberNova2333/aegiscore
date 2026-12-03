@@ -37,6 +37,7 @@ class BackendResult:
     engine_name: str = "backend"
     latency_ms: int = 0
     fail_closed: Optional[bool] = None
+    provider_review: Optional[Dict[str, Any]] = None
 
 
 def sanitize_rule_id(raw: Any, fallback: Optional[str] = None) -> Optional[str]:

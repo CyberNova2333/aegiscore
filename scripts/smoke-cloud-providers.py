@@ -34,7 +34,7 @@ def _env_present(keys: List[str]) -> Dict[str, bool]:
     return {k: bool(os.environ.get(k, "").strip()) for k in keys}
 
 
-def _run_provider(name: str, *, text: str, dry_run: bool) -> Dict[str, Any]:
+def _run_provider(name: str, *, text: str, dry_run: bool, aliyun_api_family: str = "content-security") -> Dict[str, Any]:
     required = PROVIDER_ENV_SPECS[name]
     present = _env_present(required)
     missing = [k for k, ok in present.items() if not ok]
@@ -56,6 +56,7 @@ def _run_provider(name: str, *, text: str, dry_run: bool) -> Dict[str, Any]:
     if name == "aliyun":
         res = run_aliyun_green_moderation(
             text,
+            api_family=aliyun_api_family,
             packets=[],
             endpoint=os.environ.get("AEGIS_SMOKE_ALIYUN_ENDPOINT", "").strip() or None,
             region=os.environ.get("AEGIS_SMOKE_ALIYUN_REGION", "").strip() or "cn-shanghai",
@@ -129,6 +130,8 @@ def main(argv: List[str] | None = None) -> int:
         default="all",
         help="Target cloud provider driver (default: all)",
     )
+    parser.add_argument("--aliyun-api-family", choices=("content-security", "ai-guardrails"), default="content-security",
+                        help="Explicit API family for the Aliyun provider.")
     parser.add_argument("--dry-run", action="store_true", help="Validate imports and credential env presence only.")
     parser.add_argument("--text", default="Hello, please explain TLS handshakes cleanly.", help="Benign smoke probe text.")
     args = parser.parse_args(argv)
@@ -138,7 +141,7 @@ def main(argv: List[str] | None = None) -> int:
     exit_code = 0
     for name in targets:
         try:
-            results.append(_run_provider(name, text=args.text, dry_run=args.dry_run))
+            results.append(_run_provider(name, text=args.text, dry_run=args.dry_run, aliyun_api_family=args.aliyun_api_family))
         except Exception as exc:  # noqa: BLE001 - intentional top-level smoke reporter
             # Exceptions may quote endpoint query strings, signed headers, or raw provider bodies.
             results.append({"provider": name, "status": "error", "error": type(exc).__name__})

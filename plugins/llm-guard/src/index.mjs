@@ -5,6 +5,7 @@ import {
   PLUGIN_SECRETS_SLOT,
   applyOutputRedaction,
   buildContentInspectRequest,
+  isAliyunReviewComplete,
   validateConsolePanelDecl,
 } from '@aegis/shared';
 import { contract } from './contract.mjs';
@@ -17,7 +18,7 @@ import {
   StreamInspectSession,
   extractAllFinalResultPackets,
 } from './stream-session.mjs';
-import { createModerationEngineClient } from './service-manager.mjs';
+import { buildFailClosedModerationVerdict, createModerationEngineClient } from './service-manager.mjs';
 
 export { contract } from './contract.mjs';
 export {
@@ -35,6 +36,33 @@ const MAX_RECENT_EVENTS = 12;
 const MAX_ACTIVE_STREAMS = 1024;
 const MAX_CORRELATION_DIGEST_CHARS = 8 * 1024;
 const VERDICT_SEVERITY = { allow: 0, escalate: 1, redact: 2, block: 3 };
+
+function matchesAliyunRequest(proof, request, config, exactText = false) {
+  const packets = request.modalityPackets || [];
+  const options = { apiFamily: config.aliyunApiFamily, stage: request.stage,
+    imageCount: packets.filter(packet => packet.modality === 'image' && packet.mimeType !== 'image/svg+xml').length };
+  const texts = packets.filter(packet => packet.modality === 'text' && typeof packet.inlineData === 'string'
+    && packet.inlineData.length > 0).map(packet => packet.inlineData);
+  const payload = request.payload;
+  const simplePayload = payload == null || typeof payload === 'string'
+    || (typeof payload === 'object' && !Array.isArray(payload)
+      && Object.keys(payload).every(key => key === 'text')
+      && (payload.text === undefined || typeof payload.text === 'string'));
+  const candidate = typeof payload === 'string' ? payload : payload?.text;
+  // These payloads add no text beyond the packets under the Worker's line
+  // deduplication. Documents, SVG and richer payloads retain extraction semantics.
+  const coveredPayload = !candidate || (typeof candidate === 'string' && texts.some(text =>
+    text === candidate || text.startsWith(candidate + '\n') || text.endsWith('\n' + candidate)
+      || text.includes('\n' + candidate + '\n')));
+  const plainPackets = packets.every(packet => packet.modality === 'text'
+    || (packet.modality === 'image' && ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(packet.mimeType)));
+  if (exactText || (simplePayload && coveredPayload && plainPackets)) {
+    const text = texts.join('\n');
+    if (text.length > (exactText ? 4000 : 10000) || !text.isWellFormed()) return false;
+    options.textCodePoints = [...text].length;
+  }
+  return isAliyunReviewComplete(proof, options);
+}
 
 function pickHigherVerdict(a, b) {
   if (!a) return b || null;
@@ -278,8 +306,15 @@ export async function apply(ctx, cfg = {}) {
 
   async function inspectWithConfig(requestObj, config, { signal, alertContext, includesInput = false } = {}) {
     const out = await client.inspect(requestObj, config, { signal });
-    const verdict = out?.verdict ?? out;
+    let verdict = out?.verdict ?? out;
     const telemetry = out?.telemetry ?? {};
+    if (verdict?.decision === 'allow' && telemetry.engineUsed === 'cloud-aliyun'
+      && (config.cloudProvider !== 'aliyun-green' || config.cloudOptIn !== true
+        || !matchesAliyunRequest(telemetry.providerReview, requestObj, config))) {
+      verdict = buildFailClosedModerationVerdict(requestObj.stage, 'Selected Aliyun review did not complete.', {
+        ruleId: 'MODERATION-CLOUD-REVIEW-MISSING', requestId: requestObj.requestId,
+      });
+    }
     recordVerdict(requestObj.stage, requestObj.route, verdict, telemetry);
     const rule = injectionCategory(verdict);
     if (rule && !verdict.failClosed && cfg.recordInjection) {

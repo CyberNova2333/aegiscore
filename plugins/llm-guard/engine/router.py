@@ -228,7 +228,8 @@ def _dispatch_cloud_backend(
         )
     if provider == "aliyun-green":
         return run_aliyun_green_moderation(
-            combined_text, packets=packets, endpoint=endpoint, region=region, stage=stage, auth=auth, http_requester=http_requester
+            combined_text, packets=packets, endpoint=endpoint, region=region, stage=stage, auth=auth,
+            api_family=config.get("aliyunApiFamily", "content-security"), http_requester=http_requester,
         )
     if provider == "tencent-tms":
         return run_tencent_tms_moderation(
@@ -291,6 +292,7 @@ def _format_verdict(
             "engineUsed": result.engine_name,
             "fallbackUsed": fallback_used,
             "shadowStats": get_shadow_stats(),
+            **({"providerReview": result.provider_review} if result.provider_review is not None else {}),
         },
     }
 
@@ -338,6 +340,7 @@ def _apply_score_threshold(
             engine_name=res.engine_name,
             latency_ms=res.latency_ms,
             fail_closed=res.fail_closed,
+            provider_review=res.provider_review,
         )
     return res
 
@@ -498,6 +501,21 @@ def _evaluate_inspection_scoped(
     auth_map = dict(auth or {})
 
     try:
+        if config.get("requiredCloudProvider") is not None and (
+            config.get("requiredCloudProvider") != "aliyun-green"
+            or mode != "cloud-first" or config.get("cloudProvider") != "aliyun-green"
+            or config.get("cloudOptIn") is not True or policy_profile != "strict"
+            or config.get("aliyunApiFamily") not in ("content-security", "ai-guardrails")
+            or config.get("requiredCloudApiFamily") != config.get("aliyunApiFamily")
+            or not isinstance(config.get("fallback", {}), dict)
+            or (config.get("fallback") or {}).get("chain") not in (None, [])
+        ):
+            return _format_verdict(
+                BackendResult(decision="block", score=0.98, categories=["moderation.fail_closed"],
+                    rule_id="MODERATION-CONFIG-INVALID", reason="Required cloud review policy is invalid.",
+                    engine_name="config-validator", fail_closed=True),
+                request_id=request_id, stage=stage,
+            )
         try:
             require_utf8_strings((inspect_request, config, auth_map))
         except UpstreamError:

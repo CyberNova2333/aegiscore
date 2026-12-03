@@ -36,6 +36,8 @@ class SanitizedPacket:
     extracted_text: str = ""
     source_index: Optional[int] = None
     image_pixels: int = 0
+    image_width: int = 0
+    image_height: int = 0
 
 
 _DECODER_PROBE_LOCK = threading.Lock()
@@ -261,6 +263,8 @@ def _inspect_svg_raster(
         raw_bytes=raw,
         source_index=source_index,
         image_pixels=width * height,
+        image_width=width,
+        image_height=height,
     ), width * height
 
 
@@ -540,6 +544,7 @@ def sanitize_modality_packets(
         extracted_text = ""
         embedded_images: List[SanitizedPacket] = []
         image_pixels = 0
+        width = height = 0
         if modality == "image":
             if not caps:
                 caps = probe_optional_decoders()
@@ -580,6 +585,8 @@ def sanitize_modality_packets(
             extracted_text=extracted_text,
             source_index=src_idx if isinstance(src_idx, int) else None,
             image_pixels=image_pixels,
+            image_width=width,
+            image_height=height,
         ))
         sanitized.extend(embedded_images)
     return sanitized

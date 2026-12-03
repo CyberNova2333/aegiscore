@@ -24,6 +24,7 @@ try:
 except ImportError:
     resource = None
 
+from .backends.cloud_aliyun import aliyun_cloud_capabilities
 from .media_sanitizer import probe_optional_decoders
 from .router import evaluate_inspection, get_shadow_stats
 
@@ -191,6 +192,7 @@ def _make_handler():
                 if self._authorize_post():
                     resp.update({
                         "decoders": probe_optional_decoders(),
+                        "cloudCapabilities": {"aliyun-green": aliyun_cloud_capabilities()},
                         "shadowTelemetry": get_shadow_stats(),
                         "metrics": self.server.get_metrics(),
                     })

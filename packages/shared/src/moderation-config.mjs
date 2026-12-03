@@ -30,6 +30,10 @@ export const MODERATION_STREAM_REDACT_POLICIES = Object.freeze([
   'mask-continue',
   'strict-block',
 ]);
+export const MODERATION_ALIYUN_API_FAMILIES = Object.freeze([
+  'content-security',
+  'ai-guardrails',
+]);
 
 export const POLICY_PROFILE_DEFAULTS = Object.freeze({
   strict: Object.freeze({
@@ -63,6 +67,7 @@ export const DEFAULT_MODERATION_CONFIG = Object.freeze({
   defaultScope: 'combined',
   cloudOptIn: false,
   cloudProvider: 'openai-compat',
+  aliyunApiFamily: 'content-security',
   cloudEndpoint: null,
   cloudRegion: null,
   localGuard: Object.freeze({
@@ -188,6 +193,11 @@ export function validateModerationConfig(raw = {}, { blockedOrigins = [] } = {})
   const cloudProvider = raw.cloudProvider ?? DEFAULT_MODERATION_CONFIG.cloudProvider;
   if (!MODERATION_CLOUD_PROVIDERS.includes(cloudProvider)) {
     throw new Error(`Invalid moderation cloudProvider: ${String(cloudProvider)}`);
+  }
+  const aliyunApiFamily = raw.aliyunApiFamily === undefined
+    ? DEFAULT_MODERATION_CONFIG.aliyunApiFamily : raw.aliyunApiFamily;
+  if (!MODERATION_ALIYUN_API_FAMILIES.includes(aliyunApiFamily)) {
+    throw new Error('Invalid moderation aliyunApiFamily: ' + String(aliyunApiFamily));
   }
 
   const rawLg = raw.localGuard && typeof raw.localGuard === 'object' ? raw.localGuard : {};
@@ -363,6 +373,7 @@ export function validateModerationConfig(raw = {}, { blockedOrigins = [] } = {})
     defaultScope,
     cloudOptIn: raw.cloudOptIn === true,
     cloudProvider,
+    aliyunApiFamily,
     cloudEndpoint: normalizeEndpoint(raw.cloudEndpoint, { allowLoopbackHttp: false, allowPrivateNetwork: false, blockedOrigins }, 'cloudEndpoint'),
     cloudRegion: typeof raw.cloudRegion === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(raw.cloudRegion.trim()) ? raw.cloudRegion.trim() : null,
     localGuard,
