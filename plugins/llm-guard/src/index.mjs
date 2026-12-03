@@ -6,7 +6,7 @@ import {
   applyOutputRedaction,
   buildContentInspectRequest,
   validateConsolePanelDecl,
-} from '@aegis-core/shared';
+} from '@aegis/shared';
 import { contract } from './contract.mjs';
 import {
   loadEffectiveModerationConfig,

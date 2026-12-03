@@ -1,5 +1,5 @@
 {
-  "name": "@aegis-core/plugin-rule-fence",
+  "name": "@aegis/plugin-rule-fence",
   "version": "1.0.0-alpha.0",
   "private": true,
   "license": "AGPL-3.0-only",
@@ -11,7 +11,7 @@
     "./service-manager": "./src/service-manager.mjs"
   },
   "dependencies": {
-    "@aegis-core/shared": "workspace:*"
+    "@aegis/shared": "workspace:../../packages/shared"
   },
   "scripts": {
     "check": "node --check src/index.mjs && node --check src/contract.mjs && node --check src/service-manager.mjs && python3 -B -m py_compile engine/*.py",

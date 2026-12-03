@@ -11,7 +11,7 @@ import {
   validateContentInspectVerdict,
   validateFenceConfig,
   isValidatedFenceConfig,
-} from '@aegis-core/shared';
+} from '@aegis/shared';
 import { contract } from './contract.mjs';
 import { createRuleFenceClient } from './service-manager.mjs';
 

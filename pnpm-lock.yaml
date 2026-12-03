@@ -187,6 +187,9 @@ importers:
       '@aegis-core/shared':
         specifier: workspace:*
         version: link:packages/shared
+      '@aegis/shared':
+        specifier: workspace:./packages/shared
+        version: link:packages/shared
     devDependencies:
       esbuild:
         specifier: 0.28.2
@@ -220,14 +223,14 @@ importers:
 
   plugins/llm-guard:
     dependencies:
-      '@aegis-core/shared':
-        specifier: workspace:*
+      '@aegis/shared':
+        specifier: workspace:../../packages/shared
         version: link:../../packages/shared
 
   plugins/rule-fence:
     dependencies:
-      '@aegis-core/shared':
-        specifier: workspace:*
+      '@aegis/shared':
+        specifier: workspace:../../packages/shared
         version: link:../../packages/shared
 
 packages:

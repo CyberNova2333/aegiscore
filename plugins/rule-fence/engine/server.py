@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Loopback HTTP worker for the out-of-process AegisCore rule-fence engine."""
+"""Loopback HTTP worker for the out-of-process Aegis rule-fence engine."""
 
 from __future__ import annotations
 
@@ -313,7 +313,7 @@ def _make_handler():
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="AegisCore Out-of-Process Rule-Fence Engine")
+    parser = argparse.ArgumentParser(description="Aegis Out-of-Process Rule-Fence Engine")
     parser.add_argument("--host", default="127.0.0.1", help="Loopback bind host")
     parser.add_argument("--port", type=int, default=0, help="Loopback bind port")
     args = parser.parse_args(argv)

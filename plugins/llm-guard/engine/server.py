@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Loopback HTTP server for the out-of-process AegisCore multimodal LLM moderation engine."""
+"""Loopback HTTP server for the out-of-process Aegis multimodal LLM moderation engine."""
 
 from __future__ import annotations
 
@@ -263,7 +263,7 @@ def _make_handler():
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="AegisCore Out-of-Process LLM Content Moderation Engine")
+    parser = argparse.ArgumentParser(description="Aegis Out-of-Process LLM Content Moderation Engine")
     parser.add_argument("--host", default="127.0.0.1", help="Loopback bind host")
     parser.add_argument("--port", type=int, default=0, help="Loopback bind port (0 for ephemeral)")
     args = parser.parse_args(argv)

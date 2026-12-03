@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { validateContractDecl } from '@aegis-core/shared';
+import { validateContractDecl } from '@aegis/shared';
 
 export const contract = validateContractDecl({
   schemaVersion: 1,

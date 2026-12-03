@@ -19,7 +19,7 @@
    - `console` 禁止直接导入 `gateway` 源码；二者仅通过微内核服务槽位与宿主注入回调交互，确保控制面与数据面解耦。
 4. **隔离扩展层 (`plugins/rule-fence`、`plugins/llm-guard`)**
    - 声明 `kind: "extension-plugin"`、`executionBoundary: "out-of-process"`。
-   - 仅允许依赖 `@aegis-core/shared`，严禁反向依赖 `kernel`、`gateway`、`console` 或兄弟插件。
+   - 仅允许依赖公共插件 SDK 入口 `@aegis/shared`；它与内部共享包解析到同一实现及运行时身份。严禁反向依赖 `kernel`、`gateway`、`console` 或兄弟插件。
 
 ---
 

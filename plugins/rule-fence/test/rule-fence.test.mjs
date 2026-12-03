@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MechanismSlot, validateFenceConfig } from '@aegis-core/shared';
+import { MechanismSlot, validateFenceConfig } from '@aegis/shared';
 import { apply as applyRuleFence, createRuleFenceClient } from '../src/index.mjs';
 
 function makeTestContext() {

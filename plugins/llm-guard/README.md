@@ -1,6 +1,6 @@
-# `@aegis-core/plugin-llm-guard`
+# `@aegis/plugin-llm-guard`
 
-Out-of-process multimodal Generative LLM content safety plugin (`executionBoundary: "out-of-process"`, hook order `50`, executing strictly after `@aegis-core/plugin-rule-fence` at `order: 10`).
+Out-of-process multimodal Generative LLM content safety plugin (`executionBoundary: "out-of-process"`, hook order `50`, executing strictly after `@aegis/plugin-rule-fence` at `order: 10`).
 
 ## Capabilities
 

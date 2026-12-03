@@ -3,7 +3,7 @@
 
 export const PLUGIN_SECRETS_SLOT = 'plugin:secrets@1';
 export const PLUGIN_SECRETS_ADMIN_SERVICE = 'host:plugin-secrets-admin';
-export const PLUGIN_SECRET_BINDER = Symbol.for('aegis-core.plugin.secrets.binder');
+export const PLUGIN_SECRET_BINDER = Symbol.for('aegis.plugin.secrets.binder');
 
 export const PLUGIN_UNIT_ID_RE = /^[a-z][a-z0-9-]{1,47}$/;
 export const SECRET_KEY_RE = /^[A-Z][A-Z0-9_]{1,63}$/;

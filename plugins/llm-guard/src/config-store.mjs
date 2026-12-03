@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Configuration resolver and per-route moderation policy helper for @aegis-core/plugin-llm-guard.
+// Configuration resolver and per-route moderation policy helper for @aegis/plugin-llm-guard.
 import path from 'node:path';
-import { DEFAULT_MODERATION_CONFIG, validateModerationConfig } from '@aegis-core/shared';
+import { DEFAULT_MODERATION_CONFIG, validateModerationConfig } from '@aegis/shared';
 
 export function moderationConfigFilePath(stateDir) {
   return path.join(path.resolve(stateDir), 'moderation', 'config.json');

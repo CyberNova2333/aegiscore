@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
-import { validateModerationConfig } from '@aegis-core/shared';
+import { validateModerationConfig } from '@aegis/shared';
 import { apply } from '../src/index.mjs';
 import { createModerationEngineClient } from '../src/service-manager.mjs';
 import { StreamInspectSession } from '../src/stream-session.mjs';

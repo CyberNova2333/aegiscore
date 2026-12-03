@@ -11,9 +11,10 @@
 - **微内核与机制不可替换（Cordis 4 + KernelGuard）**
   - 内核强制校验冻结的根插件清单（`rpm.json` SHA-256 完整性），通过 AOP 代理锁定 `content:inspect@1` 与 `content:stream@1` 等 `MechanismSlot`，防止扩展绕过或替换核心审查链。
   - 提供机械化静态分层测试（`pnpm run layering`），在 CI 阶段硬性拦截跨包越权引用。
+  - 扩展插件使用公共 SDK 入口 `@aegis/shared` 及其导出的子路径；它与内部 `@aegis-core/shared` 解析到同一实现，保持类、校验标记与密钥绑定 Symbol 的运行时身份一致。
 - **两阶段进程外隔离审查流水线（Fail-Closed）**
-  1. **Stage 1 · 离线规则围栏 (`@aegis-core/plugin-rule-fence`, `order: 10`)**：独立 Python 环回进程，零模型依赖、毫秒级拦截云密钥泄漏（AWS / OpenAI / GitHub / PEM / Slack / DB URI）、个人敏感信息 PII（GB 11643-1999 身份证校验、Luhn 银行卡、中国手机号）、高置信提示词注入与破坏性系统命令，并支持自定义关键词、正则阻断、脱敏改写与豁免白名单。
-  2. **Stage 2 · 多模态 LLM 审查引擎 (`@aegis-core/plugin-llm-guard`, `order: 50`)**：独立 Python 环回进程，支持本地护栏模型（Llama Guard 3 / ShieldGemma / Ollama）、Zero-Tool 金丝雀防诱导探针（Canary Probe）、多云端内容安全 API（OpenAI 兼容、自定义 HTTPS Webhook、阿里云内容安全 2.0、腾讯云 TMS/IMS/AMS、百度智能云）与灰区混合分层路由。
+  1. **Stage 1 · 离线规则围栏 (`@aegis/plugin-rule-fence`, `order: 10`)**：独立 Python 环回进程，零模型依赖、毫秒级拦截云密钥泄漏（AWS / OpenAI / GitHub / PEM / Slack / DB URI）、个人敏感信息 PII（GB 11643-1999 身份证校验、Luhn 银行卡、中国手机号）、高置信提示词注入与破坏性系统命令，并支持自定义关键词、正则阻断、脱敏改写与豁免白名单。
+  2. **Stage 2 · 多模态 LLM 审查引擎 (`@aegis/plugin-llm-guard`, `order: 50`)**：独立 Python 环回进程，支持本地护栏模型（Llama Guard 3 / ShieldGemma / Ollama）、Zero-Tool 金丝雀防诱导探针（Canary Probe）、多云端内容安全 API（OpenAI 兼容、自定义 HTTPS Webhook、阿里云内容安全 2.0、腾讯云 TMS/IMS/AMS、百度智能云）与灰区混合分层路由。
 - **全功能网关接入模式**
   - **独立审查 API**：`POST /v1/inspect`、`POST /v1/inspect/stream`、OpenAI 兼容 `POST /v1/moderations`。
   - **OpenAI 兼容文本反向代理**：`POST /v1/chat/completions`（非流式自动脱敏/阻断；流式 SSE 滑动扣留窗口支持 `holdbackChars` 路由级覆盖与双阶段独立安全窗口（`deduplicateUpstreamHoldback` 兼容保留，当前不减少第二阶段窗口），发现跨分片违规立即中止上游并下发 `finish_reason: "content_filter"`，避免违规尾部泄漏）；`proxy-contract.mjs` 同时提供显式 `normalizeChatCompletionRequest(..., { allowMultimodalInputs: true })` 受控内联光栅图白名单能力。
@@ -47,7 +48,7 @@ Client / App
 │  @aegis-core/kernel (Cordis 4 + RPM 校验 + KernelGuard + PolicyTree)│
 ├─────────────────────────────────┬──────────────────────────────────┤
 │ Stage 1 (order: 10)             │ Stage 2 (order: 50)              │
-│ @aegis-core/plugin-rule-fence   │ @aegis-core/plugin-llm-guard     │
+│ @aegis/plugin-rule-fence        │ @aegis/plugin-llm-guard          │
 │ [out-of-process Python]         │ [out-of-process Python]          │
 │ 密钥 / PII / 注入 / 危险命令 / 正则│ Local Guard / Canary / Cloud APIs│
 └─────────────────────────────────┴──────────────────────────────────┘
@@ -155,8 +156,8 @@ const res = await fetch('http://127.0.0.1:18800/v1/chat/completions', {
 | `packages/kernel` | `@aegis-core/kernel` | Cordis 4 微内核启动器、`KernelGuard`、RPM 构建校验、`PolicyTree` 与分层守卫 |
 | `packages/gateway` | `@aegis-core/gateway` | 审查调度管线、HTTP API、OpenAI 反向代理、SQLite 注入告警、Ollama 管理与插件密钥库 |
 | `packages/console` | `@aegis-core/console` | 单源环回控制台服务端、PassKey/scrypt 鉴权与 `esbuild` 离线前端包 |
-| `plugins/rule-fence` | `@aegis-core/plugin-rule-fence` | Stage 1 进程外离线确定性规则围栏 (`order: 10`) |
-| `plugins/llm-guard` | `@aegis-core/plugin-llm-guard` | Stage 2 进程外多模态 LLM 审查引擎与离线 JSONL 评测器 (`order: 50`) |
+| `plugins/rule-fence` | `@aegis/plugin-rule-fence` | Stage 1 进程外离线确定性规则围栏 (`order: 10`) |
+| `plugins/llm-guard` | `@aegis/plugin-llm-guard` | Stage 2 进程外多模态 LLM 审查引擎与离线 JSONL 评测器 (`order: 50`) |
 
 ---
 

@@ -1,6 +1,10 @@
 # `@aegis-core/shared`
 
-Zero-host, zero-Node, zero-dependency shared contracts and safety primitives for AegisCore (forbidden from importing `node:*`, `cordis`, host packages, or plugins):
+Zero-host, zero-Node, zero-dependency shared contracts and safety primitives for AegisCore (forbidden from importing `node:*`, `cordis`, host packages, or plugins).
+
+Extension plugins use the public `@aegis/shared` SDK entry. The workspace alias resolves to this same implementation, including subpath exports, classes, validation markers and the secret-binding Symbol; it does not instantiate a second SDK. Internal packages may retain their existing import name.
+
+Included contracts and primitives:
 
 - `src/contracts.mjs`: Declarative root-plugin and extension-plugin contract validator with mandatory `executionBoundary`.
 - `src/rpm.mjs`: Canonical JSON serialization, SHA-256 digest tagging, and frozen Root Plugin Manifest (RPM) validation.

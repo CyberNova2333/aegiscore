@@ -8,7 +8,7 @@ import {
   CONTENT_INSPECT_V2_PROTOCOL_VERSION,
   assertSafeRegexPattern,
   validateContentInspectVerdict,
-} from '@aegis-core/shared';
+} from '@aegis/shared';
 
 const PLUGIN_ROOT = path.resolve(import.meta.dirname, '..');
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;

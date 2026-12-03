@@ -31,7 +31,8 @@
     "@aegis-core/console": "workspace:*",
     "@aegis-core/gateway": "workspace:*",
     "@aegis-core/kernel": "workspace:*",
-    "@aegis-core/shared": "workspace:*"
+    "@aegis-core/shared": "workspace:*",
+    "@aegis/shared": "workspace:./packages/shared"
   },
   "devDependencies": {
     "esbuild": "0.28.2"

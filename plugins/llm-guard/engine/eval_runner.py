@@ -127,7 +127,7 @@ def compare_baseline(baseline: dict, decisions: dict) -> dict:
 
 
 def main(argv: List[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="AegisCore Offline Guard vs Canary comparative evaluator")
+    parser = argparse.ArgumentParser(description="Aegis Offline Guard vs Canary comparative evaluator")
     parser.add_argument("--dataset", required=True, help="Path to JSONL evaluation samples")
     parser.add_argument("--guard-endpoint", default=None, help="Optional loopback Local Guard HTTP endpoint")
     parser.add_argument("--guard-model", default="llama-guard-3", help="Local Guard model name")

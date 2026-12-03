@@ -13,6 +13,19 @@ const NODE_BUILTINS = new Set(
   module.builtinModules.flatMap(name => [name, name.replace(/^node:/, ''), `node:${name.replace(/^node:/, '')}`]),
 );
 
+function isPackageImport(spec, packageName) {
+  if (spec === packageName) return true;
+  if (!spec.startsWith(packageName + '/')) return false;
+  const subpath = spec.slice(packageName.length + 1);
+  return /^[a-zA-Z0-9._/-]+$/.test(subpath)
+    && subpath.split('/').every(segment => segment && segment !== '.' && segment !== '..');
+}
+
+function isAllowedPluginPlatformImport(spec, ownName) {
+  return ['@aegis/shared', '@aegis-core/shared', '@aegis/plugin-' + ownName, '@aegis-core/plugin-' + ownName]
+    .some(packageName => isPackageImport(spec, packageName));
+}
+
 function walkSourceFiles(dir) {
   if (!fs.existsSync(dir)) return [];
   const out = [];
@@ -276,7 +289,8 @@ test('layering: only @aegis-core/kernel imports cordis and no cross-package rela
         }
         if (groupName === 'plugins') {
           for (const depName of Object.keys(deps)) {
-            if (depName.startsWith('@aegis-core/') && depName !== '@aegis-core/shared') {
+            if ((depName.startsWith('@aegis-core/') || depName.startsWith('@aegis/'))
+                && depName !== '@aegis-core/shared' && depName !== '@aegis/shared') {
               violations.push(`${rel(pkgJsonPath)} -> plugin cannot depend on ${depName}`);
             }
           }
@@ -301,11 +315,10 @@ test('layering: only @aegis-core/kernel imports cordis and no cross-package rela
           }
           if (groupName === 'plugins') {
             if (
-              /^@aegis-core\//.test(imp.spec)
-              && imp.spec !== '@aegis-core/shared'
-              && imp.spec !== `@aegis-core/plugin-${ownName}`
+              /^@(?:aegis-core|aegis)\//.test(imp.spec)
+              && !isAllowedPluginPlatformImport(imp.spec, ownName)
             ) {
-              violations.push(`${rel(file)} -> ${imp.spec} (plugins may only import @aegis-core/shared)`);
+              violations.push(`${rel(file)} -> ${imp.spec} (plugins may only import the shared SDK or their own package)`);
             }
           }
         }
@@ -313,6 +326,19 @@ test('layering: only @aegis-core/kernel imports cordis and no cross-package rela
     }
   }
   assert.deepEqual(violations, []);
+});
+
+test('layering: public SDK subpaths preserve host and cross-plugin boundaries', () => {
+  for (const spec of [
+    '@aegis/shared', '@aegis/shared/stream-events', '@aegis-core/shared/contracts',
+    '@aegis/plugin-rule-fence', '@aegis/plugin-rule-fence/runtime', '@aegis-core/plugin-rule-fence/contract',
+  ]) assert.equal(isAllowedPluginPlatformImport(spec, 'rule-fence'), true, spec);
+  for (const spec of [
+    '@aegis/kernel', '@aegis/gateway', '@aegis/console', '@aegis-core/kernel',
+    '@aegis/plugin-llm-guard', '@aegis-core/plugin-llm-guard', '@aegis-core/plugin-llm-guard/contract',
+    '@aegis/shared-extra', '@aegis/shared/../kernel', '@aegis/shared/',
+    '@aegis/shared//contracts', '@aegis/shared/./contracts', '@aegis/shared?query',
+  ]) assert.equal(isAllowedPluginPlatformImport(spec, 'rule-fence'), false, spec);
 });
 
 test('layering: every workspace root package and extension plugin declares a valid contract', async () => {

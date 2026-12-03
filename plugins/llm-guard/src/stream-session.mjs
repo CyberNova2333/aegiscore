@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Stateful streaming holdback and overlap window manager for content:stream@1 incremental moderation.
-import { OrderedStreamEvents } from '@aegis-core/shared';
+import { OrderedStreamEvents } from '@aegis/shared';
 
 function safeUtf16Boundary(text, desiredIndex) {
   if (desiredIndex <= 0) return 0;
