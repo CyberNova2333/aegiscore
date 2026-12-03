@@ -259,7 +259,7 @@ export class StreamInspectSession {
     return this.#releasePrefix(cut, verdict);
   }
 
-  async pushChunk(rawChunk, inspectFn) {
+  async pushChunk(rawChunk, inspectFn, { deferTextInspection = false } = {}) {
     if (this.#aborted) return this.#abortResult;
     if (this.#finalized) {
       return { blocked: true, code: 'MODERATION_STREAM_BLOCKED', rule: 'MODERATION-STREAM-ENDED', reason: 'Stream already finalized.' };
@@ -335,6 +335,9 @@ export class StreamInspectSession {
       this.#recordRedactedSpan(prevLen, nextPending.length);
     }
     this.#uninspectedChars += text.length;
+    // An upstream final tail is inspected with our pending tail exactly once
+    // by finalize. Nothing is released before that final inspection succeeds.
+    if (deferTextInspection) return { blocked: false, heldBack: true, releaseChunks: [], verdict: null };
     const effectiveStep = this.#holdbackChars > 0 ? Math.min(this.#inspectStepChars, this.#holdbackChars) : 0;
     const nearLimit = pendingBytes >= Math.floor(this.#maxPendingBytes * 0.75);
     if (effectiveStep > 0 && this.#uninspectedChars < effectiveStep && !nearLimit) {
@@ -401,6 +404,7 @@ export function extractNonTextResultPackets(result) {
 export function extractAllFinalResultPackets(result) {
   const packets = extractNonTextResultPackets(result);
   const textParts = [];
+  if (typeof result === 'string' && result.length > 0) textParts.push(result);
   if (typeof result?.text === 'string' && result.text.trim()) textParts.push(result.text);
   if (Array.isArray(result?.content)) {
     for (const item of result.content) {
@@ -430,6 +434,10 @@ export function extractAllFinalResultPackets(result) {
 }
 
 export function applyInlineResultRedaction(result, verdict) {
+  const replacement = typeof verdict?.redactedPayload === 'string'
+    ? verdict.redactedPayload
+    : JSON.stringify(verdict?.redactedPayload ?? '[REDACTED]');
+  if (typeof result === 'string') return replacement;
   if (!result || typeof result !== 'object') return result;
   if (Array.isArray(verdict?.redactions) && Array.isArray(result.content)) {
     const nextContent = result.content.map(item => (item && typeof item === 'object' ? { ...item } : item));
@@ -440,9 +448,6 @@ export function applyInlineResultRedaction(result, verdict) {
     }
     return { ...result, content: nextContent };
   }
-  const replacement = typeof verdict?.redactedPayload === 'string'
-    ? verdict.redactedPayload
-    : JSON.stringify(verdict?.redactedPayload ?? '[REDACTED]');
   if (Array.isArray(result.choices)) {
     return {
       ...result,

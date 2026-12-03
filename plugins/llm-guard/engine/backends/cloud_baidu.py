@@ -140,8 +140,11 @@ def _post_baidu_form(
     endpoint_override: Optional[str],
     http_requester: Optional[HttpRequester],
 ) -> Dict[str, Any]:
-    base = (endpoint_override or BAIDU_BASE).rstrip("/")
-    url = f"{base}{path}?access_token={urllib.parse.quote(access_token, safe='')}"
+    parsed = urllib.parse.urlsplit(endpoint_override or BAIDU_BASE)
+    target_path = parsed.path.rstrip("/") + "/" + path.lstrip("/")
+    query = [(key, value) for key, value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True) if key != "access_token"]
+    query.append(("access_token", access_token))
+    url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, target_path, urllib.parse.urlencode(query), ""))
     body = urllib.parse.urlencode(form_fields).encode("utf-8")
     status, _h, raw = safe_http_request(
         url, method="POST", headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},

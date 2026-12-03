@@ -10,9 +10,8 @@ const MAX_RECENT_TELEMETRY = 40;
 const MAX_LATENCY_SAMPLES = 512;
 const VERDICT_SEVERITY = Object.freeze({ allow: 0, escalate: 1, redact: 2, block: 3 });
 
-function percentile(samples, pct) {
-  if (!Array.isArray(samples) || samples.length === 0) return 0;
-  const sorted = samples.slice().sort((a, b) => a - b);
+function percentile(sorted, pct) {
+  if (sorted.length === 0) return 0;
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(pct * sorted.length) - 1));
   return Math.round(sorted[idx] * 1000) / 1000;
 }
@@ -28,6 +27,7 @@ const STREAM_CONTROL_KEYS = new Set([
   'reason',
   'result',
   'streamHoldbackAppliedChars',
+  'streamLookaheadTail',
 ]);
 
 export function sanitizeRawStreamChunk(raw, { strict = false } = {}) {
@@ -75,7 +75,9 @@ export function createModerationDispatchPipeline({
     if (!isReady()) throw Object.assign(new Error("Moderation service is not ready."), { status: 503 });
   }
   const inflight = new Map();
-  const latencyRing = [];
+  const latencyRing = new Float64Array(MAX_LATENCY_SAMPLES);
+  let latencyCount = 0;
+  let latencyIndex = 0;
   const telemetry = {
     totalRequests: 0,
     allowed: 0,
@@ -106,10 +108,9 @@ export function createModerationDispatchPipeline({
 
   function pushTelemetry(entry) {
     if (Number.isFinite(entry?.latencyMs) && entry.latencyMs >= 0) {
-      latencyRing.push(entry.latencyMs);
-      if (latencyRing.length > MAX_LATENCY_SAMPLES) {
-        latencyRing.shift();
-      }
+      latencyRing[latencyIndex] = entry.latencyMs;
+      latencyIndex = (latencyIndex + 1) % MAX_LATENCY_SAMPLES;
+      latencyCount = Math.min(latencyCount + 1, MAX_LATENCY_SAMPLES);
     }
     telemetry.recent.unshift({
       time: new Date().toISOString(),
@@ -181,7 +182,7 @@ export function createModerationDispatchPipeline({
   } = {}) {
     requireReady();
     telemetry.totalRequests += 1;
-    const started = Date.now();
+    const started = performance.now();
     const controller = new AbortController();
     const onAbort = () => controller.abort();
     if (signal) {
@@ -203,7 +204,7 @@ export function createModerationDispatchPipeline({
           reason: policy.reason,
           score: 0.99,
           requestId,
-          latencyMs: Date.now() - started,
+          latencyMs: performance.now() - started,
         };
         pushTelemetry({ route, stage, decision: 'block', ruleId: verdict.ruleId, latencyMs: verdict.latencyMs });
         if (!skipAlerts) {
@@ -272,7 +273,7 @@ export function createModerationDispatchPipeline({
             categories: [],
             score: current.escalated ? 0.72 : 0.02,
             requestId,
-            latencyMs: Date.now() - started,
+            latencyMs: performance.now() - started,
           };
           return {
             blocked: false,
@@ -298,7 +299,7 @@ export function createModerationDispatchPipeline({
         ruleId: outcome?.rule || null,
         reason: outcome?.reason || '',
         requestId,
-        latencyMs: Date.now() - started,
+        latencyMs: performance.now() - started,
       };
       const decision = outcome?.blocked
         ? 'block'
@@ -320,7 +321,7 @@ export function createModerationDispatchPipeline({
         stage,
         decision,
         ruleId: verdict.ruleId || 'ALLOW',
-        latencyMs: Date.now() - started,
+        latencyMs: performance.now() - started,
       });
       if (decision !== 'allow' && !skipAlerts) {
         emitAlertHit(alertContext, {
@@ -387,7 +388,7 @@ export function createModerationDispatchPipeline({
       throw new Error('guardExchange requires an executeUpstream callback.');
     }
     telemetry.totalRequests += 1;
-    const started = Date.now();
+    const started = performance.now();
     const controller = new AbortController();
     const onAbort = () => controller.abort();
     if (signal) {
@@ -574,7 +575,7 @@ export function createModerationDispatchPipeline({
         stage: streaming ? 'stream' : 'combined',
         decision,
         ruleId: finalExchangeVerdict?.ruleId || 'ALLOW',
-        latencyMs: Date.now() - started,
+        latencyMs: performance.now() - started,
       });
       if (decision !== 'allow' && !skipAlerts) {
         emitAlertHit(alertContext, {
@@ -602,7 +603,7 @@ export function createModerationDispatchPipeline({
           stage: error.stage || 'input',
           decision: 'block',
           ruleId: error.rule || error.code,
-          latencyMs: Date.now() - started,
+          latencyMs: performance.now() - started,
         });
         if (!skipAlerts) {
           emitAlertHit(alertContext, {
@@ -691,21 +692,24 @@ export function createModerationDispatchPipeline({
     abort,
     abortAll,
     inflightCount: () => inflight.size,
-    getTelemetry: () => ({
-      totalRequests: telemetry.totalRequests,
-      allowed: telemetry.allowed,
-      blocked: telemetry.blocked,
-      redacted: telemetry.redacted,
-      escalated: telemetry.escalated,
-      streamSessions: telemetry.streamSessions,
-      inflight: inflight.size,
-      latencyMs: {
-        samples: latencyRing.length,
-        p50: percentile(latencyRing, 0.5),
-        p95: percentile(latencyRing, 0.95),
-        p99: percentile(latencyRing, 0.99),
-      },
-      recent: telemetry.recent.slice(0, 20),
-    }),
+    getTelemetry: () => {
+      const sortedLatencies = latencyRing.slice(0, latencyCount).sort();
+      return {
+        totalRequests: telemetry.totalRequests,
+        allowed: telemetry.allowed,
+        blocked: telemetry.blocked,
+        redacted: telemetry.redacted,
+        escalated: telemetry.escalated,
+        streamSessions: telemetry.streamSessions,
+        inflight: inflight.size,
+        latencyMs: {
+          samples: latencyCount,
+          p50: percentile(sortedLatencies, 0.5),
+          p95: percentile(sortedLatencies, 0.95),
+          p99: percentile(sortedLatencies, 0.99),
+        },
+        recent: telemetry.recent.slice(0, 20),
+      };
+    },
   });
 }

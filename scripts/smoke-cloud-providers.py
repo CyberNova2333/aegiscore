@@ -57,8 +57,8 @@ def _run_provider(name: str, *, text: str, dry_run: bool) -> Dict[str, Any]:
         res = run_aliyun_green_moderation(
             text,
             packets=[],
-            endpoint=os.environ.get("AEGIS_SMOKE_ALIYUN_ENDPOINT") or None,
-            region=os.environ.get("AEGIS_SMOKE_ALIYUN_REGION") or "cn-shanghai",
+            endpoint=os.environ.get("AEGIS_SMOKE_ALIYUN_ENDPOINT", "").strip() or None,
+            region=os.environ.get("AEGIS_SMOKE_ALIYUN_REGION", "").strip() or "cn-shanghai",
             stage="input",
             auth={
                 "ALIYUN_ACCESS_KEY_ID": os.environ["AEGIS_SMOKE_ALIYUN_ACCESS_KEY_ID"].strip(),
@@ -69,7 +69,7 @@ def _run_provider(name: str, *, text: str, dry_run: bool) -> Dict[str, Any]:
         res = run_baidu_aip_moderation(
             text,
             packets=[],
-            endpoint=os.environ.get("AEGIS_SMOKE_BAIDU_ENDPOINT") or None,
+            endpoint=os.environ.get("AEGIS_SMOKE_BAIDU_ENDPOINT", "").strip() or None,
             stage="input",
             auth={
                 "BAIDU_API_KEY": os.environ["AEGIS_SMOKE_BAIDU_API_KEY"].strip(),
@@ -80,8 +80,8 @@ def _run_provider(name: str, *, text: str, dry_run: bool) -> Dict[str, Any]:
         res = run_tencent_tms_moderation(
             text,
             packets=[],
-            endpoint=os.environ.get("AEGIS_SMOKE_TENCENT_ENDPOINT") or None,
-            region=os.environ.get("AEGIS_SMOKE_TENCENT_REGION") or "ap-guangzhou",
+            endpoint=os.environ.get("AEGIS_SMOKE_TENCENT_ENDPOINT", "").strip() or None,
+            region=os.environ.get("AEGIS_SMOKE_TENCENT_REGION", "").strip() or "ap-guangzhou",
             stage="input",
             auth={
                 "TENCENT_SECRET_ID": os.environ["AEGIS_SMOKE_TENCENT_SECRET_ID"].strip(),
@@ -93,7 +93,7 @@ def _run_provider(name: str, *, text: str, dry_run: bool) -> Dict[str, Any]:
             text,
             packets=[],
             provider="openai-compat",
-            endpoint=os.environ.get("AEGIS_SMOKE_OPENAI_ENDPOINT") or None,
+            endpoint=os.environ.get("AEGIS_SMOKE_OPENAI_ENDPOINT", "").strip() or None,
             stage="input",
             auth={"OPENAI_API_KEY": os.environ["AEGIS_SMOKE_OPENAI_API_KEY"].strip()},
         )
@@ -140,7 +140,8 @@ def main(argv: List[str] | None = None) -> int:
         try:
             results.append(_run_provider(name, text=args.text, dry_run=args.dry_run))
         except Exception as exc:  # noqa: BLE001 - intentional top-level smoke reporter
-            results.append({"provider": name, "status": "error", "error": str(exc)})
+            # Exceptions may quote endpoint query strings, signed headers, or raw provider bodies.
+            results.append({"provider": name, "status": "error", "error": type(exc).__name__})
             exit_code = 1
 
     print(json.dumps({"dryRun": bool(args.dry_run), "results": results}, ensure_ascii=False, indent=2))

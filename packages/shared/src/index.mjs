@@ -112,6 +112,7 @@ export {
   DEFAULT_FENCE_CONFIG,
   assertSafeRegexPattern,
   validateFenceConfig,
+  isValidatedFenceConfig,
 } from './fence-config.mjs';
 export {
   CONVERSATION_TYPES,

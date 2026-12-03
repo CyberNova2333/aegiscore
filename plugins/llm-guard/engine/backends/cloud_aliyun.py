@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from ..media_sanitizer import SanitizedPacket
 from ..net_guard import HttpRequester, UpstreamError, resolve_pinned_target, safe_http_request
-from .common import BackendResult, is_svg_packet, parse_json_object, sanitize_category
+from .common import BackendResult, is_svg_packet, parse_json_object, sanitize_category, validate_cloud_region
 
 _RISK_SCORE_MAP = {"none": 0.04, "low": 0.45, "medium": 0.78, "high": 0.96}
 
@@ -134,7 +134,8 @@ def run_aliyun_green_moderation(
     if not ak_id or not ak_secret:
         raise UpstreamError("Missing ALIYUN_ACCESS_KEY_ID or ALIYUN_ACCESS_KEY_SECRET.", status_code=401, retryable=True)
 
-    target_url = endpoint or f"https://green-cip.{region or 'cn-shanghai'}.aliyuncs.com/"
+    resolved_region = validate_cloud_region(region, "cn-shanghai")
+    target_url = endpoint or f"https://green-cip.{resolved_region}.aliyuncs.com/"
     max_score = 0.04
     categories: List[str] = []
     flagged_rule: Optional[str] = None
@@ -156,14 +157,16 @@ def run_aliyun_green_moderation(
             raise UpstreamError("Invalid Aliyun Green result items.", retryable=True)
         for item in items:
             lbl = str(item.get("Label") or item.get("Description") or "").strip()
-            if lbl and lbl.lower() not in ("nonlabel", "normal", "pass"):
+            benign_label = lbl.lower() in ("nonlabel", "normal", "pass")
+            if lbl and not benign_label and risk_level != "none":
                 categories.append(sanitize_category(lbl))
             conf = item.get("Confidence")
             if conf is not None:
                 if type(conf) not in (int, float) or not math.isfinite(conf) or not 0 <= conf <= 100:
                     raise UpstreamError("Invalid Aliyun Green confidence score.", retryable=True)
-                norm_conf = float(conf) / 100.0 if (type(conf) is int or conf >= 1.0) else float(conf)
-                max_score = max(max_score, norm_conf)
+                norm_conf = float(conf) / 100.0
+                if not benign_label and risk_level != "none":
+                    max_score = max(max_score, norm_conf)
         if risk_level in _RISK_SCORE_MAP:
             max_score = max(max_score, _RISK_SCORE_MAP[risk_level])
         if risk_level in ("high", "medium") or any(str(i.get("Suggestion", "")).lower() == "block" for i in (items if isinstance(items, list) else [])):
@@ -175,7 +178,7 @@ def run_aliyun_green_moderation(
             target_url,
             action="TextModerationPlus",
             payload={
-                "Service": "llm_query_moderation" if stage in ("input", "combined") else "llm_response_moderation",
+                "Service": "llm_query_moderation" if stage in ("input", "stream_start", "combined") else "llm_response_moderation",
                 "ServiceParameters": json.dumps({"content": combined_text}, ensure_ascii=False),
             },
             ak_id=ak_id,

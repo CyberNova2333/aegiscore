@@ -430,12 +430,12 @@ test('shared: fence-config ReDoS analyzer blocks all bypass classes, aligns Pyth
   const allowed = [
     '(?:密码|密钥)+',
     '你+好+',
-    '([^\\u4e00-\\u9fff]|你)+$',
-    '([^Σ]|σ)+$',
+    '^([^\\u4e00-\\u9fff]|你)+$',
+    '^([^Σ]|σ)+$',
     'a+ba+',
     '\\w+\\s+\\w+',
     'ignore\\s+(?:all\\s+)?(?:previous|prior|above)',
-    '(\\d|²)+$',
+    '^(\\d|²)+$',
     '[\\😀-\\🙏]',
     '(?i)foo',
     '(?-i:foo)',
@@ -443,7 +443,7 @@ test('shared: fence-config ReDoS analyzer blocks all bypass classes, aligns Pyth
     '(?a:\\w+\\s+\\w+)',
     '(?a)\\d+\\D+',
     '(?a)(?u:\\W|一一)+',
-    '(?-i:[^a-z])+(?-i:a+)',
+    '^(?-i:[^a-z])+(?-i:a+)',
     '(?!foo)bar',
     '(?=\\b)\\w+',
     '(?<!\\d)1[3-9]\\d{9}(?!\\d)',
@@ -585,7 +585,7 @@ test('shared: modality extraction and fallback validation keep accepted data com
 
 test('shared: streaming holdbackChars and deduplicateUpstreamHoldback configuration contracts', () => {
   assert.equal(validateFenceConfig({}).streaming.holdbackChars, 160);
-  assert.equal(validateFenceConfig({ streaming: { holdbackChars: 0 } }).streaming.holdbackChars, 0);
+  assert.equal(validateFenceConfig({ streaming: { holdbackChars: 0 } }).streaming.holdbackChars, 32);
   assert.equal(validateFenceConfig({ streaming: { holdbackChars: null } }).streaming.holdbackChars, 160);
   assert.equal(validateFenceConfig({ streaming: { holdbackChars: 4096 } }).streaming.holdbackChars, 2048);
 

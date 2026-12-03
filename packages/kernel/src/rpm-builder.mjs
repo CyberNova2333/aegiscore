@@ -25,6 +25,40 @@ export const DEFAULT_ROOT_PLUGIN_SPECS = Object.freeze([
   }),
 ]);
 
+// The executable unit is the complete source tree, not the entry facade alone.
+// Paths and content digests are serialized together so renames/additions/deletions
+// change the same entryHash checked by both workspace verification and boot.
+async function readRootSourceManifest(rootDir, spec) {
+  const sourceRoot = path.resolve(rootDir, spec.sourcePath || path.dirname(spec.entryPath));
+  const files = new Set();
+  const visit = async dir => {
+    const stat = await fs.lstat(dir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      throw new Error('Root plugin source directory must not be a symbolic link.');
+    }
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const abs = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) throw new Error('Root plugin source must not contain symbolic links.');
+      if (entry.isDirectory()) await visit(abs);
+      else if (entry.isFile()) files.add(abs);
+      else throw new Error('Root plugin source must contain only regular files and directories.');
+    }
+  };
+  await visit(sourceRoot);
+  files.add(path.resolve(rootDir, spec.contractPath));
+  files.add(path.resolve(rootDir, spec.entryPath));
+  const manifest = [];
+  const orderedFiles = [...files].map(file => [path.relative(rootDir, file).split(path.sep).join('/'), file])
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  for (const [relativePath, file] of orderedFiles) {
+    const stat = await fs.lstat(file);
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Root plugin source must be a regular file.');
+    manifest.push([relativePath, await sha256Tagged(await fs.readFile(file))]);
+  }
+  return Buffer.from(JSON.stringify({ format: 'aegis-root-source-v1', files: manifest }), 'utf8');
+}
+
 export async function buildWorkspaceRpm(
   rootDir,
   { specs = DEFAULT_ROOT_PLUGIN_SPECS, target = 'runtime' } = {},
@@ -41,7 +75,7 @@ export async function buildWorkspaceRpm(
     if (contract.id !== spec.id || contract.kind !== 'root-plugin') {
       throw new StartupRejectedError(REJECT_CODES.GUARD_CONTRACT_MISMATCH, spec.id);
     }
-    const bytes = await fs.readFile(absEntry);
+    const bytes = await readRootSourceManifest(resolvedRoot, spec);
     const entryHash = await sha256Tagged(bytes);
     rootPlugins.push({
       id: contract.id,
@@ -87,7 +121,11 @@ export async function verifyWorkspaceRpm(
       throw new StartupRejectedError(REJECT_CODES.GUARD_ROOT_ENTRY_MISMATCH, entry.id);
     }
     const absContract = path.join(resolvedRoot, spec.contractPath);
-    const absEntry = path.join(resolvedRoot, spec.entryPath);
+    // Verify every source file before evaluating even the contract module.
+    const actualHash = await sha256Tagged(await readRootSourceManifest(resolvedRoot, spec));
+    if (actualHash !== entry.entryHash) {
+      throw new StartupRejectedError(REJECT_CODES.GUARD_ROOT_HASH_MISMATCH, entry.id);
+    }
     const contractMod = await import(pathToFileURL(absContract).href);
     const contract = validateContractDecl(contractMod.contract);
     const sameProvides = Array.isArray(entry.provides)
@@ -100,10 +138,6 @@ export async function verifyWorkspaceRpm(
       || !sameProvides
     ) {
       throw new StartupRejectedError(REJECT_CODES.GUARD_CONTRACT_MISMATCH, entry.id);
-    }
-    const actualHash = await sha256Tagged(await fs.readFile(absEntry));
-    if (actualHash !== entry.entryHash) {
-      throw new StartupRejectedError(REJECT_CODES.GUARD_ROOT_HASH_MISMATCH, entry.id);
     }
   }
   return true;
@@ -124,7 +158,7 @@ export async function loadWorkspaceRootRefs(
       id: contract.id,
       contract,
       config: configs[contract.id],
-      bytes: () => fs.readFile(absEntry),
+      bytes: () => readRootSourceManifest(resolvedRoot, spec),
       load: () => import(pathToFileURL(absEntry).href),
     });
   }

@@ -15,17 +15,24 @@ const DEFAULT_MAX_WORKER_RSS_BYTES = 512 * 1024 * 1024;
 
 function resolveDefaultMaxWorkerRssBytes() {
   const raw = process.env.AEGIS_WORKER_MAX_RSS_MB;
-  if (raw !== undefined && String(raw).trim() !== '') {
-    const mb = Number(raw);
-    if (Number.isFinite(mb) && mb >= 0) return Math.trunc(mb * 1024 * 1024);
+  return raw === undefined ? DEFAULT_MAX_WORKER_RSS_BYTES : parseRssLimit(raw, 1024 * 1024);
+}
+
+function parseRssLimit(raw, multiplier = 1) {
+  if ((typeof raw !== 'number' && typeof raw !== 'string') || (typeof raw === 'string' && !raw.trim())) {
+    throw new TypeError('Worker RSS limit must be a non-negative number; only explicit 0 disables it.');
   }
-  return DEFAULT_MAX_WORKER_RSS_BYTES;
+  const n = Number(raw);
+  const bytes = Math.trunc(n * multiplier);
+  if (!Number.isFinite(n) || n < 0 || !Number.isSafeInteger(bytes) || (n > 0 && bytes < 1)) {
+    throw new TypeError('Worker RSS limit must resolve to a non-negative safe integer byte count.');
+  }
+  return bytes;
 }
 
 function normalizeMaxWorkerRssBytes(raw) {
   if (raw === undefined || raw === null) return resolveDefaultMaxWorkerRssBytes();
-  const n = Number(raw);
-  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : resolveDefaultMaxWorkerRssBytes();
+  return parseRssLimit(raw);
 }
 
 const PROVIDER_SECRET_KEYS = Object.freeze({
@@ -63,6 +70,9 @@ function sanitizedEngineEnv() {
   const env = { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', PYTHONDONTWRITEBYTECODE: '1' };
   for (const key of ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'HOME', 'USERPROFILE', 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'WINDIR', 'SSL_CERT_FILE', 'SSL_CERT_DIR']) {
     if (typeof process.env[key] === 'string') env[key] = process.env[key];
+  }
+  if (process.env.AEGIS_SANDBOX_PDF_EXTRACT !== undefined) {
+    env.AEGIS_SANDBOX_PDF_EXTRACT = process.env.AEGIS_SANDBOX_PDF_EXTRACT.trim() === '1' ? '1' : '0';
   }
   return env;
 }
@@ -140,12 +150,33 @@ function httpJsonRequest(baseUrl, pathname, { method = 'GET', body, timeoutMs = 
 }
 
 function terminateChildProcess(proc) {
-  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
+  if (!proc || !proc.pid || proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
   return new Promise(resolve => {
-    const timer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} resolve(); }, 2000);
+    const done = () => {
+      clearTimeout(timer);
+      proc.removeListener('exit', done);
+      proc.removeListener('close', done);
+      resolve();
+    };
+    // Rebinding a fixed port is safe only after the previous process exited.
+    const timer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 2000);
     timer.unref?.();
-    proc.once('exit', () => { clearTimeout(timer); resolve(); });
-    try { proc.kill('SIGTERM'); } catch { clearTimeout(timer); resolve(); }
+    proc.once('exit', done);
+    proc.once('close', done);
+    try { proc.kill('SIGTERM'); } catch { if (proc.exitCode !== null || proc.signalCode !== null) done(); }
+  });
+}
+
+function waitWithSignal(promise, signal) {
+  if (!signal) return promise;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new Error('LLM moderation request cancelled.'));
+    if (signal.aborted) { onAbort(); return; }
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      error => { signal.removeEventListener('abort', onAbort); reject(error); },
+    );
   });
 }
 
@@ -194,6 +225,8 @@ export function createModerationEngineClient({
   serviceToken = null,
   secretsFacade = null,
   inspectTransport = null,
+  getBlockedOrigins = null,
+  blockedOrigins = [],
   maxWorkerRssBytes = undefined,
   rssCheckIntervalMs = 30000,
 } = {}) {
@@ -214,6 +247,7 @@ export function createModerationEngineClient({
   let lastWorkerRssBytes = 0;
   let lastWorkerPid = null;
   let pendingRecycle = false;
+  let externalHealthy = false;
 
   async function recycleIdleChild() {
     if (recycling) return recycling;
@@ -222,6 +256,8 @@ export function createModerationEngineClient({
     pendingRecycle = false;
     child = null;
     activeBaseUrl = null;
+    lastWorkerRssBytes = 0;
+    lastWorkerPid = null;
     if (spawnService) activeToken = null;
     recycleCount += 1;
     recycling = (async () => {
@@ -234,10 +270,10 @@ export function createModerationEngineClient({
   }
 
   async function ensureRunning({ signal } = {}) {
-    if (typeof inspectTransport === 'function') return 'in-process://mock-transport';
     if (closed) throw new Error('LLM moderation engine client is closed.');
     if (signal?.aborted) throw new Error('LLM moderation request cancelled.');
-    if (recycling) await recycling.catch(() => {});
+    if (typeof inspectTransport === 'function') return 'in-process://mock-transport';
+    if (recycling) await waitWithSignal(recycling, signal);
     if (closed) throw new Error('LLM moderation engine client is closed.');
     if (signal?.aborted) throw new Error('LLM moderation request cancelled.');
     if (activeBaseUrl && !spawnService) return activeBaseUrl;
@@ -277,6 +313,8 @@ export function createModerationEngineClient({
           if (child === proc) {
             child = null;
             pendingRecycle = false;
+            lastWorkerRssBytes = 0;
+            lastWorkerPid = null;
             if (spawnService) { activeBaseUrl = null; activeToken = null; }
           }
         });
@@ -309,13 +347,16 @@ export function createModerationEngineClient({
               const expectedProof = crypto.createHmac('sha256', spawnToken).update(`status:${challenge}`, 'utf8').digest('hex');
               const probe = await httpJsonRequest(url, '/api/status', {
                 timeoutMs: 1000,
+                token: spawnToken,
                 extraHeaders: { 'X-Aegis-Challenge': challenge },
               });
               const actualProof = typeof probe.data?.token_proof === 'string' ? probe.data.token_proof : '';
               const proofMatches = actualProof.length === expectedProof.length
                 && crypto.timingSafeEqual(Buffer.from(actualProof, 'utf8'), Buffer.from(expectedProof, 'utf8'));
               if (probe.status === 200 && probe.data?.status === 'ok' && proofMatches) {
-                if (closed) break;
+                if (closed || child !== proc || activeToken !== spawnToken || exited) break;
+                lastWorkerRssBytes = Number(probe.data?.metrics?.rssBytes) || 0;
+                lastWorkerPid = Number(probe.data?.metrics?.pid) || proc.pid || null;
                 activeBaseUrl = url;
                 return url;
               }
@@ -323,32 +364,32 @@ export function createModerationEngineClient({
           }
           await new Promise(r => setTimeout(r, 60));
         }
-        if (child === proc) child = null;
-        if (spawnService) activeToken = null;
+        if (child === proc) {
+          child = null;
+          lastWorkerRssBytes = 0;
+          lastWorkerPid = null;
+          if (spawnService) activeToken = null;
+        }
         await terminateChildProcess(proc);
         throw new Error(spawnErr ? `Failed to spawn LLM guard engine (${spawnErr.code || 'spawn_error'}).` : 'Failed to start out-of-process LLM guard engine.');
       })().finally(() => { starting = null; });
       starting.catch(() => {});
     }
 
-    if (!signal) return starting;
-    return new Promise((resolve, reject) => {
-      const onAbort = () => reject(new Error('LLM moderation request cancelled.'));
-      if (signal.aborted) { onAbort(); return; }
-      signal.addEventListener('abort', onAbort, { once: true });
-      starting.then(
-        val => { signal.removeEventListener('abort', onAbort); resolve(val); },
-        err => { signal.removeEventListener('abort', onAbort); reject(err); },
-      );
-    });
+    return waitWithSignal(starting, signal);
   }
 
   async function inspect(inspectRequest, config, { signal } = {}) {
     const stage = inspectRequest?.stage || 'input';
     inFlightCount += 1;
     try {
+      if (closed || signal?.aborted) throw new Error('LLM moderation client is closed or cancelled.');
       const auth = resolveScopedAuthCredentials(secretsFacade, config);
-      const body = { request: inspectRequest, config, auth };
+      const currentOrigins = typeof getBlockedOrigins === 'function' ? getBlockedOrigins() : blockedOrigins;
+      if (!Array.isArray(currentOrigins) || currentOrigins.some(origin => typeof origin !== 'string')) {
+        throw new TypeError('Invalid runtime blocked origin policy.');
+      }
+      const body = { request: inspectRequest, config, auth, networkPolicy: { blockedOrigins: [...currentOrigins] } };
       if (typeof inspectTransport === 'function') {
         const rawVerdict = await inspectTransport(body, { signal });
         return {
@@ -368,14 +409,21 @@ export function createModerationEngineClient({
         token: activeToken,
       });
       if (res.status !== 200 || !res.data?.verdict) {
+        if (!spawnService) externalHealthy = false;
         throw new Error(`Moderation engine returned HTTP ${res.status}`);
       }
       const verdict = validateContentInspectVerdict(res.data.verdict, {
         stage,
         expectedProtocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
       });
+      if (!spawnService && !closed) externalHealthy = true;
       return { verdict, telemetry: res.data.telemetry || null };
     } catch (error) {
+      if (!spawnService && !signal?.aborted) {
+        externalHealthy = false;
+        lastWorkerRssBytes = 0;
+        lastWorkerPid = null;
+      }
       const isCancelled = signal?.aborted;
       const failDecision = (stage === 'input' || stage === 'stream_start')
         && config?.fallback?.onAllFailedInput === 'escalate'
@@ -404,12 +452,24 @@ export function createModerationEngineClient({
   }
 
   async function getHealth({ signal } = {}) {
+    if (closed || signal?.aborted) return null;
     if (typeof inspectTransport === 'function') return { status: 'ok', mode: 'mock-transport' };
     if (!activeBaseUrl || closed) return null;
     try {
       const res = await httpJsonRequest(activeBaseUrl, '/api/status', { timeoutMs: 1200, signal, token: activeToken });
-      return res.status === 200 ? res.data : null;
+      if (!spawnService) {
+        // A configured URL is not proof that an external worker is healthy.
+        externalHealthy = !closed && res.status === 200 && res.data?.status === 'ok' && Boolean(res.data?.metrics);
+        lastWorkerRssBytes = externalHealthy ? (Number(res.data.metrics.rssBytes) || 0) : 0;
+        lastWorkerPid = externalHealthy ? (Number(res.data.metrics.pid) || null) : null;
+      }
+      return !closed && res.status === 200 ? res.data : null;
     } catch {
+      if (!spawnService) {
+        externalHealthy = false;
+        lastWorkerRssBytes = 0;
+        lastWorkerPid = null;
+      }
       return null;
     }
   }
@@ -420,9 +480,10 @@ export function createModerationEngineClient({
     }
     const probeUrl = activeBaseUrl;
     const probeToken = activeToken;
+    const probeChild = child;
     try {
       const res = await httpJsonRequest(probeUrl, '/api/status', { timeoutMs: 1200, signal, token: probeToken });
-      if (res.status !== 200 || !res.data || closed || activeBaseUrl !== probeUrl) {
+      if (res.status !== 200 || !res.data || closed || activeBaseUrl !== probeUrl || child !== probeChild || activeToken !== probeToken) {
         return { checked: false, recycled: false, deferred: false, rssBytes: lastWorkerRssBytes };
       }
       const rssBytes = Number(res.data?.metrics?.rssBytes) || 0;
@@ -437,6 +498,7 @@ export function createModerationEngineClient({
         }
         return { checked: true, recycled: false, deferred: true, rssBytes };
       }
+      pendingRecycle = false;
       return { checked: true, recycled: false, deferred: false, rssBytes };
     } catch {
       return { checked: false, recycled: false, deferred: false, rssBytes: lastWorkerRssBytes };
@@ -445,7 +507,8 @@ export function createModerationEngineClient({
 
   function getMetrics() {
     return {
-      running: Boolean(child && child.exitCode === null && child.signalCode === null),
+      running: !closed && (spawnService ? Boolean(child && child.exitCode === null && child.signalCode === null) : externalHealthy),
+      managed: spawnService,
       pid: child?.pid ?? lastWorkerPid,
       inFlight: inFlightCount,
       recycleCount,
@@ -473,6 +536,8 @@ export function createModerationEngineClient({
     child = null;
     activeBaseUrl = null;
     pendingRecycle = false;
+    lastWorkerRssBytes = 0;
+    lastWorkerPid = null;
     if (spawnService) activeToken = null;
     await terminateChildProcess(proc);
   }

@@ -32,7 +32,7 @@ export { createModerationEngineClient } from './service-manager.mjs';
 export const name = 'plugin-llm-guard';
 
 const MAX_RECENT_EVENTS = 12;
-const MAX_ACTIVE_STREAMS = 256;
+const MAX_ACTIVE_STREAMS = 1024;
 const MAX_CORRELATION_DIGEST_CHARS = 8 * 1024;
 const VERDICT_SEVERITY = { allow: 0, escalate: 1, redact: 2, block: 3 };
 
@@ -159,14 +159,23 @@ export async function apply(ctx, cfg = {}) {
     serviceToken: cfg.serviceToken || null,
     secretsFacade,
     inspectTransport: cfg.inspectTransport || null,
+    getBlockedOrigins: cfg.getBlockedOrigins || null,
+    blockedOrigins: cfg.blockedOrigins || [],
     maxWorkerRssBytes: cfg.maxWorkerRssBytes,
     rssCheckIntervalMs: cfg.rssCheckIntervalMs,
   });
+  // Register ownership before callbacks or eager startup can fail mounting.
+  ctx.effect(() => async () => {
+    if (typeof cfg.onRegisterMetricsProvider === 'function') {
+      try { cfg.onRegisterMetricsProvider(null); } catch {}
+    }
+    if (!cfg.client && typeof client.close === 'function') await client.close();
+  }, 'llm-guard:close-client');
   if (typeof cfg.onRegisterMetricsProvider === 'function' && typeof client.getMetrics === 'function') {
     cfg.onRegisterMetricsProvider(() => client.getMetrics());
   }
 
-  const correlation = createInvocationCorrelationStore();
+  const correlation = createInvocationCorrelationStore({ maxEntries: MAX_ACTIVE_STREAMS });
   const correlationAbortCleanups = new Map();
   const activeStreams = new Map();
 
@@ -186,6 +195,32 @@ export async function apply(ctx, cfg = {}) {
     entry.cleanup?.();
     return entry.session;
   }
+
+  function rememberDisabledStream(meta) {
+    if (!meta.streamId || activeStreams.get(meta.streamId)?.disabled) return;
+    while (activeStreams.size >= MAX_ACTIVE_STREAMS) {
+      const oldestId = activeStreams.keys().next().value;
+      if (oldestId === undefined) break;
+      removeActiveStream(oldestId)?.abort('Evicted oldest active stream session due to capacity limit.');
+    }
+    let cleanup = null;
+    if (meta.signal && typeof meta.signal.addEventListener === 'function') {
+      const onAbort = () => {
+        removeActiveStream(meta.streamId);
+        detachCorrelationAbort(meta.requestId);
+        correlation.clearInput(meta.requestId);
+      };
+      meta.signal.addEventListener('abort', onAbort, { once: true });
+      cleanup = () => meta.signal.removeEventListener('abort', onAbort);
+    }
+    activeStreams.set(meta.streamId, { session: null, disabled: true, cleanup });
+  }
+
+  ctx.effect(() => () => {
+    for (const streamId of [...activeStreams.keys()]) removeActiveStream(streamId)?.abort('LLM guard plugin unloading.');
+    for (const reqId of [...correlationAbortCleanups.keys()]) detachCorrelationAbort(reqId);
+    correlation.dispose();
+  }, 'llm-guard:close-sessions');
 
   const stats = {
     inspectedInput: 0,
@@ -207,7 +242,7 @@ export async function apply(ctx, cfg = {}) {
       stateDir: cfg.stateDir || null,
       readStoredConfig: cfg.readStoredConfig,
       inlineConfig: cfg.moderation || cfg.inlineConfig || null,
-      blockedOrigins: cfg.blockedOrigins || [],
+      blockedOrigins: typeof cfg.getBlockedOrigins === 'function' ? cfg.getBlockedOrigins() : (cfg.blockedOrigins || []),
       preferInlineConfig: cfg.preferInlineConfig === true,
     });
   }
@@ -353,7 +388,8 @@ export async function apply(ctx, cfg = {}) {
     }, { order: 50 });
 
     inspectSlot.hook('after', async (output, input) => {
-      if (correlation.consumeStreamHandled(input.requestId)) {
+      const handled = correlation.consumeStreamHandled(input.requestId);
+      if (output?.streamHandled === true || handled) {
         detachCorrelationAbort(input.requestId);
         correlation.clearInput(input.requestId);
         return output;
@@ -444,8 +480,17 @@ export async function apply(ctx, cfg = {}) {
       }
       const config = getConfig();
       const policy = resolveRouteModerationPolicy(config, meta.route);
+      if (meta.signal?.aborted) {
+        removeActiveStream(meta.streamId)?.abort('Content stream aborted before completion.');
+        detachCorrelationAbort(meta.requestId);
+        correlation.clearInput(meta.requestId);
+        return inactiveStreamResult();
+      }
       if (!policy.enabled || policy.exempt || policy.scope === 'input-only') {
-        const existingSession = meta.streamId ? removeActiveStream(meta.streamId) : null;
+        const oldEntry = activeStreams.get(meta.streamId);
+        const existingSession = meta.streamId && (oldEntry?.session || meta.phase === 'stream_start' || meta.phase === 'stream_end')
+          ? removeActiveStream(meta.streamId) : null;
+        if (meta.phase !== 'stream_end') rememberDisabledStream(meta);
         if (existingSession) {
           if (meta.requestId) {
             correlation.markStreamHandled(meta.requestId);
@@ -486,7 +531,23 @@ export async function apply(ctx, cfg = {}) {
               ...(anyRedacted ? { redacted: true } : {}),
             };
           }
-        } else if (meta.phase === 'stream_end' && meta.requestId) {
+        } else if (meta.phase === 'stream_end') {
+          removeActiveStream(meta.streamId);
+          if (meta.requestId) {
+            correlation.markStreamHandled(meta.requestId);
+            detachCorrelationAbort(meta.requestId);
+            correlation.clearInput(meta.requestId);
+          }
+        }
+        return output;
+      }
+
+      // A stream opened (or drained) while disabled has no complete inspection
+      // history. A later enable applies to the next stream, never half a stream.
+      if (meta.phase !== 'stream_start' && activeStreams.get(meta.streamId)?.disabled) {
+        if (meta.phase === 'stream_end') {
+          removeActiveStream(meta.streamId);
+          correlation.markStreamHandled(meta.requestId);
           detachCorrelationAbort(meta.requestId);
           correlation.clearInput(meta.requestId);
         }
@@ -564,17 +625,12 @@ export async function apply(ctx, cfg = {}) {
       if (meta.phase === 'stream_chunk') {
         const entry = activeStreams.get(meta.streamId);
         if (!entry || meta.signal?.aborted) return inactiveStreamResult();
-        if (
-          scopedConfig.streaming?.deduplicateUpstreamHoldback === true
-          && output && typeof output === 'object'
-          && Number.isInteger(output.streamHoldbackAppliedChars)
-          && output.streamHoldbackAppliedChars > 0
-        ) {
-          const configuredHoldback = Number.isInteger(scopedConfig.streaming?.holdbackChars)
-            ? scopedConfig.streaming.holdbackChars
-            : 160;
-          entry.session.setHoldbackChars(Math.max(0, configuredHoldback - output.streamHoldbackAppliedChars));
-        }
+        // Upstream withheld text is not visible to this independent detector.
+        // Its claimed holdback cannot replace our own lookahead. Recompute on
+        // every chunk so live configuration changes cannot leave stale state.
+        const configuredHoldback = Number.isInteger(scopedConfig.streaming?.holdbackChars)
+          ? scopedConfig.streaming.holdbackChars : 160;
+        entry.session.setHoldbackChars(configuredHoldback);
         if (output?.heldBack === true && !Array.isArray(output.releaseChunks)) {
           return { ...output, text: '', releaseChunks: [] };
         }
@@ -660,7 +716,7 @@ export async function apply(ctx, cfg = {}) {
           }
 
           for (const rawItem of upstreamTailItems) {
-            const pushRes = await session.pushChunk(normalizeStreamChunkItem(rawItem), runStreamInspect);
+            const pushRes = await session.pushChunk(normalizeStreamChunkItem(rawItem), runStreamInspect, { deferTextInspection: true });
             if (pushRes.blocked) {
               return { blocked: true, code: pushRes.code, rule: pushRes.rule, reason: pushRes.reason, verdict: pushRes.verdict };
             }
@@ -749,17 +805,4 @@ export async function apply(ctx, cfg = {}) {
     }));
   }
 
-  ctx.effect(() => async () => {
-    for (const streamId of [...activeStreams.keys()]) {
-      removeActiveStream(streamId)?.abort('LLM guard plugin unloading.');
-    }
-    for (const reqId of [...correlationAbortCleanups.keys()]) {
-      detachCorrelationAbort(reqId);
-    }
-    correlation.dispose();
-    if (typeof cfg.onRegisterMetricsProvider === 'function') {
-      try { cfg.onRegisterMetricsProvider(null); } catch {}
-    }
-    if (!cfg.client && typeof client.close === 'function') await client.close();
-  }, 'llm-guard:close');
 }

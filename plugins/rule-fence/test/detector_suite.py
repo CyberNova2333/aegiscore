@@ -346,12 +346,12 @@ console.log(JSON.stringify({
         safe_unicode = [
             "(?:密码|密钥)+",
             "你+好+",
-            r"([^\u4e00-\u9fff]|你)+$",
-            "([^Σ]|σ)+$",
+            r"^([^\u4e00-\u9fff]|你)+$",
+            "^([^Σ]|σ)+$",
             "a+ba+",
             r"\w+\s+\w+",
             r"ignore\s+(?:all\s+)?(?:previous|prior|above)",
-            r"(\d|²)+$",
+            r"^(\d|²)+$",
             r"[\😀-\🙏]",
             "(?i)foo",
             "(?-i:foo)",
@@ -359,7 +359,7 @@ console.log(JSON.stringify({
             r"(?a:\w+\s+\w+)",
             r"(?a)\d+\D+",
             r"(?a)(?u:\W|一一)+",
-            r"(?-i:[^a-z])+(?-i:a+)",
+            r"^(?-i:[^a-z])+(?-i:a+)",
             "(?!foo)bar",
             r"(?=\b)\w+",
             r"(?<!\d)1[3-9]\d{9}(?!\d)",
@@ -435,7 +435,7 @@ console.log(JSON.stringify({
                 # Default disabled when AEGIS_FENCE_USE_RE2 is unset.
                 with mock.patch.dict(os.environ, {}, clear=False):
                     os.environ.pop("AEGIS_FENCE_USE_RE2", None)
-                    rx_default = _compile_safe_regex_cached(r"(?:ascii)-[a-z]+")
+                    rx_default = _compile_safe_regex_cached(r"(?:ascii)-[a-z]+", False)
                     self.assertIsInstance(rx_default, re.Pattern)
                     self.assertEqual(fake_re2.compiled_patterns, [])
 
@@ -459,7 +459,7 @@ console.log(JSON.stringify({
                     self.assertFalse(fake_re2.compiled_patterns[0][1].case_sensitive)
 
                     # RE2 compile error cleanly falls back to stdlib re.
-                    rx_fallback = _compile_safe_regex_cached(r"(?:force-re2-err)[a-z]+")
+                    rx_fallback = _compile_safe_regex_cached(r"(?:force-re2-err)[a-z]+", True)
                     self.assertIsInstance(rx_fallback, re.Pattern)
 
                     # AST safety precheck still blocks ReDoS patterns before RE2 compilation.

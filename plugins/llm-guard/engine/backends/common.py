@@ -16,6 +16,14 @@ from ..media_sanitizer import SanitizedPacket
 from ..net_guard import HttpRequester, SecurityPolicyError, UpstreamError, safe_http_request
 
 _RULE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+_CLOUD_REGION_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}", re.ASCII)
+
+
+def validate_cloud_region(region: Optional[str], default: str) -> str:
+    resolved = default if region is None else region
+    if not isinstance(resolved, str) or _CLOUD_REGION_RE.fullmatch(resolved) is None:
+        raise SecurityPolicyError("Cloud moderation region is invalid.")
+    return resolved
 
 
 @dataclass
@@ -50,9 +58,8 @@ def url_path_endswith(url: str, suffix: str) -> bool:
 def is_svg_packet(pkt: SanitizedPacket) -> bool:
     if pkt.modality != "image":
         return False
-    if (pkt.mime_type or "").strip().lower() == "image/svg+xml":
-        return True
-    return bool(pkt.raw_bytes and pkt.raw_bytes.lstrip().startswith(b"<"))
+    # Only the sanitizer's canonical MIME can select the text-only SVG path.
+    return (pkt.mime_type or "").strip().lower() == "image/svg+xml"
 
 
 def uninspected_media_modalities(

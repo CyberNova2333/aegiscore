@@ -10,7 +10,7 @@ const MAX_REGEX_BRANCHES = 24;
 const MAX_REGEX_QUANTIFIERS = 16;
 const MAX_REGEX_UNBOUNDED_QUANTIFIERS = 6;
 const MAX_REGEX_BOUNDED_REPEAT = 64;
-const MAX_VAR_OVERLAP_SMALL = 2;
+const MAX_VAR_OVERLAP_SMALL = 1;
 const MAX_BACKTRACK_FACTOR = 256;
 const MAX_BACKTRACK_FACTOR_WITH_VAR = 16;
 const BACKTRACK_CAP = 1_000_000;
@@ -577,7 +577,7 @@ function analyzeRegexSafety(pattern) {
     if (ch === 's') return { kind: 'class', set: currentAsciiOnly ? ASCII_SPACE_SET : SPACE_SET };
     if (ch === 'S') return { kind: 'class', set: currentAsciiOnly ? ASCII_NON_SPACE_SET : NON_SPACE_SET };
     if (!inClass && (ch === 'b' || ch === 'B' || ch === 'A' || ch === 'Z')) {
-      return { kind: 'assertion' };
+      return { kind: 'assertion', startAnchor: ch === 'A', canFail: true };
     }
     if (inClass && ch === 'b') {
       return { kind: 'char', cp: 8, set: charSetFromCodePoint(8, currentIgnoreCase, currentAsciiOnly) };
@@ -1235,12 +1235,12 @@ function analyzeRegexSafety(pattern) {
     }
     if (ch === '^' || ch === '$') {
       pos += 1;
-      return makeAssertionNode();
+      return makeAssertionNode({ startAnchor: ch === '^' && !/\(\?[a-zA-Z-]*m/u.test(pattern), canFail: true });
     }
     if (ch === '\\') {
       pos += 1;
       const esc = parseEscape(false);
-      if (esc.kind === 'assertion') return makeAssertionNode();
+      if (esc.kind === 'assertion') return makeAssertionNode({ startAnchor: esc.startAnchor, canFail: true });
       return makeAtomNode(esc.set);
     }
     const cp = pattern.codePointAt(pos);
@@ -1384,10 +1384,37 @@ function analyzeRegexSafety(pattern) {
     };
   }
 
+  // Python re.search restarts at every position. Even a deterministic group
+  // repetition becomes quadratic when a later assertion or token can fail.
+  function checkSearchRestarts(node, anchored = false, hasSuffix = false) {
+    if (!node) return;
+    if (node.isAssertion) {
+      if (node.body) checkSearchRestarts(node.body, anchored, hasSuffix);
+    } else if (node.kind === 'group') {
+      checkSearchRestarts(node.body, anchored, hasSuffix);
+    } else if (node.kind === 'alternation') {
+      for (const branch of node.branches) checkSearchRestarts(branch, anchored, hasSuffix);
+    } else if (node.kind === 'branch') {
+      let fixedStart = anchored;
+      for (let i = 0; i < node.items.length; i += 1) {
+        const item = node.items[i];
+        const suffix = hasSuffix || node.items.slice(i + 1).some(next => next.minLen > 0 || next.canFail || next.body && next.isAssertion);
+        checkSearchRestarts(item, fixedStart, suffix);
+        if (item.startAnchor) fixedStart = true;
+      }
+    } else if (node.kind === 'quantified') {
+      if (!anchored && hasSuffix && node.max === Infinity && node.atom.kind !== 'atom') {
+        fail('Unanchored repeated groups with a fallible suffix risk quadratic search backtracking.');
+      }
+      checkSearchRestarts(node.atom, anchored, hasSuffix);
+    }
+  }
+
   const root = parseAlternation();
   if (pos !== len) {
     fail('Unmatched closing parenthesis in regex pattern.');
   }
+  checkSearchRestarts(root);
   walkVarChain(root, EMPTY_CHAIN_STATE);
   const factor = computeBacktrackFactor(root, EMPTY_CHAR_SET);
   const maxFactor = root.hasVarQuant ? MAX_BACKTRACK_FACTOR_WITH_VAR : MAX_BACKTRACK_FACTOR;
@@ -1491,6 +1518,13 @@ function normalizeRedactPatterns(raw) {
   return Object.freeze(out);
 }
 
+const validatedFenceConfigs = new WeakSet();
+
+/** Only configurations produced by this module carry validation provenance. */
+export function isValidatedFenceConfig(value) {
+  return value === DEFAULT_FENCE_CONFIG || validatedFenceConfigs.has(value);
+}
+
 export function validateFenceConfig(raw = {}) {
   if (raw === null || raw === undefined) raw = {};
   if (typeof raw !== 'object' || Array.isArray(raw)) {
@@ -1527,7 +1561,7 @@ export function validateFenceConfig(raw = {}) {
     || (typeof rawHoldback === 'string' && rawHoldback.trim() === '')
   ) ? Number.NaN : Number(rawHoldback);
   const holdbackChars = Number.isFinite(holdbackNum)
-    ? Math.max(0, Math.min(2048, Math.trunc(holdbackNum)))
+    ? Math.max(32, Math.min(2048, Math.trunc(holdbackNum)))
     : DEFAULT_FENCE_CONFIG.streaming.holdbackChars;
 
   const forbiddenPatterns = normalizeStringList(raw.forbiddenPatterns, 'forbiddenPatterns', { maxItems: 64, maxLen: 256 });
@@ -1535,7 +1569,7 @@ export function validateFenceConfig(raw = {}) {
   const allowlistPatterns = normalizeStringList(raw.allowlistPatterns, 'allowlistPatterns', { maxItems: 64, maxLen: 256 });
   for (const p of allowlistPatterns) assertSafeRegexPattern(p, 'allowlistPatterns');
 
-  return Object.freeze({
+  const validated = Object.freeze({
     schemaVersion: FENCE_CONFIG_VERSION,
     enabled: raw.enabled !== false,
     builtinDetectors: Object.freeze({
@@ -1553,4 +1587,6 @@ export function validateFenceConfig(raw = {}) {
     maxPayloadChars,
     streaming: Object.freeze({ holdbackChars }),
   });
+  validatedFenceConfigs.add(validated);
+  return validated;
 }

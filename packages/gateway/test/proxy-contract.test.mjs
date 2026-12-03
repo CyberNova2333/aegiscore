@@ -99,6 +99,10 @@ test('multimodal proxy opt-in allowlists inline raster images and rejects remote
 
   // Remote URLs, SVG data URIs, bad detail, oversized payloads, maxImageParts, and extra fields stay blocked.
   const rejects = [
+    ...['png', 'jpeg', 'gif', 'webp'].map(type => ({ ...mmReq, messages: [{ role: 'user', content: [
+      { type: 'image_url', image_url: { url: `data:image/${type};base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>').toString('base64')}` } },
+    ] }] })),
+    { ...mmReq, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: pngUrl.replace('image/png', 'image/jpeg') } }] }] },
     { ...mmReq, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.invalid/a.png' } }] }] },
     { ...mmReq, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/svg+xml;base64,PHN2Zz4=' } }] }] },
     { ...mmReq, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: pngUrl, detail: 'extreme' } }] }] },

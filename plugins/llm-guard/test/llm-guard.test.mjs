@@ -279,7 +279,7 @@ test('llm-guard: plugin lifecycle avoids correlation retention on block/abort, d
     assert.equal(endOut.redacted, true);
     assert.equal(endOut.result.text, 'Full final text preserved', 'stream_end must not overwrite result with tail-only redactedPayload');
 
-    // 4. activeStreams caps at 256 by evicting oldest streams cleanly
+    // 4. activeStreams caps at 1024 by evicting oldest streams cleanly
     let evictedRemovals = 0;
     const makeTrackedSignal = () => {
       const ac = new AbortController();
@@ -292,7 +292,7 @@ test('llm-guard: plugin lifecycle avoids correlation retention on block/abort, d
         },
       };
     };
-    for (let i = 0; i < 270; i += 1) {
+    for (let i = 0; i < 1038; i += 1) {
       await afterStream({ ok: true }, {
         phase: 'stream_start',
         streamId: `cap-${i}`,
@@ -301,7 +301,7 @@ test('llm-guard: plugin lifecycle avoids correlation retention on block/abort, d
         signal: makeTrackedSignal(),
       });
     }
-    assert.equal(evictedRemovals, 14, 'Exceeding 256 activeStreams must evict oldest streams and detach their listeners');
+    assert.equal(evictedRemovals, 14, 'Exceeding 1024 activeStreams must evict oldest streams and detach their listeners');
   } finally {
     for (const dispose of disposers) await dispose();
   }

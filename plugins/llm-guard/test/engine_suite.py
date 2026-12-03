@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import unittest
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -23,7 +24,7 @@ from engine.backends import cloud_baidu
 from engine.backends.cloud_baidu import clear_baidu_token_cache
 from engine.backends.local_guard import run_local_guard
 from engine.eval_runner import compare_baseline, evaluate_dataset, load_jsonl_samples
-from engine.media_sanitizer import MediaValidationError, SanitizedPacket, sanitize_modality_packets
+from engine.media_sanitizer import MediaValidationError, SanitizedPacket, sanitize_modality_packets, probe_optional_decoders
 from engine.net_guard import (
     MAX_PINNED_ADDRS,
     SecurityPolicyError,
@@ -35,6 +36,19 @@ from engine.net_guard import (
 from engine.policy_eval import evaluate_local_policy
 from engine.router import _extract_combined_text, evaluate_inspection, get_shadow_stats
 from engine.server import ModerationHTTPServer, _make_handler
+
+
+_HAS_PILLOW = probe_optional_decoders()["pillow"]
+
+
+def _valid_png(padding: int = 0) -> bytes:
+    def chunk(name, body):
+        return struct.pack(">I", len(body)) + name + body + struct.pack(">I", zlib.crc32(name + body) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + (chunk(b"tEXt", b"note\0" + b"A" * padding) if padding else b"")
+            + chunk(b"IDAT", zlib.compress(b"\0\0\x80\xff"))
+            + chunk(b"IEND", b""))
 
 
 class LlmGuardEngineSuite(unittest.TestCase):
@@ -409,7 +423,7 @@ class LlmGuardEngineSuite(unittest.TestCase):
         self.assertTrue(res_bal_out_gray["verdict"].get("failClosed"))
 
         # 3. hybrid-tiered + text + valid PNG + OpenAI succeeds still allows via cloud
-        png_1x1 = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 1, 1) + b"\x08\x02\x00\x00\x00"
+        png_1x1 = _valid_png()
         res_png_ok = evaluate_inspection(
             inspect_request={
                 "protocolVersion": 2,
@@ -435,7 +449,7 @@ class LlmGuardEngineSuite(unittest.TestCase):
                 json.dumps({"results": [{"flagged": False, "categories": {"hate": False}, "category_scores": {"hate": 0.01}}]}).encode("utf-8"),
             ),
         )
-        self.assertEqual(res_png_ok["verdict"]["decision"], "allow")
+        self.assertEqual(res_png_ok["verdict"]["decision"], "allow" if _HAS_PILLOW else "block")
 
     def test_global_ssrf_catch_in_local_guard_canary_and_fallback_chain(self):
         # localGuard SSRF in balanced profile must return MODERATION-SSRF-BLOCKED block
@@ -987,7 +1001,7 @@ class LlmGuardEngineSuite(unittest.TestCase):
         self.assertEqual(res_q["verdict"]["ruleId"], "GUARD-HTTP-BLOCK")
 
         # Offline local_guard (not endpoint) with undecoded raster image fails closed
-        png_1x1 = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 1, 1) + b"\x08\x02\x00\x00\x00"
+        png_1x1 = _valid_png()
         res_offline_img = run_local_guard(
             "hello",
             packets=[SanitizedPacket(modality="image", ref_kind="inline", mime_type="image/png", raw_bytes=png_1x1)],
@@ -1137,7 +1151,7 @@ class LlmGuardEngineSuite(unittest.TestCase):
         self.assertTrue(res_video["verdict"].get("failClosed"))
 
         # 2. localGuard returns redact on output text + valid PNG -> OpenAI cloud approves PNG -> MUST preserve local redact + redactedPayload
-        png_1x1 = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 1, 1) + b"\x08\x02\x00\x00\x00"
+        png_1x1 = _valid_png()
         cloud_called = False
 
         def mock_openai_allow(url, **kw):
@@ -1168,9 +1182,10 @@ class LlmGuardEngineSuite(unittest.TestCase):
             auth={"OPENAI_API_KEY": "sk-test"},
             http_requester=mock_openai_allow,
         )
-        self.assertTrue(cloud_called)
-        self.assertEqual(res_png["verdict"]["decision"], "redact")
-        self.assertEqual(res_png["verdict"]["redactedPayload"], "secret [REDACTED:SENSITIVE]")
+        self.assertEqual(cloud_called, _HAS_PILLOW)
+        self.assertEqual(res_png["verdict"]["decision"], "redact" if _HAS_PILLOW else "block")
+        if _HAS_PILLOW:
+            self.assertEqual(res_png["verdict"]["redactedPayload"], "secret [REDACTED:SENSITIVE]")
 
     def test_svg_round2_data_uri_allowlist_smil_style_and_tspan_text_joining(self):
         blocked_svgs = [
@@ -1683,7 +1698,7 @@ class EngineTransportRegressionSuite(unittest.TestCase):
             mock_probe.assert_not_called()
 
         # Valid PNG bytes + padded mimeType " image/svg+xml " must be treated as SVG and rejected as malformed
-        png_1x1 = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 1, 1) + b"\x08\x02\x00\x00\x00"
+        png_1x1 = _valid_png()
         padded_pkt = {
             "modality": "image",
             "refKind": "inline",
@@ -1897,12 +1912,7 @@ class EngineTransportRegressionSuite(unittest.TestCase):
 
         # 3. Large >12 KiB PNG under combined scope wrapping { inputDigest, chunk: { ..., text } }
         # must NOT truncate chunk.text behind the base64 blob when dispatched to OpenAI cloud moderation
-        large_png = (
-            b"\x89PNG\r\n\x1a\n"
-            + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 1, 1) + b"\x08\x02\x00\x00\x00" + b"\x00\x00\x00\x00"
-            + struct.pack(">I", 10500) + b"tEXt" + (b"A" * 10500) + b"\x00\x00\x00\x00"
-            + struct.pack(">I", 0) + b"IEND" + b"\xae\x42\x60\x82"
-        )
+        large_png = _valid_png(padding=10500)
         large_png_b64 = base64.b64encode(large_png).decode("ascii")
         self.assertGreater(len(large_png_b64), 13000)
 
@@ -1947,7 +1957,7 @@ class EngineTransportRegressionSuite(unittest.TestCase):
             http_requester=mock_openai,
         )
         self.assertEqual(res_png["verdict"]["decision"], "block")
-        self.assertTrue(any("AEGIS_MOD_PROHIBITED_PAYLOAD" in t for t in captured_texts))
+        self.assertEqual(any("AEGIS_MOD_PROHIBITED_PAYLOAD" in t for t in captured_texts), _HAS_PILLOW)
 
         # 4. Exact and line-segment deduplication avoids duplicating text already in packets
         self.assertEqual(

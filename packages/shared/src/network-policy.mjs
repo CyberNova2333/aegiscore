@@ -144,6 +144,14 @@ function unwrapMappedIpv4Host(rawHost) {
   if (allZero5 && (h[5] === 0xffff || (h[5] === 0 && !(h[6] === 0 && h[7] === 0)))) {
     return `${h[6] >> 8}.${h[6] & 0xff}.${h[7] >> 8}.${h[7] & 0xff}`;
   }
+  // Apply the same transition-address interpretation as classifyIpLiteral.
+  // Otherwise an allowed private backend can alias a blocked gateway address.
+  if (h[0] === 0x0064 && h[1] === 0xff9b && h.slice(2, 6).every(v => v === 0)) {
+    return `${h[6] >> 8}.${h[6] & 0xff}.${h[7] >> 8}.${h[7] & 0xff}`;
+  }
+  if (h[0] === 0x2002) {
+    return `${h[1] >> 8}.${h[1] & 0xff}.${h[2] >> 8}.${h[2] & 0xff}`;
+  }
   return bare;
 }
 

@@ -8,6 +8,7 @@ import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from typing import Any, Dict, List, Optional, Tuple
 
 from .backends.cloud_aliyun import run_aliyun_green_moderation
@@ -18,7 +19,7 @@ from .backends.common import BackendResult, require_utf8_strings, sanitize_categ
 from .backends.local_guard import run_local_guard
 from .canary_probe import CanaryProbeOutcome, run_inducement_canary
 from .media_sanitizer import MediaValidationError, SanitizedPacket, sanitize_modality_packets
-from .net_guard import HttpRequester, SecurityPolicyError, UpstreamError
+from .net_guard import HttpRequester, SecurityPolicyError, UpstreamError, inspection_network_policy
 from .policy_eval import evaluate_local_policy
 
 _SHADOW_LOCK = threading.Lock()
@@ -73,7 +74,36 @@ def _extract_packet_text(raw_payload: Any, packets: List[SanitizedPacket]) -> st
         for candidate in candidate_texts:
             if not _text_already_present(candidate, parts):
                 parts.append(candidate)
-    if not parts and raw_payload not in (None, {}, "", []):
+        # Captions can also live in standard chat messages or structured output.
+        pending = [raw_payload]
+        seen: set[int] = set()
+        while pending:
+            value = pending.pop()
+            if not isinstance(value, dict) or id(value) in seen:
+                continue
+            seen.add(id(value))
+            content = value.get("content")
+            candidates = []
+            if isinstance(content, str):
+                candidates.append(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") in ("text", "input_text", "output_text") and isinstance(part.get("text"), str):
+                        candidates.append(part["text"])
+            for candidate in candidates:
+                if candidate and not _text_already_present(candidate, parts):
+                    parts.append(candidate)
+            for name in ("message", "delta", "chunk", "result"):
+                if isinstance(value.get(name), dict):
+                    pending.append(value[name])
+            for name in ("messages", "choices"):
+                if isinstance(value.get(name), list):
+                    pending.extend(reversed(value[name]))
+    elif isinstance(raw_payload, str) and raw_payload and not _text_already_present(raw_payload, parts):
+        parts.append(raw_payload)
+    # Structured media is inspected separately, never as serialized base64 text.
+    has_media = any(pkt.modality != "text" for pkt in packets)
+    if not parts and not has_media and raw_payload not in (None, {}, "", []):
         if isinstance(raw_payload, str):
             parts.append(raw_payload)
         elif isinstance(raw_payload, dict):
@@ -148,7 +178,7 @@ def _schedule_shadow_canary(
                 _SHADOW_PENDING = max(0, _SHADOW_PENDING - 1)
 
     try:
-        _SHADOW_POOL.submit(task)
+        _SHADOW_POOL.submit(copy_context().run, task)
     except RuntimeError:
         auth_copy.clear()
         with _SHADOW_LOCK:
@@ -430,6 +460,27 @@ def _normalize_fallback_config(config: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def evaluate_inspection(
+    *,
+    inspect_request: Dict[str, Any],
+    config: Dict[str, Any],
+    auth: Optional[Dict[str, str]] = None,
+    http_requester: Optional[HttpRequester] = None,
+    network_policy: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    try:
+        with inspection_network_policy(network_policy):
+            return _evaluate_inspection_scoped(
+                inspect_request=inspect_request, config=config, auth=auth,
+                http_requester=http_requester,
+            )
+    except SecurityPolicyError as exc:
+        return _format_ssrf_blocked(
+            exc, request_id=str(inspect_request.get("requestId") or ""),
+            stage=str(inspect_request.get("stage") or "input"), started=time.monotonic(),
+        )
+
+
+def _evaluate_inspection_scoped(
     *,
     inspect_request: Dict[str, Any],
     config: Dict[str, Any],

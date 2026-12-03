@@ -30,6 +30,21 @@ function estimateBase64Bytes(b64) {
   return Math.floor((b64.length * 3) / 4) - padding;
 }
 
+function matchesRasterMagic(mimeSubtype, bytes) {
+  switch (mimeSubtype.toLowerCase()) {
+    case 'png':
+      return bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    case 'jpeg':
+      return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    case 'gif':
+      return bytes.length >= 6 && ['GIF87a', 'GIF89a'].includes(bytes.toString('ascii', 0, 6));
+    case 'webp':
+      return bytes.length >= 12 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP';
+    default:
+      return false;
+  }
+}
+
 export function normalizeChatCompletionRequest(raw, options = {}) {
   const allowMultimodalInputs = options?.allowMultimodalInputs === true;
   const maxImageParts = Number.isInteger(options?.maxImageParts) && options.maxImageParts > 0
@@ -67,6 +82,11 @@ export function normalizeChatCompletionRequest(raw, options = {}) {
           if (!match) invalid('Only inline raster data:image/(png|jpeg|gif|webp);base64 URLs are allowed.');
           const decodedBytes = estimateBase64Bytes(match[2]);
           if (decodedBytes <= 0 || decodedBytes > maxDataUrlBytes) invalid('Inline image data URL size is invalid or exceeds limit.');
+          const imageBytes = Buffer.from(match[2], 'base64');
+          if (imageBytes.length !== decodedBytes || imageBytes.toString('base64') !== match[2]
+              || !matchesRasterMagic(match[1], imageBytes)) {
+            invalid('Inline image MIME type must match canonical base64 raster bytes.');
+          }
           if (part.image_url.detail !== undefined && !imageDetailValues.has(part.image_url.detail)) {
             invalid('Unsupported image_url detail value.');
           }

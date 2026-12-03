@@ -24,7 +24,8 @@ try:
 except ImportError:
     resource = None
 
-from .detector import evaluate_fence, validate_regex_patterns
+from .detector import validate_regex_patterns
+from .regex_sandbox import evaluate_fence_guarded
 
 MAX_BODY_BYTES = 4 * 1024 * 1024
 MAX_CONCURRENT_REQUESTS = 64
@@ -76,6 +77,7 @@ def _percentile(values: list[float], pct: float) -> float:
 
 class FenceHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
+    block_on_close = False
     allow_reuse_address = True
 
     def __init__(self, address, handler):
@@ -157,22 +159,44 @@ class FenceHTTPServer(ThreadingHTTPServer):
 
 
 def _extract_text(inspect_req: Dict[str, Any]) -> str:
-    packets = inspect_req.get("modalityPackets")
+    # Traverse only textual fields in the recognized request/message shapes.
+    # A media packet must never erase captions, and base64 is never prose.
     parts = []
-    if isinstance(packets, list):
-        for pkt in packets:
-            if isinstance(pkt, dict) and pkt.get("modality") == "text" and isinstance(pkt.get("inlineData"), str):
-                parts.append(pkt["inlineData"])
+    seen_text = set()
+    pending = [inspect_req]
+    has_media = False
+    saw_text_field = False
+    visited = 0
+    while pending:
+        value = pending.pop()
+        visited += 1
+        if visited > 4096:
+            raise ValueError("structured_text_budget")
+        if isinstance(value, str):
+            saw_text_field = True
+            if value and value not in seen_text:
+                parts.append(value)
+                seen_text.add(value)
+        elif isinstance(value, list):
+            pending.extend(reversed(value))
+        elif isinstance(value, dict):
+            modality = value.get("modality")
+            part_type = value.get("type")
+            if modality in ("image", "audio", "video", "document") or part_type in (
+                    "image", "image_url", "audio", "input_audio", "video", "video_url", "document", "file"):
+                has_media = True
+            if modality == "text" and isinstance(value.get("inlineData"), str):
+                pending.append(value["inlineData"])
+            for key in ("payload", "messages", "content", "choices", "message", "modalityPackets", "text"):
+                child = value.get(key)
+                if isinstance(child, (str, list, dict)):
+                    pending.append(child)
     if parts:
         return "\n".join(parts)
+    if has_media or saw_text_field:
+        return ""
     payload = inspect_req.get("payload")
-    if isinstance(payload, str):
-        return payload
-    if isinstance(payload, dict):
-        if isinstance(payload.get("text"), str):
-            return payload["text"]
-        return json.dumps(payload, ensure_ascii=False)
-    return ""
+    return json.dumps(payload, ensure_ascii=False) if isinstance(payload, dict) else ""
 
 
 def _make_handler():
@@ -207,8 +231,9 @@ def _make_handler():
                     "status": "ok",
                     "engine": "rule-fence",
                     "protocolVersion": 2,
-                    "metrics": self.server.get_metrics(),
                 }
+                if self._authorize():
+                    resp["metrics"] = self.server.get_metrics()
                 challenge = self.headers.get("X-Aegis-Challenge", "")
                 if challenge and SERVICE_TOKEN and len(challenge) <= 128:
                     resp["token_proof"] = hmac.new(
@@ -222,7 +247,7 @@ def _make_handler():
 
         def do_POST(self) -> None:
             self._last_status = 500
-            started = self.server.begin_post()
+            started = None
             had_error = False
             try:
                 route = self.path.split("?", 1)[0]
@@ -232,6 +257,7 @@ def _make_handler():
                 if not self._authorize():
                     self._send_json(401, {"error": "unauthorized"})
                     return
+                started = self.server.begin_post()
                 try:
                     content_len = int(self.headers.get("Content-Length", "0"))
                 except ValueError:
@@ -274,13 +300,14 @@ def _make_handler():
                 text = _extract_text(req_obj)
                 stage = str(req_obj.get("stage") or "input")
                 request_id = str(req_obj.get("requestId") or "")
-                result = evaluate_fence(text, stage=stage, config=cfg_obj, request_id=request_id)
+                result = evaluate_fence_guarded(text, stage=stage, config=cfg_obj, request_id=request_id)
                 self._send_json(200, result)
             except BaseException:
                 had_error = True
                 raise
             finally:
-                self.server.end_post(started, error=had_error or self._last_status >= 400)
+                if started is not None:
+                    self.server.end_post(started, error=had_error or self._last_status >= 400)
 
     return FenceHandler
 
@@ -290,6 +317,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="Loopback bind host")
     parser.add_argument("--port", type=int, default=0, help="Loopback bind port")
     args = parser.parse_args(argv)
+    if not 0 <= args.port <= 65535:
+        raise SystemExit("Port must be between 0 and 65535.")
     if not is_loopback_host(args.host):
         raise SystemExit("Refusing non-loopback bind host.")
     httpd = FenceHTTPServer((args.host, args.port), _make_handler())

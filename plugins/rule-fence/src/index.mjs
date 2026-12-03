@@ -4,13 +4,13 @@ import {
   CONTENT_INSPECT_V2_PROTOCOL_VERSION,
   OrderedStreamEvents,
   DEFAULT_FENCE_CONFIG,
-  FENCE_CONFIG_VERSION,
   applyOutputRedaction,
   buildContentInspectRequest,
   extractOpenAiModalityPackets,
   validateConsolePanelDecl,
   validateContentInspectVerdict,
   validateFenceConfig,
+  isValidatedFenceConfig,
 } from '@aegis-core/shared';
 import { contract } from './contract.mjs';
 import { createRuleFenceClient } from './service-manager.mjs';
@@ -24,7 +24,7 @@ const STREAM_HOLDBACK_CHARS = 160;
 const STREAM_OVERLAP_CHARS = 512;
 const STREAM_INSPECT_STEP_CHARS = 32;
 const STREAM_MAX_PENDING_BYTES = 256 * 1024;
-const MAX_ACTIVE_STREAMS = 256;
+const MAX_ACTIVE_STREAMS = 1024;
 
 function resolveHoldbackChars(config) {
   const raw = config?.streaming?.holdbackChars;
@@ -32,8 +32,6 @@ function resolveHoldbackChars(config) {
   const parsed = Number(raw);
   return Number.isFinite(parsed) ? Math.max(0, Math.min(2048, Math.trunc(parsed))) : STREAM_HOLDBACK_CHARS;
 }
-
-const textEncoder = new TextEncoder();
 
 function isHighSurrogate(code) {
   return code >= 0xd800 && code <= 0xdbff;
@@ -174,26 +172,15 @@ function consumeAllRedacted(state) {
   return hadRedacted;
 }
 
-function isValidatedFenceConfig(obj) {
-  return Boolean(
-    obj
-    && typeof obj === 'object'
-    && Object.isFrozen(obj)
-    && obj.schemaVersion === FENCE_CONFIG_VERSION
-    && typeof obj.enabled === 'boolean'
-    && obj.builtinDetectors
-    && typeof obj.builtinDetectors === 'object'
-    && Object.isFrozen(obj.builtinDetectors)
-    && Array.isArray(obj.blockedKeywords)
-    && Object.isFrozen(obj.blockedKeywords)
-    && Array.isArray(obj.forbiddenPatterns)
-    && Object.isFrozen(obj.forbiddenPatterns)
-    && Array.isArray(obj.redactPatterns)
-    && Object.isFrozen(obj.redactPatterns)
-    && Array.isArray(obj.allowlistPatterns)
-    && Object.isFrozen(obj.allowlistPatterns)
-    && Number.isInteger(obj.maxPayloadChars),
-  );
+function hasMediaPackets(value) {
+  return Array.isArray(value?.modalityPackets)
+    && value.modalityPackets.some(packet => packet && ['image', 'audio', 'video', 'document'].includes(packet.modality));
+}
+
+function hasMediaMessages(value) {
+  return Array.isArray(value?.messages)
+    && value.messages.some(message => Array.isArray(message?.content)
+      && message.content.some(part => part && ['image', 'image_url', 'input_audio', 'audio', 'video', 'video_url', 'file', 'document'].includes(part.type)));
 }
 
 function extractTextFromInput(input) {
@@ -225,7 +212,7 @@ function extractTextFromInput(input) {
       const extracted = extractOpenAiModalityPackets(payload.messages);
       if (extracted.text) push(extracted.text);
     }
-    if (parts.length === 0) {
+    if (parts.length === 0 && !hasMediaPackets(input) && !hasMediaPackets(payload) && !hasMediaMessages(payload)) {
       try { push(JSON.stringify(payload)); } catch {}
     }
   }
@@ -238,7 +225,9 @@ function extractExplicitText(value) {
   if (typeof value.text === 'string') return value.text;
   if (Array.isArray(value.choices)) {
     return value.choices
-      .map(c => (typeof c?.message?.content === 'string' ? c.message.content : ''))
+      .map(c => typeof c?.message?.content === 'string'
+        ? c.message.content
+        : extractExplicitText(c?.message))
       .filter(Boolean)
       .join('\n');
   }
@@ -301,6 +290,8 @@ function extractTextFromOutputAndPackets(output) {
     && !Array.isArray(response.choices)
     && !Array.isArray(response.content)
     && !Array.isArray(response.messages)
+    && !hasMediaPackets(output)
+    && !hasMediaPackets(response)
   ) {
     try {
       const serialized = JSON.stringify(response);
@@ -343,6 +334,7 @@ export async function apply(ctx, cfg = {}) {
   const streamSlot = ctx.get('content:stream@1');
   const panelSlot = ctx.get('console:panel@1');
 
+  const activeStreams = new Map();
   const client = cfg.client || createRuleFenceClient({
     baseUrl: cfg.engineBaseUrl || null,
     pythonPath: cfg.pythonPath,
@@ -353,6 +345,21 @@ export async function apply(ctx, cfg = {}) {
     maxWorkerRssBytes: cfg.maxWorkerRssBytes,
     rssCheckIntervalMs: cfg.rssCheckIntervalMs,
   });
+
+  ctx.effect(() => async () => {
+    for (const streamId of [...activeStreams.keys()]) {
+      cleanupStream(streamId);
+    }
+    if (typeof cfg.onRegisterRegexValidator === 'function') {
+      try { cfg.onRegisterRegexValidator(null); } catch {}
+    }
+    if (typeof cfg.onRegisterMetricsProvider === 'function') {
+      try { cfg.onRegisterMetricsProvider(null); } catch {}
+    }
+    if (!cfg.client && typeof client.close === 'function') {
+      await client.close();
+    }
+  }, 'rule-fence:close');
 
   if (typeof cfg.onRegisterRegexValidator === 'function') {
     cfg.onRegisterRegexValidator((patterns, opts) => client.validateRegexes(patterns, opts));
@@ -372,7 +379,6 @@ export async function apply(ctx, cfg = {}) {
   };
 
   const validatedInlineCache = new WeakMap();
-  const activeStreams = new Map();
 
   function createEmptyStreamState(signal, onAbort, { startedDisabled = false } = {}) {
     return {
@@ -514,8 +520,8 @@ export async function apply(ctx, cfg = {}) {
   }
 
   function streamLimit(config) {
-    return Math.max(4096, Math.min(STREAM_MAX_PENDING_BYTES,
-      Number.isInteger(config.maxPayloadChars) ? config.maxPayloadChars : STREAM_MAX_PENDING_BYTES));
+    const payloadLimit = Number.isInteger(config.maxPayloadChars) ? config.maxPayloadChars : STREAM_MAX_PENDING_BYTES;
+    return Math.min(STREAM_MAX_PENDING_BYTES, Math.max(1024, payloadLimit) - STREAM_OVERLAP_CHARS);
   }
 
   function failStream(meta, ruleId, reason) {
@@ -596,7 +602,7 @@ export async function apply(ctx, cfg = {}) {
         };
       }
       const nextPending = safeRedacted.slice(safeOverlap.length) + deferredTail;
-      if (textEncoder.encode(nextPending).byteLength + state.events.bytes > streamLimit(config)) {
+      if (Buffer.byteLength(nextPending, 'utf8') + state.events.bytes > streamLimit(config)) {
         return failStream(meta, 'FENCE-STREAM-MAX-PENDING', 'Stream holdback buffer exceeded its configured limit.');
       }
       state.events.remap(state.pendingText, nextPending);
@@ -807,7 +813,7 @@ export async function apply(ctx, cfg = {}) {
           }
         }
 
-        if (textEncoder.encode(state.pendingText).byteLength + state.events.bytes > streamLimit(config)) {
+        if (Buffer.byteLength(state.pendingText, 'utf8') + state.events.bytes > streamLimit(config)) {
           return failStream(meta, 'FENCE-STREAM-MAX-PENDING', 'Stream holdback buffer exceeded its configured limit.');
         }
         let flushVerdict = null;
@@ -975,7 +981,7 @@ export async function apply(ctx, cfg = {}) {
           }
         }
         try {
-          state.events.enqueue(mediaEvent, state.pendingText.length, maxPendingBytes, textEncoder.encode(state.pendingText).byteLength);
+          state.events.enqueue(mediaEvent, state.pendingText.length, maxPendingBytes, Buffer.byteLength(state.pendingText, 'utf8'));
         } catch {
           return failStream(meta, 'FENCE-STREAM-MAX-PENDING', 'Stream holdback buffer exceeded its configured limit.');
         }
@@ -1011,7 +1017,7 @@ export async function apply(ctx, cfg = {}) {
 
       const prevLen = state.pendingText.length;
       const nextPending = state.pendingText + chunkText;
-      const pendingBytes = textEncoder.encode(nextPending).byteLength;
+      const pendingBytes = Buffer.byteLength(nextPending, 'utf8');
       if (pendingBytes + state.events.bytes > maxPendingBytes) {
         cleanupStream(streamId);
         const verdict = validateContentInspectVerdict({
@@ -1069,7 +1075,8 @@ export async function apply(ctx, cfg = {}) {
         };
       }
 
-      const desiredCut = state.pendingText.length - holdbackChars;
+      const maxRelease = state.pendingText.length - (isHighSurrogate(state.pendingText.charCodeAt(state.pendingText.length - 1)) ? 1 : 0);
+      const desiredCut = Math.min(maxRelease, state.pendingText.length - holdbackChars);
       const cut = safeUtf16Boundary(state.pendingText, desiredCut);
       if (cut <= 0) {
         return {
@@ -1151,18 +1158,5 @@ export async function apply(ctx, cfg = {}) {
     }));
   }
 
-  ctx.effect(() => async () => {
-    for (const streamId of [...activeStreams.keys()]) {
-      cleanupStream(streamId);
-    }
-    if (typeof cfg.onRegisterRegexValidator === 'function') {
-      try { cfg.onRegisterRegexValidator(null); } catch {}
-    }
-    if (typeof cfg.onRegisterMetricsProvider === 'function') {
-      try { cfg.onRegisterMetricsProvider(null); } catch {}
-    }
-    if (!cfg.client && typeof client.close === 'function') {
-      await client.close();
-    }
-  }, 'rule-fence:close');
+
 }

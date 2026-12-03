@@ -11,6 +11,8 @@ import ssl
 import time
 import threading
 import urllib.parse
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -45,6 +47,7 @@ class PinnedTarget:
 MAX_PINNED_ADDRS = 8
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _HEADER_INJECT_RE = re.compile(r"[\r\n\x00]")
+_BLOCKED_ORIGINS: ContextVar[tuple] = ContextVar("aegis_blocked_origins", default=())
 
 _IPV6_UNSPECIFIED = ipaddress.IPv6Address("::")
 _IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
@@ -139,6 +142,62 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+def _comparable_host(host: str) -> str:
+    cleaned = host.lower().strip("[]").rstrip(".")
+    try:
+        address = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return cleaned
+    if isinstance(address, ipaddress.IPv6Address):
+        address = _unwrap_mapped_ipv4(address) or address
+    return str(address)
+
+
+def _normalize_blocked_origins(origins: Any) -> tuple:
+    if not isinstance(origins, (list, tuple)) or len(origins) > 1024:
+        raise SecurityPolicyError("Invalid blockedOrigins exclusion list.")
+    normalized = []
+    for origin in origins:
+        if not isinstance(origin, str) or not origin.strip() or len(origin) > 2048 or _CONTROL_CHAR_RE.search(origin):
+            raise SecurityPolicyError("Invalid blocked origin.")
+        try:
+            parsed = urllib.parse.urlsplit(origin.strip())
+            host = parsed.hostname
+            if parsed.scheme not in ("http", "https") or not host or "%" in host or parsed.username or parsed.password:
+                raise ValueError("invalid origin")
+            port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+            if not 1 <= port <= 65535:
+                raise ValueError("invalid port")
+        except ValueError as exc:
+            raise SecurityPolicyError("Invalid blocked origin.") from exc
+        normalized.append((parsed.scheme, _comparable_host(host), port))
+    return tuple(normalized)
+
+
+@contextmanager
+def inspection_network_policy(policy: Any = None):
+    if policy is None:
+        policy = {}
+    if not isinstance(policy, dict):
+        raise SecurityPolicyError("Invalid inspection network policy.")
+    origins = _normalize_blocked_origins(policy.get("blockedOrigins", []))
+    token = _BLOCKED_ORIGINS.set(origins)
+    try:
+        yield
+    finally:
+        _BLOCKED_ORIGINS.reset(token)
+
+
+def _reject_blocked_target(scheme: str, host: str, port: int, origins: tuple) -> None:
+    target_host = _comparable_host(host)
+    target_loopback = is_loopback_host(target_host)
+    for blocked_scheme, blocked_host, blocked_port in origins:
+        if blocked_scheme != scheme or blocked_port != port:
+            continue
+        if target_host == blocked_host or (target_loopback and (is_loopback_host(blocked_host) or blocked_host in ("0.0.0.0", "::"))):
+            raise SecurityPolicyError("Endpoint resolves to a blocked gateway or console origin.")
+
+
 def _sanitize_outbound_headers(headers: Optional[Dict[str, str]]) -> Dict[str, str]:
     cleaned: Dict[str, str] = {}
     for raw_k, raw_v in (headers or {}).items():
@@ -163,6 +222,7 @@ def resolve_pinned_target(
     allow_private_network: bool = False,
     resolve_dns: bool = True,
     dns_resolver: Optional[Callable[..., Any]] = None,
+    blocked_origins: Optional[List[str]] = None,
 ) -> PinnedTarget:
     _ensure_encodable(raw_url, "utf-8", "URL")
     if not isinstance(raw_url, str) or not raw_url.strip():
@@ -195,6 +255,8 @@ def resolve_pinned_target(
     host = raw_host.rstrip(".")
     if not host:
         raise SecurityPolicyError("Endpoint URL requires a valid hostname.")
+    exclusions = _BLOCKED_ORIGINS.get() if blocked_origins is None else _normalize_blocked_origins(blocked_origins)
+    _reject_blocked_target(scheme, host, port, exclusions)
 
     base_host = f"[{host}]" if ":" in host else host
     host_header = f"{base_host}:{explicit_port}" if explicit_port is not None else base_host
@@ -250,6 +312,7 @@ def resolve_pinned_target(
                     resolved_ip = ipaddress.ip_address(sockaddr[0].split("%")[0])
                 except ValueError as exc:
                     raise SecurityPolicyError(f"Unparseable resolved IP for {host}.") from exc
+                _reject_blocked_target(scheme, str(resolved_ip), port, exclusions)
                 if _is_always_blocked_ip(resolved_ip):
                     raise SecurityPolicyError(f"Blocked resolved metadata/link-local IP for {host}: {resolved_ip}")
                 if _is_loopback_ip(resolved_ip) and not (allow_loopback_http or allow_private_network):

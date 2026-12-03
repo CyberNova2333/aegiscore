@@ -9,6 +9,7 @@ import {
   ALERT_SECRET_UNIT_ID,
   DEFAULT_ALERT_CONFIG,
   PLUGIN_SECRETS_ADMIN_SERVICE,
+  parseIpv6Hextets,
   validateAlertConfig,
   validateFenceConfig,
   validateModerationConfig,
@@ -35,17 +36,29 @@ import { appendSanitizedAuditLog, readRecentAuditLogsSync } from './host-safety.
 
 const MAX_RPM_FILE_BYTES = 2 * 1024 * 1024;
 
-function expandBoundOrigin(rawUrl) {
+export function collectWorkerMetrics(providers) {
+  return Object.fromEntries([...providers.entries()].map(([name, provider]) => {
+    try { return [name, provider()]; }
+    catch { return [name, { available: false, running: false }]; }
+  }));
+}
+
+export function expandBoundOrigin(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return [];
   let parsed;
   try {
-    parsed = new URL(rawUrl.trim());
+    // URL does not accept IPv6 scope identifiers, including encoded %25zone.
+    // Scope selects the interface; it does not change the origin's IP identity.
+    parsed = new URL(rawUrl.trim().replace(/(\[[^\]]*?)%[^\]]*(\])/g, '$1$2'));
   } catch {
     return [];
   }
   const origins = new Set([parsed.origin]);
   const bareHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  const isWildcard = bareHost === '0.0.0.0' || bareHost === '::' || bareHost === '0:0:0:0:0:0:0:0';
+  const h = parseIpv6Hextets(bareHost);
+  const isWildcard = bareHost === '0.0.0.0' || Boolean(h
+    && h.slice(0, 5).every(v => v === 0)
+    && (h[5] === 0 || h[5] === 0xffff) && h[6] === 0 && h[7] === 0);
   if (!isWildcard) return [...origins];
 
   const proto = parsed.protocol.toLowerCase();
@@ -356,7 +369,7 @@ export async function startAegisDaemon({
         }),
         getInjectionAlerts: () => injectionAlerts.list(),
         getAlertDeliveries: () => injectionAlerts.listDeliveries({ limit: 30 }),
-        getWorkerMetrics: () => Object.fromEntries([...workerMetricsProviders.entries()].map(([k, fn]) => [k, fn()])),
+        getWorkerMetrics: () => collectWorkerMetrics(workerMetricsProviders),
         onModerationAlert: event => recordAlertHitSafe(event),
         record,
       },
@@ -430,6 +443,7 @@ export async function startAegisDaemon({
             else workerMetricsProviders.delete('llm-guard');
           },
           ...(llmGuard && typeof llmGuard === 'object' ? llmGuard : {}),
+          getBlockedOrigins: getEffectiveBlockedOrigins,
         },
         trust: { signed: true, trustLevel: 'official', autoApproveTrusted: true },
       });

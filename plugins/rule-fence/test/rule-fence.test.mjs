@@ -668,7 +668,7 @@ test('rule-fence: non-text stream chunks with text, output modalityPackets, and 
     assert.equal(replayAfterEnd.blocked, true);
     assert.equal(replayAfterEnd.rule, 'FENCE-STREAM-STATE');
 
-    // LRU eviction (>256 concurrent streams) must fail closed rather than losing overlapTail
+    // LRU eviction (>1024 concurrent streams) must fail closed rather than losing overlapTail
     const victimId = 's-lru-victim';
     await env.streamSlot.run(
       { phase: 'stream_start', streamId: victimId, requestId: victimId, route: '/v1/chat/completions' },
@@ -678,7 +678,7 @@ test('rule-fence: non-text stream chunks with text, output modalityPackets, and 
       { phase: 'stream_chunk', streamId: victimId, requestId: victimId, seq: 0, route: '/v1/chat/completions' },
       () => ({ type: 'text', text: 'x'.repeat(170) + 'TOPSECRET_' }),
     );
-    for (let i = 0; i < 256; i += 1) {
+    for (let i = 0; i < 1024; i += 1) {
       const filler = `s-lru-filler-${i}`;
       await env.streamSlot.run(
         { phase: 'stream_start', streamId: filler, requestId: filler, route: '/v1/chat/completions' },
@@ -769,5 +769,214 @@ test('rule-fence: worker /api/status exposes metrics and RSS watchdog recycles i
     assert.equal(client.getMetrics().running, true);
   } finally {
     await client.close();
+  }
+});
+
+test('rule-fence: pure media stays out of text fallback and structured output text is inspected', async () => {
+  const env = makeTestContext();
+  const seen = [];
+  await applyRuleFence(env.ctx, {
+    inspectTransport: async ({ request }) => {
+      seen.push(request);
+      return { protocolVersion: 2, decision: request.payload.text.includes('DO_NOT_RELEASE') ? 'block' : 'allow', categories: [] };
+    },
+  });
+  try {
+    const image = 'data:image/png;base64,' + 'A'.repeat(320000);
+    const result = await env.inspectSlot.run({
+      requestId: 'pure-media', skipOutput: true,
+      payload: { messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: image } }] }] },
+    }, input => input);
+    assert.equal(result.blocked, undefined);
+    assert.equal(seen.at(-1).payload.text, '');
+    await env.inspectSlot.run({ requestId: 'plain-json', skipOutput: true, payload: { note: 'ordinary content' } }, input => input);
+    assert.match(seen.at(-1).payload.text, /ordinary content/);
+    const output = await env.inspectSlot.run({ requestId: 'content-array', skipInput: true }, () => ({
+      response: { choices: [{ message: { content: [{ type: 'text', text: 'DO_NOT_RELEASE' }] } }] },
+    }));
+    assert.equal(output.blocked, true);
+    assert.equal(seen.at(-1).payload.text, 'DO_NOT_RELEASE');
+  } finally {
+    await env.dispose();
+  }
+});
+
+test('rule-fence: frozen foreign config cannot bypass validation and mount cleanup is registered before callbacks', async () => {
+  const env = makeTestContext();
+  const legit = validateFenceConfig({});
+  const forged = Object.freeze({ ...legit, forbiddenPatterns: Object.freeze(['(a+)+']) });
+  let called = false;
+  await applyRuleFence(env.ctx, {
+    readStoredConfig: () => forged,
+    inspectTransport: async () => { called = true; return { protocolVersion: 2, decision: 'allow', categories: [] }; },
+  });
+  try {
+    const result = await env.inspectSlot.run({ text: 'hello', skipOutput: true }, input => input);
+    assert.equal(result.blocked, true);
+    assert.equal(called, false);
+  } finally {
+    await env.dispose();
+  }
+  const failed = makeTestContext();
+  let unregistered = false;
+  await assert.rejects(() => applyRuleFence(failed.ctx, {
+    onRegisterRegexValidator(value) {
+      if (value === null) unregistered = true;
+      else throw new Error('mount callback failed');
+    },
+  }), /mount callback failed/);
+  await failed.dispose();
+  assert.equal(unregistered, true);
+});
+
+test('rule-fence: status telemetry is authenticated and stays responsive during isolated slow regex', async () => {
+  const client = createRuleFenceClient({ rssCheckIntervalMs: 0 });
+  try {
+    const url = await client.ensureRunning();
+    assert.ok(client.getMetrics().lastWorkerRssBytes > 0, 'readiness initializes RSS');
+    const publicStatus = await (await fetch(`${url}/api/status`, { headers: { 'X-Aegis-Challenge': 'test' } })).json();
+    assert.equal(publicStatus.status, 'ok');
+    assert.equal(publicStatus.metrics, undefined);
+    assert.equal(typeof publicStatus.token_proof, 'string');
+    const before = (await client.getHealth()).metrics.requestsTotal;
+    for (const route of ['/wrong-route', '/api/inspect']) {
+      await fetch(`${url}${route}`, { method: 'POST', body: '{}' });
+    }
+    assert.equal((await client.getHealth()).metrics.requestsTotal, before);
+
+    // This accepted single-character quantifier still makes re.search quadratic.
+    // Isolation, rather than another static heuristic, protects worker liveness.
+    const slow = client.inspect({ protocolVersion: 2, stage: 'input', payload: { text: 'a'.repeat(180000) } },
+      { forbiddenPatterns: ['a+x$'], maxPayloadChars: 262144, builtinDetectors: { secrets: false, pii: false, promptInjection: false, destructiveCommands: false } });
+    let active = false;
+    for (let i = 0; i < 30; i += 1) {
+      const health = await client.getHealth();
+      if (health.metrics.inFlight > 0) { active = true; break; }
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(active, true);
+    const t = performance.now();
+    const responsive = await fetch(`${url}/api/status`, { signal: AbortSignal.timeout(1200) });
+    assert.equal(responsive.status, 200);
+    assert.ok(performance.now() - t < 1200);
+    const verdict = (await slow).verdict;
+    assert.equal(verdict.decision, 'block');
+    assert.equal(verdict.ruleId, 'FENCE-REGEX-SANDBOX');
+    assert.equal(verdict.failClosed, true);
+    const recovery = await client.inspect({ protocolVersion: 2, stage: 'input', payload: { text: 'safe' } }, {});
+    assert.equal(recovery.verdict.decision, 'allow');
+  } finally {
+    await client.close();
+    assert.equal(client.getMetrics().lastWorkerRssBytes, 0);
+    assert.equal(client.getMetrics().pid, null);
+  }
+});
+
+test('rule-fence: worker options reject coercions and regex auth errors stay unavailable', async () => {
+  for (const raw of [false, true, '', '   ', -1, NaN, Infinity, 0.1]) {
+    assert.throws(() => createRuleFenceClient({ maxWorkerRssBytes: raw }), /RSS limit/);
+  }
+  for (const port of [-1, 65536, 1.1, '80', false]) {
+    assert.throws(() => createRuleFenceClient({ port }), /port/);
+  }
+  const previous = process.env.AEGIS_WORKER_MAX_RSS_MB;
+  try {
+    process.env.AEGIS_WORKER_MAX_RSS_MB = '0.00000001';
+    assert.throws(() => createRuleFenceClient(), /RSS limit/);
+  } finally {
+    if (previous === undefined) delete process.env.AEGIS_WORKER_MAX_RSS_MB;
+    else process.env.AEGIS_WORKER_MAX_RSS_MB = previous;
+  }
+  const { createServer } = await import('node:http');
+  const server = createServer((req, res) => {
+    res.writeHead(req.url === '/api/status' ? 200 : 401, { 'Content-Type': 'application/json' });
+    res.end(req.url === '/api/status' ? '{"status":"ok","metrics":{"rssBytes":42,"pid":123}}' : '{"error":"unauthorized"}');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const client = createRuleFenceClient({ baseUrl: `http://127.0.0.1:${server.address().port}`, spawnService: false, serviceToken: 'bad' });
+  try {
+    await client.getHealth();
+    assert.equal(client.getMetrics().externallyManaged, true);
+    assert.equal(client.getMetrics().running, true);
+    assert.equal(client.getMetrics().lastWorkerRssBytes, 42);
+    await assert.rejects(() => client.validateRegexes(['safe']), error => error.status === 503);
+  } finally {
+    await client.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('rule-fence: normal service launch forwards only normalized RE2 switch', async () => {
+  if (process.platform === 'win32') return;
+  const { mkdtemp, writeFile, readFile, chmod, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'aegis-fence-env-'));
+  const wrapper = join(dir, 'python-wrapper');
+  const flagFile = join(dir, 'flag');
+  await writeFile(wrapper, `#!/usr/bin/env python3\nimport os,sys\nopen(${JSON.stringify(flagFile)},'w').write(os.environ.get('AEGIS_FENCE_USE_RE2','missing'))\nos.execv(sys.executable,[sys.executable,*sys.argv[1:]])\n`);
+  await chmod(wrapper, 0o700);
+  const previous = process.env.AEGIS_FENCE_USE_RE2;
+  try {
+    for (const [raw, expected] of [['1', '1'], [' TrUe ', '1'], ['off', '0']]) {
+      process.env.AEGIS_FENCE_USE_RE2 = raw;
+      const client = createRuleFenceClient({ pythonPath: wrapper, rssCheckIntervalMs: 0 });
+      try { await client.ensureRunning(); assert.equal(await readFile(flagFile, 'utf8'), expected); }
+      finally { await client.close(); }
+    }
+  } finally {
+    if (previous === undefined) delete process.env.AEGIS_FENCE_USE_RE2;
+    else process.env.AEGIS_FENCE_USE_RE2 = previous;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('rule-fence: external worker health requires authenticated evidence and clears stale telemetry', async () => {
+  const { createServer } = await import('node:http');
+  let statusMode = 'metrics';
+  let inspectStatus = 200;
+  const server = createServer((req, res) => {
+    const authorized = req.headers['x-aegis-service-token'] === 'external-test-token';
+    if (req.url === '/api/status') {
+      res.writeHead(statusMode === 'error' ? 503 : 200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(statusMode === 'metrics' && authorized
+        ? { status: 'ok', metrics: { rssBytes: 42, pid: 123 } }
+        : { status: 'ok' }));
+      return;
+    }
+    res.writeHead(authorized ? inspectStatus : 401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ verdict: { protocolVersion: 2, decision: 'allow', categories: [] } }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const client = createRuleFenceClient({ baseUrl: `http://127.0.0.1:${server.address().port}`, spawnService: false, serviceToken: 'external-test-token' });
+  const inspect = () => client.inspect({ protocolVersion: 2, stage: 'input', payload: { text: 'safe' } }, {});
+  const cleared = () => {
+    assert.equal(client.getMetrics().running, false);
+    assert.equal(client.getMetrics().lastWorkerRssBytes, 0);
+    assert.equal(client.getMetrics().pid, null);
+  };
+  try {
+    cleared();
+    assert.equal((await inspect()).verdict.decision, 'allow');
+    assert.equal(client.getMetrics().running, true, 'successful authenticated business traffic proves liveness');
+    await client.getHealth();
+    assert.equal(client.getMetrics().lastWorkerRssBytes, 42);
+    assert.equal(client.getMetrics().pid, 123);
+    statusMode = 'error';
+    assert.equal(await client.getHealth(), null);
+    cleared();
+    statusMode = 'metrics';
+    await client.getHealth();
+    statusMode = 'public';
+    assert.equal(await client.getHealth(), null, 'public readiness cannot authenticate an external worker');
+    cleared();
+    statusMode = 'metrics';
+    await client.getHealth();
+    inspectStatus = 503;
+    assert.equal((await inspect()).verdict.failClosed, true);
+    cleared();
+  } finally {
+    await client.close();
+    await new Promise(resolve => server.close(resolve));
   }
 });

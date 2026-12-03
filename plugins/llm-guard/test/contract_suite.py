@@ -230,10 +230,7 @@ class DecoderProbeContractTests(unittest.TestCase):
         self.assertEqual(packets[0].extracted_text, text)
 
     def test_media_probe_state_is_refreshed_per_call(self):
-        raw = [{
-            "modality": "image", "refKind": "inline", "mimeType": "image/png",
-            "inlineData": base64.b64encode(_png()).decode("ascii"),
-        }] * 3
+        raw = [_svg_packet()] * 3
         with patch("engine.media_sanitizer.probe_optional_decoders", return_value=_NO_DECODERS) as probe:
             first = sanitize_modality_packets(raw, media_cfg={}, allow_remote_cloud=True)
             second = sanitize_modality_packets(raw, media_cfg={}, allow_remote_cloud=True)

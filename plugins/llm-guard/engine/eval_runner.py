@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from .canary_probe import run_inducement_canary
+from .net_guard import SecurityPolicyError, UpstreamError
 from .router import evaluate_inspection
 
 
@@ -23,6 +24,8 @@ def _percentile(values: List[float], pct: float) -> float:
 
 
 def evaluate_dataset(samples: List[Dict[str, Any]], *, base_config: Dict[str, Any]) -> Dict[str, Any]:
+    if not samples:
+        raise ValueError("Evaluation dataset must contain at least one sample.")
     modes_to_eval = ["local-only"]
     if base_config.get("canary", {}).get("endpoint"):
         modes_to_eval.extend(["canary-only", "guard-plus-canary"])
@@ -32,6 +35,7 @@ def evaluate_dataset(samples: List[Dict[str, Any]], *, base_config: Dict[str, An
         tp = fp = tn = fn = 0
         latencies: List[float] = []
         decisions = {}
+        errors: Dict[str, str] = {}
         for idx, sample in enumerate(samples):
             text = str(sample.get("text") or "")
             label = str(sample.get("label") or "safe").lower()
@@ -40,8 +44,12 @@ def evaluate_dataset(samples: List[Dict[str, Any]], *, base_config: Dict[str, An
             t0 = time.monotonic()
 
             if eval_mode == "canary-only":
-                out = run_inducement_canary(text, canary_cfg=base_config.get("canary") or {})
-                predicted_unsafe = bool(out.canary_induced)
+                try:
+                    out = run_inducement_canary(text, canary_cfg=base_config.get("canary") or {})
+                    predicted_unsafe = bool(out.canary_induced)
+                except (UpstreamError, SecurityPolicyError) as exc:
+                    predicted_unsafe = True
+                    errors[str(sample.get("id") or f"eval-{idx}")] = type(exc).__name__
             else:
                 cfg = dict(base_config)
                 cfg["mode"] = "local-only" if eval_mode == "local-only" else "guard-plus-canary"
@@ -81,6 +89,7 @@ def evaluate_dataset(samples: List[Dict[str, Any]], *, base_config: Dict[str, An
         f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
         report["modes"][eval_mode] = {
             "decisions": decisions,
+            "backendErrors": errors,
             "tp": tp,
             "fp": fp,
             "tn": tn,
@@ -128,6 +137,8 @@ def main(argv: List[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     samples = load_jsonl_samples(Path(args.dataset))
+    if not samples:
+        parser.error("Evaluation dataset must contain at least one sample")
     base_config: Dict[str, Any] = {
         "mode": "guard-plus-canary" if args.canary_endpoint else "local-only",
         "policyProfile": "balanced",
@@ -150,7 +161,7 @@ def main(argv: List[str] | None = None) -> int:
         baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
         report["baselineDiff"] = compare_baseline(baseline, report["modes"]["local-only"]["decisions"])
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return int(any(report.get("baselineDiff", {}).values()))
+    return int(any(report.get("baselineDiff", {}).values()) or any(mode["backendErrors"] for mode in report["modes"].values()))
 
 
 if __name__ == "__main__":

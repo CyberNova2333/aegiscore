@@ -15,19 +15,26 @@ const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_STDOUT_BUF_CHARS = 16 * 1024;
 const DEFAULT_MAX_WORKER_RSS_BYTES = 512 * 1024 * 1024;
 
+function parseRssLimit(raw, multiplier = 1) {
+  if (typeof raw === 'boolean' || (typeof raw !== 'number' && typeof raw !== 'string')
+    || (typeof raw === 'string' && raw.trim() === '')) {
+    throw new TypeError('Worker RSS limit must be a non-negative number.');
+  }
+  const amount = Number(raw);
+  const bytes = Math.trunc(amount * multiplier);
+  if (!Number.isFinite(amount) || amount < 0 || !Number.isSafeInteger(bytes) || (amount > 0 && bytes < 1)) {
+    throw new RangeError('Worker RSS limit must be zero or at least one byte.');
+  }
+  return bytes;
+}
+
 function resolveDefaultMaxWorkerRssBytes() {
   const raw = process.env.AEGIS_WORKER_MAX_RSS_MB;
-  if (raw !== undefined && String(raw).trim() !== '') {
-    const mb = Number(raw);
-    if (Number.isFinite(mb) && mb >= 0) return Math.trunc(mb * 1024 * 1024);
-  }
-  return DEFAULT_MAX_WORKER_RSS_BYTES;
+  return raw === undefined ? DEFAULT_MAX_WORKER_RSS_BYTES : parseRssLimit(raw, 1024 * 1024);
 }
 
 function normalizeMaxWorkerRssBytes(raw) {
-  if (raw === undefined || raw === null) return resolveDefaultMaxWorkerRssBytes();
-  const n = Number(raw);
-  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : resolveDefaultMaxWorkerRssBytes();
+  return raw === undefined || raw === null ? resolveDefaultMaxWorkerRssBytes() : parseRssLimit(raw);
 }
 
 function formatLoopbackHostForUrl(host) {
@@ -57,6 +64,9 @@ function sanitizedEnv() {
   const env = { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', PYTHONDONTWRITEBYTECODE: '1' };
   for (const key of ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'HOME', 'USERPROFILE', 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'WINDIR']) {
     if (typeof process.env[key] === 'string') env[key] = process.env[key];
+  }
+  if (process.env.AEGIS_FENCE_USE_RE2 !== undefined) {
+    env.AEGIS_FENCE_USE_RE2 = ['1', 'true', 'yes', 'on'].includes(process.env.AEGIS_FENCE_USE_RE2.trim().toLowerCase()) ? '1' : '0';
   }
   return env;
 }
@@ -144,11 +154,17 @@ function httpJsonRequest(baseUrl, pathname, { method = 'GET', body, timeoutMs = 
 
 function terminateChild(proc) {
   if (!proc || proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
-  return new Promise(resolve => {
-    const timer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} resolve(); }, 2000);
+  return new Promise((resolve, reject) => {
+    const onExit = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => {
+      try {
+        // SIGKILL is a request, not proof of exit. Keep waiting for the exit event.
+        if (!proc.kill('SIGKILL') && (proc.exitCode !== null || proc.signalCode !== null)) onExit();
+      } catch (error) { proc.removeListener('exit', onExit); reject(error); }
+    }, 2000);
     timer.unref?.();
-    proc.once('exit', () => { clearTimeout(timer); resolve(); });
-    try { proc.kill('SIGTERM'); } catch { clearTimeout(timer); resolve(); }
+    proc.once('exit', onExit);
+    try { proc.kill('SIGTERM'); } catch (error) { clearTimeout(timer); proc.removeListener('exit', onExit); reject(error); }
   });
 }
 
@@ -165,6 +181,7 @@ export function createRuleFenceClient({
   rssCheckIntervalMs = 30000,
 } = {}) {
   const safeHost = assertLoopbackHost(host);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Rule-fence port must be an integer from 0 to 65535.');
   const effectiveMaxRssBytes = normalizeMaxWorkerRssBytes(maxWorkerRssBytes);
   const effectiveCheckIntervalMs = Number.isFinite(Number(rssCheckIntervalMs)) && Number(rssCheckIntervalMs) > 0
     ? Math.max(50, Math.trunc(Number(rssCheckIntervalMs)))
@@ -180,6 +197,18 @@ export function createRuleFenceClient({
   let lastWorkerRssBytes = 0;
   let lastWorkerPid = null;
   let pendingRecycle = false;
+  let externalHealthy = false;
+
+  function clearExternalHealth() {
+    if (spawnService) return;
+    externalHealthy = false;
+    lastWorkerRssBytes = 0;
+    lastWorkerPid = null;
+  }
+
+  function recordExternalBusinessSuccess() {
+    if (!spawnService) externalHealthy = true;
+  }
 
   async function recycleIdleChild() {
     if (recycling) return recycling;
@@ -187,6 +216,8 @@ export function createRuleFenceClient({
     const proc = child;
     pendingRecycle = false;
     child = null;
+    lastWorkerRssBytes = 0;
+    lastWorkerPid = null;
     activeBaseUrl = null;
     if (spawnService) activeToken = null;
     recycleCount += 1;
@@ -203,7 +234,7 @@ export function createRuleFenceClient({
     if (typeof inspectTransport === 'function') return 'in-process://mock-fence';
     if (closed) throw new Error('Rule-fence client is closed.');
     if (signal?.aborted) throw new Error('Rule-fence request cancelled.');
-    if (recycling) await recycling.catch(() => {});
+    if (recycling) await waitWithSignal(recycling, signal);
     if (closed) throw new Error('Rule-fence client is closed.');
     if (signal?.aborted) throw new Error('Rule-fence request cancelled.');
     if (activeBaseUrl && !spawnService) return activeBaseUrl;
@@ -235,6 +266,8 @@ export function createRuleFenceClient({
           exited = true;
           if (child === proc) {
             child = null;
+            lastWorkerRssBytes = 0;
+            lastWorkerPid = null;
             pendingRecycle = false;
             if (spawnService) { activeBaseUrl = null; activeToken = null; }
           }
@@ -252,7 +285,7 @@ export function createRuleFenceClient({
             if (!readyPort && line.startsWith('AEGIS_FENCE_READY ')) {
               try {
                 const parsed = JSON.parse(line.slice('AEGIS_FENCE_READY '.length));
-                if (Number.isInteger(parsed?.port) && parsed.port > 0) {
+                if (Number.isInteger(parsed?.port) && parsed.port > 0 && parsed.port <= 65535 && (port === 0 || parsed.port === port)) {
                   readyPort = parsed.port;
                   stdoutBuf = '';
                 }
@@ -271,12 +304,16 @@ export function createRuleFenceClient({
               const expectedProof = crypto.createHmac('sha256', spawnToken).update(`status:${challenge}`, 'utf8').digest('hex');
               const probe = await httpJsonRequest(url, '/api/status', {
                 timeoutMs: 1000,
+                token: spawnToken,
                 extraHeaders: { 'X-Aegis-Challenge': challenge },
               });
               const actualProof = typeof probe.data?.token_proof === 'string' ? probe.data.token_proof : '';
               const ok = actualProof.length === expectedProof.length
                 && crypto.timingSafeEqual(Buffer.from(actualProof, 'utf8'), Buffer.from(expectedProof, 'utf8'));
+              if (closed || child !== proc || activeToken !== spawnToken || exited) break;
               if (probe.status === 200 && probe.data?.status === 'ok' && ok) {
+                lastWorkerRssBytes = Number(probe.data?.metrics?.rssBytes) || 0;
+                lastWorkerPid = Number(probe.data?.metrics?.pid) || proc.pid || null;
                 activeBaseUrl = url;
                 return url;
               }
@@ -324,8 +361,10 @@ export function createRuleFenceClient({
         stage,
         expectedProtocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
       });
+      recordExternalBusinessSuccess();
       return { verdict, telemetry: res.data.telemetry || { engineUsed: 'rule-fence', fallbackUsed: false } };
     } catch (error) {
+      clearExternalHealth();
       return {
         verdict: validateContentInspectVerdict({
           protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
@@ -380,17 +419,22 @@ export function createRuleFenceClient({
           token: activeToken,
         });
       } catch (err) {
+        clearExternalHealth();
         const unavailable = new Error(err?.message || 'Rule-fence engine unavailable.');
         unavailable.status = 503;
         unavailable.cause = err;
         throw unavailable;
       }
-      if (res.status === 200 && res.data?.ok === true) return { ok: true };
-      if (res.status >= 400 && res.status < 500) {
+      if (res.status === 200 && res.data?.ok === true) {
+        recordExternalBusinessSuccess();
+        return { ok: true };
+      }
+      if (res.status === 400) {
         const bad = new Error(res.data?.error || 'Invalid Python regular expression pattern.');
         bad.status = 400;
         throw bad;
       }
+      clearExternalHealth();
       const unavailable = new Error(res.data?.error || `Rule-fence validation failed with HTTP ${res.status}.`);
       unavailable.status = 503;
       throw unavailable;
@@ -405,10 +449,27 @@ export function createRuleFenceClient({
   async function getHealth({ signal } = {}) {
     if (typeof inspectTransport === 'function') return { status: 'ok', engine: 'rule-fence', mode: 'mock-transport' };
     if (!activeBaseUrl || closed) return null;
+    const healthUrl = activeBaseUrl;
+    const healthToken = activeToken;
+    const healthChild = child;
     try {
-      const res = await httpJsonRequest(activeBaseUrl, '/api/status', { timeoutMs: 1200, signal, token: activeToken });
-      return res.status === 200 ? res.data : null;
+      const res = await httpJsonRequest(healthUrl, '/api/status', { timeoutMs: 1200, signal, token: healthToken });
+      if (closed || activeBaseUrl !== healthUrl || activeToken !== healthToken || child !== healthChild) return null;
+      const metrics = res.data?.metrics;
+      // Minimal public readiness is not authenticated health evidence.
+      const healthy = res.status === 200 && res.data?.status === 'ok'
+        && metrics && Number.isInteger(metrics.pid) && metrics.pid > 0
+        && typeof metrics.rssBytes === 'number' && Number.isFinite(metrics.rssBytes) && metrics.rssBytes >= 0;
+      if (!healthy) {
+        clearExternalHealth();
+        return null;
+      }
+      externalHealthy = true;
+      lastWorkerRssBytes = metrics.rssBytes;
+      lastWorkerPid = metrics.pid;
+      return res.data;
     } catch {
+      if (activeBaseUrl === healthUrl && activeToken === healthToken && child === healthChild) clearExternalHealth();
       return null;
     }
   }
@@ -419,9 +480,10 @@ export function createRuleFenceClient({
     }
     const probeUrl = activeBaseUrl;
     const probeToken = activeToken;
+    const probeChild = child;
     try {
       const res = await httpJsonRequest(probeUrl, '/api/status', { timeoutMs: 1200, signal, token: probeToken });
-      if (res.status !== 200 || !res.data || closed || activeBaseUrl !== probeUrl) {
+      if (res.status !== 200 || !res.data || closed || activeBaseUrl !== probeUrl || child !== probeChild || activeToken !== probeToken) {
         return { checked: false, recycled: false, deferred: false, rssBytes: lastWorkerRssBytes };
       }
       const rssBytes = Number(res.data?.metrics?.rssBytes) || 0;
@@ -436,6 +498,7 @@ export function createRuleFenceClient({
         }
         return { checked: true, recycled: false, deferred: true, rssBytes };
       }
+      pendingRecycle = false;
       return { checked: true, recycled: false, deferred: false, rssBytes };
     } catch {
       return { checked: false, recycled: false, deferred: false, rssBytes: lastWorkerRssBytes };
@@ -444,7 +507,8 @@ export function createRuleFenceClient({
 
   function getMetrics() {
     return {
-      running: Boolean(child && child.exitCode === null && child.signalCode === null),
+      running: !closed && (spawnService ? Boolean(child && child.exitCode === null && child.signalCode === null) : externalHealthy),
+      externallyManaged: !spawnService,
       pid: child?.pid ?? lastWorkerPid,
       inFlight: inFlightCount,
       recycleCount,
@@ -465,11 +529,14 @@ export function createRuleFenceClient({
 
   async function close() {
     closed = true;
+    externalHealthy = false;
     if (watchdogTimer) clearInterval(watchdogTimer);
     if (starting) await starting.catch(() => {});
     if (recycling) await recycling.catch(() => {});
     const proc = child;
     child = null;
+    lastWorkerRssBytes = 0;
+    lastWorkerPid = null;
     activeBaseUrl = null;
     pendingRecycle = false;
     if (spawnService) activeToken = null;

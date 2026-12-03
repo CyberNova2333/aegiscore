@@ -187,10 +187,13 @@ def _make_handler():
                 resp: Dict[str, Any] = {
                     "status": "ok",
                     "protocolVersion": 2,
-                    "decoders": probe_optional_decoders(),
-                    "shadowTelemetry": get_shadow_stats(),
-                    "metrics": self.server.get_metrics(),
                 }
+                if self._authorize_post():
+                    resp.update({
+                        "decoders": probe_optional_decoders(),
+                        "shadowTelemetry": get_shadow_stats(),
+                        "metrics": self.server.get_metrics(),
+                    })
                 challenge = self.headers.get("X-Aegis-Challenge", "")
                 if challenge and SERVICE_TOKEN and len(challenge) <= 128:
                     resp["token_proof"] = hmac.new(
@@ -203,16 +206,16 @@ def _make_handler():
             self._send_json(404, {"error": "not_found"})
 
         def do_POST(self) -> None:
+            if self.path.split("?", 1)[0] != "/api/inspect":
+                self._send_json(404, {"error": "not_found"})
+                return
+            if not self._authorize_post():
+                self._send_json(401, {"error": "unauthorized"})
+                return
             self._last_status = 500
             started = self.server.begin_post()
             had_error = False
             try:
-                if self.path.split("?", 1)[0] != "/api/inspect":
-                    self._send_json(404, {"error": "not_found"})
-                    return
-                if not self._authorize_post():
-                    self._send_json(401, {"error": "unauthorized"})
-                    return
                 try:
                     content_len = int(self.headers.get("Content-Length", "0"))
                 except ValueError:
@@ -243,6 +246,7 @@ def _make_handler():
                         inspect_request=body["request"],
                         config=body["config"],
                         auth=body.get("auth") if isinstance(body.get("auth"), dict) else None,
+                        network_policy=body.get("networkPolicy"),
                     )
                 finally:
                     if isinstance(body.get("auth"), dict):

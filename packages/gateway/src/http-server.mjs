@@ -94,18 +94,17 @@ function renderPrometheusMetrics({ uptimeSec, inFlight, maxInFlightRequests, tel
     `aegis_moderation_latency_ms{quantile="0.5"} ${num(telemetry?.latencyMs?.p50)}`,
     `aegis_moderation_latency_ms{quantile="0.95"} ${num(telemetry?.latencyMs?.p95)}`,
     `aegis_moderation_latency_ms{quantile="0.99"} ${num(telemetry?.latencyMs?.p99)}`,
-    '# HELP aegis_worker_rss_bytes Last observed RSS memory usage of out-of-process workers in bytes.',
-    '# TYPE aegis_worker_rss_bytes gauge',
-    '# HELP aegis_worker_recycles_total Total idle RSS watchdog worker recycles.',
-    '# TYPE aegis_worker_recycles_total counter',
-    '# HELP aegis_worker_running Whether the out-of-process worker child process is running (1/0).',
-    '# TYPE aegis_worker_running gauge',
   ];
-  for (const [rawName, wm] of Object.entries(workers || {})) {
-    const label = String(rawName || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_');
-    lines.push(`aegis_worker_rss_bytes{worker="${label}"} ${num(wm?.lastWorkerRssBytes)}`);
-    lines.push(`aegis_worker_recycles_total{worker="${label}"} ${num(wm?.recycleCount)}`);
-    lines.push(`aegis_worker_running{worker="${label}"} ${wm?.running ? 1 : 0}`);
+  const workerRows = Object.entries(workers || {}).map(([rawName, wm]) => [
+    String(rawName || 'unknown').replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/"/g, '\\"'), wm,
+  ]);
+  for (const [metric, kind, help, value] of [
+    ['aegis_worker_rss_bytes', 'gauge', 'Last observed RSS memory usage of out-of-process workers in bytes.', wm => num(wm?.lastWorkerRssBytes)],
+    ['aegis_worker_recycles_total', 'counter', 'Total idle RSS watchdog worker recycles.', wm => num(wm?.recycleCount)],
+    ['aegis_worker_running', 'gauge', 'Whether the out-of-process worker child process is running (1/0).', wm => wm?.running ? 1 : 0],
+  ]) {
+    lines.push(`# HELP ${metric} ${help}`, `# TYPE ${metric} ${kind}`);
+    for (const [label, wm] of workerRows) lines.push(`${metric}{worker="${label}"} ${value(wm)}`);
   }
   return `${lines.join('\n')}\n`;
 }
@@ -492,7 +491,10 @@ export async function createAegisHttpServer({
 
       if (req.method === 'GET' && pathname === '/v1/metrics') {
         const telemetry = dispatch.getTelemetry();
-        const workers = getWorkerMetrics() || {};
+        let workers = {};
+        let workerMetricsAvailable = true;
+        try { workers = getWorkerMetrics() || {}; }
+        catch { workerMetricsAvailable = false; }
         const uptimeSec = Math.round(((Date.now() - startedAt) / 1000) * 1000) / 1000;
         if (reqUrl.searchParams.get('format') === 'prometheus') {
           return sendText(
@@ -510,6 +512,7 @@ export async function createAegisHttpServer({
           maxInFlightRequests,
           telemetry,
           workers,
+          workerMetricsAvailable,
         });
       }
 
@@ -902,12 +905,13 @@ export async function createAegisHttpServer({
     });
   });
 
-  const formattedHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  const actualHost = server.address().address.split('%')[0];
+  const formattedHost = actualHost.includes(':') ? `[${actualHost}]` : actualHost;
   const url = `http://${formattedHost}:${boundPort}`;
 
   return Object.freeze({
     server,
-    host,
+    host: actualHost,
     port: boundPort,
     url,
     close: () => new Promise(resolve => {

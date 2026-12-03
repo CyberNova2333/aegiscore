@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from typing import Any, Dict, List, Optional
 
-from .doc_sandbox import SandboxExtractionError, extract_pdf_text_sandboxed
+from .doc_sandbox import SandboxExtractionError, extract_pdf_text_sandboxed, is_pdf_document
 
 
 class MediaValidationError(ValueError):
@@ -35,6 +35,7 @@ class SanitizedPacket:
     raw_bytes: Optional[bytes] = None
     extracted_text: str = ""
     source_index: Optional[int] = None
+    image_pixels: int = 0
 
 
 _DECODER_PROBE_LOCK = threading.Lock()
@@ -120,6 +121,7 @@ _BINARY_DOC_MIMES = frozenset({
 _SVG_SCRIPT_PROTOCOLS = ("javascript:", "vbscript:")
 _SAFE_SVG_DATA_URI_RE = re.compile(r"data:image/(png|jpeg|gif|webp);base64,([a-z0-9+/=]+)", re.IGNORECASE)
 _MAX_SVG_EMBEDDED_IMAGES = 32
+_MAX_SANITIZED_PACKETS = 64
 _JPEG_SOF_MARKERS = frozenset({
     0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
     0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
@@ -150,6 +152,7 @@ def _check_svg_safe(
     max_image_pixels: int,
     caps: Dict[str, bool],
     source_index: Optional[int],
+    max_embedded_packets: int = _MAX_SVG_EMBEDDED_IMAGES,
 ) -> tuple[str, List[SanitizedPacket]]:
     if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
         raise MediaValidationError("SVG DOCTYPE/ENTITY declarations are forbidden.", rule_id="MODERATION-SVG-XXE")
@@ -197,7 +200,7 @@ def _check_svg_safe(
                         "SVG contains an unsupported embedded media reference.",
                         rule_id="MODERATION-SVG-ACTIVE",
                     )
-                if len(embedded_images) >= _MAX_SVG_EMBEDDED_IMAGES:
+                if len(embedded_images) >= min(_MAX_SVG_EMBEDDED_IMAGES, max_embedded_packets):
                     raise MediaValidationError(
                         "SVG embedded media exceeds the inspection budget.",
                         rule_id="MODERATION-MEDIA-SIZE-LIMIT",
@@ -249,17 +252,45 @@ def _inspect_svg_raster(
         raise MediaValidationError("Invalid SVG embedded image reference.", rule_id="MODERATION-IMAGE-MAGIC")
     media_type = match.group(1).lower()
     raw = _decode_inline_bytes(match.group(2), max_image_bytes)
-    width, height = _inspect_image_magic_and_dims(raw, max_image_pixels, caps, False)
+    mime_type = f"image/{media_type}"
+    width, height = _verify_raster(raw, mime_type, max_image_pixels, caps)
+    return SanitizedPacket(
+        modality="image",
+        ref_kind="inline",
+        mime_type=mime_type,
+        raw_bytes=raw,
+        source_index=source_index,
+        image_pixels=width * height,
+    ), width * height
+
+
+def _raster_mime(raw: bytes) -> Optional[str]:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _verify_raster(raw: bytes, mime_type: Optional[str], max_pixels: int, caps: Dict[str, bool]) -> tuple[int, int]:
+    detected_mime = _raster_mime(raw)
+    if detected_mime is None or (mime_type is not None and mime_type != detected_mime):
+        raise MediaValidationError("Image content does not match its declared format.", rule_id="MODERATION-IMAGE-MAGIC")
+    width, height = _inspect_image_magic_and_dims(raw, max_pixels, caps, False)
     try:
         from PIL import Image
 
-        expected_format = {"png": "PNG", "jpeg": "JPEG", "gif": "GIF", "webp": "WEBP"}[media_type]
+        expected_format = {"image/png": "PNG", "image/jpeg": "JPEG", "image/gif": "GIF", "image/webp": "WEBP"}[detected_mime]
         with Image.open(BytesIO(raw)) as image:
             if image.format != expected_format or image.size != (width, height):
-                raise MediaValidationError("Embedded image content does not match its declared format.", rule_id="MODERATION-IMAGE-MAGIC")
+                raise MediaValidationError("Image content does not match its declared format.", rule_id="MODERATION-IMAGE-MAGIC")
             if getattr(image, "n_frames", 1) != 1:
                 raise MediaValidationError(
-                    "Animated SVG embedded images require frame inspection support.",
+                    "Animated images require frame inspection support.",
                     rule_id="MODALITY-DEPENDENCY-MISSING",
                 )
             image.verify()
@@ -268,16 +299,11 @@ def _inspect_svg_raster(
     except MediaValidationError:
         raise
     except ImportError as exc:
-        raise MediaValidationError("Embedded image decoder is unavailable.", rule_id="MODALITY-DEPENDENCY-MISSING") from exc
+        raise MediaValidationError("Image decoder is unavailable.", rule_id="MODALITY-DEPENDENCY-MISSING") from exc
     except Exception as exc:
-        raise MediaValidationError("Embedded image could not be decoded and verified.", rule_id="MODERATION-IMAGE-HEADER") from exc
-    return SanitizedPacket(
-        modality="image",
-        ref_kind="inline",
-        mime_type=f"image/{media_type}",
-        raw_bytes=raw,
-        source_index=source_index,
-    ), width * height
+        raise MediaValidationError("Image could not be decoded and verified.", rule_id="MODERATION-IMAGE-HEADER") from exc
+    return width, height
+
 
 def _extract_jpeg_dims(raw: bytes) -> tuple[int, int]:
     pos = 2
@@ -366,7 +392,7 @@ def _inspect_image_magic_and_dims(raw: bytes, max_pixels: int, caps: Dict[str, b
 
     if not caps["pillow"] and not allow_remote_cloud:
         raise MediaValidationError(
-            "Local image decoder (Pillow) is not installed; local image moderation fails closed (pure text/cloud remains unaffected).",
+            "Image decoder (Pillow) is not installed; raster images fail closed before any local or cloud inspection.",
             rule_id="MODALITY-DEPENDENCY-MISSING",
             fail_closed=True,
         )
@@ -379,7 +405,7 @@ def _sandbox_pdf_extract_enabled() -> bool:
 
 def _extract_document_text(raw: bytes, mime_type: Optional[str], max_doc_bytes: int) -> str:
     mime_lower = (mime_type or "").strip().lower()
-    if (raw.startswith(b"%PDF-") or mime_lower == "application/pdf") and _sandbox_pdf_extract_enabled():
+    if (is_pdf_document(raw) or mime_lower == "application/pdf") and _sandbox_pdf_extract_enabled():
         if len(raw) > max_doc_bytes:
             raise MediaValidationError(
                 f"Text document exceeds {max_doc_bytes} byte moderation limit.",
@@ -395,7 +421,10 @@ def _extract_document_text(raw: bytes, mime_type: Optional[str], max_doc_bytes: 
                 fail_closed=True,
             ) from exc
     is_binary_mime = mime_lower in _BINARY_DOC_MIMES or mime_lower.startswith("application/vnd.")
-    is_binary_magic = any(raw.startswith(magic) for magic in _BINARY_DOC_MAGICS)
+    header = raw.lstrip(b" \t\r\n\x0b\x0c")
+    if header.startswith(b"\xef\xbb\xbf"):
+        header = header[3:].lstrip(b" \t\r\n\x0b\x0c")
+    is_binary_magic = is_pdf_document(raw) or any(header.startswith(magic) for magic in _BINARY_DOC_MAGICS)
     if is_binary_mime or is_binary_magic or b"\x00" in raw:
         raise MediaValidationError(
             "Binary document inspection requires an installed document extractor; failing closed.",
@@ -454,12 +483,16 @@ def sanitize_modality_packets(
 ) -> List[SanitizedPacket]:
     if not raw_packets:
         return []
+    if not isinstance(raw_packets, list) or len(raw_packets) > _MAX_SANITIZED_PACKETS:
+        raise MediaValidationError("Media packet count exceeds the inspection budget.", rule_id="MODERATION-MEDIA-SIZE-LIMIT")
     # Probe at most once per media-bearing call. Each new call observes current
     # decoder availability; text and document paths do not need these decoders.
     caps: Dict[str, bool] = {}
     max_img_bytes = int(media_cfg.get("maxImageBytes", 20 * 1024 * 1024))
     max_img_pixels = int(media_cfg.get("maxImagePixels", 4096 * 4096))
     max_doc_bytes = int(media_cfg.get("maxDocumentBytes", _MAX_TEXT_DOCUMENT_BYTES))
+    remaining_bytes = max(max_img_bytes, max_doc_bytes)
+    remaining_pixels = max_img_pixels
 
     sanitized: List[SanitizedPacket] = []
     for idx, pkt in enumerate(raw_packets):
@@ -476,10 +509,14 @@ def sanitize_modality_packets(
         src_idx = pkt.get("sourceIndex")
 
         if modality == "text":
+            inline_text = str(pkt.get("inlineData") or "")
+            remaining_bytes -= len(inline_text.encode("utf-8"))
+            if remaining_bytes < 0 or len(sanitized) >= _MAX_SANITIZED_PACKETS:
+                raise MediaValidationError("Media packets exceed the shared inspection budget.", rule_id="MODERATION-MEDIA-SIZE-LIMIT")
             sanitized.append(SanitizedPacket(
                 modality="text",
                 ref_kind=ref_kind,
-                inline_text=str(pkt.get("inlineData") or ""),
+                inline_text=inline_text,
                 source_index=src_idx if isinstance(src_idx, int) else None,
             ))
             continue
@@ -490,24 +527,36 @@ def sanitize_modality_packets(
         inline_data = pkt.get("inlineData")
         if not isinstance(inline_data, str) or not inline_data.strip():
             raise MediaValidationError(f"Empty {modality} inline payload at index {idx}.")
-        decode_limit = max_doc_bytes if modality == "document" else max_img_bytes
+        if inline_data.strip().startswith("data:"):
+            data_header = inline_data.strip().split(",", 1)[0]
+            match = re.fullmatch(r"data:([^;,]+);base64", data_header, re.IGNORECASE)
+            if match is None or (mime_type is not None and mime_type != match.group(1).lower()):
+                raise MediaValidationError("Data URL MIME does not match its packet.", rule_id="MODERATION-IMAGE-MAGIC")
+            mime_type = match.group(1).lower()
+        decode_limit = min(remaining_bytes, max_doc_bytes if modality == "document" else max_img_bytes)
         raw_bytes = _decode_inline_bytes(inline_data, decode_limit)
+        remaining_bytes -= len(raw_bytes)
 
         extracted_text = ""
         embedded_images: List[SanitizedPacket] = []
+        image_pixels = 0
         if modality == "image":
             if not caps:
                 caps = probe_optional_decoders()
-            if mime_type == "image/svg+xml" or raw_bytes.lstrip().startswith(b"<"):
+            if mime_type == "image/svg+xml" or (mime_type is None and raw_bytes.lstrip().startswith(b"<")):
+                mime_type = "image/svg+xml"
                 extracted_text, embedded_images = _check_svg_safe(
                     raw_bytes,
-                    max_image_bytes=max_img_bytes,
-                    max_image_pixels=max_img_pixels,
+                    max_image_bytes=remaining_bytes,
+                    max_image_pixels=remaining_pixels,
                     caps=caps,
                     source_index=src_idx if isinstance(src_idx, int) else None,
+                    max_embedded_packets=_MAX_SANITIZED_PACKETS - len(sanitized) - 1,
                 )
             else:
-                _inspect_image_magic_and_dims(raw_bytes, max_img_pixels, caps, allow_remote_cloud)
+                width, height = _verify_raster(raw_bytes, mime_type, remaining_pixels, caps)
+                mime_type = _raster_mime(raw_bytes)
+                image_pixels = width * height
         elif modality in ("audio", "video"):
             if not caps:
                 caps = probe_optional_decoders()
@@ -519,6 +568,10 @@ def sanitize_modality_packets(
                 max_doc_bytes,
             )
 
+        remaining_bytes -= sum(len(pkt.raw_bytes or b"") for pkt in embedded_images)
+        remaining_pixels -= image_pixels + sum(pkt.image_pixels for pkt in embedded_images)
+        if remaining_bytes < 0 or remaining_pixels < 0 or len(sanitized) + 1 + len(embedded_images) > _MAX_SANITIZED_PACKETS:
+            raise MediaValidationError("Expanded media packets exceed the shared inspection budget.", rule_id="MODERATION-MEDIA-SIZE-LIMIT")
         sanitized.append(SanitizedPacket(
             modality=modality,
             ref_kind=ref_kind,
@@ -526,6 +579,7 @@ def sanitize_modality_packets(
             raw_bytes=raw_bytes,
             extracted_text=extracted_text,
             source_index=src_idx if isinstance(src_idx, int) else None,
+            image_pixels=image_pixels,
         ))
         sanitized.extend(embedded_images)
     return sanitized

@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from ..media_sanitizer import SanitizedPacket
 from ..net_guard import HttpRequester, SecurityPolicyError, UpstreamError, resolve_pinned_target, safe_http_request
-from .common import BackendResult, is_svg_packet, parse_json_object, sanitize_category
+from .common import BackendResult, is_svg_packet, parse_json_object, sanitize_category, validate_cloud_region
 
 
 def _hmac_sha256_bytes(key: bytes, msg: str) -> bytes:
@@ -147,7 +147,7 @@ def run_tencent_tms_moderation(
     if not secret_id or not secret_key:
         raise UpstreamError("Missing TENCENT_SECRET_ID or TENCENT_SECRET_KEY.", status_code=401, retryable=True)
 
-    resolved_region = region or "ap-guangzhou"
+    resolved_region = validate_cloud_region(region, "ap-guangzhou")
     decision = "allow"
     max_score = 0.04
     categories: List[str] = []
@@ -174,8 +174,9 @@ def run_tencent_tms_moderation(
         if score_raw is not None:
             if type(score_raw) not in (int, float) or not math.isfinite(score_raw) or not 0 <= score_raw <= 100:
                 raise UpstreamError("Invalid Tencent moderation Score.", retryable=True)
-            norm_score = float(score_raw) / 100.0 if (type(score_raw) is int or score_raw >= 1.0) else float(score_raw)
-            max_score = max(max_score, norm_score)
+            norm_score = float(score_raw) / 100.0
+            if lbl.lower() not in ("normal", "nonlabel", "pass"):
+                max_score = max(max_score, norm_score)
         if suggestion == "block":
             decision = "block"
             max_score = max(max_score, 0.92)

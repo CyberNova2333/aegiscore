@@ -43,11 +43,11 @@
     git diff --exit-code packages/console/dist/
 
 .check-python-media: &check-python-media
-  name: Python 3.12 含 Pillow 全量媒体校验 (0 skipped)
+  name: Python 3.12 含 Pillow/PDF/RE2 全量媒体校验 (0 skipped)
   image: python:3.12-slim
   script: |
     set -eu
-    pip install --no-cache-dir "Pillow>=10.0.0"
+    pip install --no-cache-dir "Pillow>=10.0.0" "pypdf>=5.0.0" "google-re2>=1.1"
     python3 -B - <<'EOF'
     import sys
     import unittest
@@ -57,13 +57,14 @@
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful() or result.skipped:
         print(
-            f"Expected 0 failures/errors/skipped with Pillow installed, got "
+            f"Expected 0 failures/errors/skipped with media/PDF extras installed, got "
             f"failures={len(result.failures)}, errors={len(result.errors)}, skipped={len(result.skipped)}",
             file=sys.stderr,
         )
         sys.exit(1)
     EOF
     python3 -B -m unittest discover -s plugins/rule-fence/test -p '*_suite.py' -v
+    AEGIS_FENCE_USE_RE2=1 python3 -B -m unittest discover -s plugins/rule-fence/test -p '*_suite.py' -v
 
 main:
   push:

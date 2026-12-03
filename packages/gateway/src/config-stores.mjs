@@ -218,6 +218,11 @@ function buildFenceRecoveryDraft(raw, fallback = DEFAULT_FENCE_CONFIG) {
     outputSecretAction: raw.outputSecretAction === 'block' ? 'block' : base.outputSecretAction,
     outputPiiAction: raw.outputPiiAction === 'block' ? 'block' : base.outputPiiAction,
     maxPayloadChars: Number.isInteger(raw.maxPayloadChars) && raw.maxPayloadChars >= 1024 ? raw.maxPayloadChars : base.maxPayloadChars,
+    streaming: {
+      holdbackChars: Number.isInteger(raw.streaming?.holdbackChars)
+        && raw.streaming.holdbackChars >= 32 && raw.streaming.holdbackChars <= 2048
+        ? raw.streaming.holdbackChars : (base.streaming?.holdbackChars ?? DEFAULT_FENCE_CONFIG.streaming.holdbackChars),
+    },
     blockedKeywords: toStringArray(raw.blockedKeywords),
     forbiddenPatterns: toStringArray(raw.forbiddenPatterns),
     allowlistPatterns: toStringArray(raw.allowlistPatterns),

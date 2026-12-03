@@ -116,7 +116,7 @@ _MAX_REGEX_BRANCHES = 24
 _MAX_REGEX_QUANTIFIERS = 16
 _MAX_REGEX_UNBOUNDED_QUANTIFIERS = 6
 _MAX_REGEX_BOUNDED_REPEAT = 64
-_MAX_VAR_OVERLAP_SMALL = 2
+_MAX_VAR_OVERLAP_SMALL = 1
 _MAX_BACKTRACK_FACTOR = 256
 _MAX_BACKTRACK_FACTOR_WITH_VAR = 16
 _BACKTRACK_CAP = 1_000_000
@@ -722,7 +722,7 @@ def _analyze_regex_safety(pattern: str) -> None:
         if ch == "S":
             return {"kind": "class", "set": _ASCII_NON_SPACE_SET if current_ascii_only else _NON_SPACE_SET}
         if not in_class and ch in ("b", "B", "A", "Z"):
-            return {"kind": "assertion"}
+            return {"kind": "assertion", "startAnchor": ch == "A", "canFail": True}
         if in_class and ch == "b":
             return {"kind": "char", "cp": 8, "set": _charset_from_codepoint(8, current_ignore_case, current_ascii_only)}
         if ch in _SINGLE_CHAR_ESCAPES:
@@ -1325,12 +1325,12 @@ def _analyze_regex_safety(pattern: str) -> None:
             return make_atom(_ALL_CHARSET)
         if ch in "^$":
             pos += 1
-            return make_assertion()
+            return make_assertion(startAnchor=ch == "^" and not re.search(r"\(\?[a-zA-Z-]*m", pattern), canFail=True)
         if ch == "\\":
             pos += 1
             esc = parse_escape(False)
             if esc["kind"] == "assertion":
-                return make_assertion()
+                return make_assertion(startAnchor=esc.get("startAnchor", False), canFail=True)
             return make_atom(esc["set"])
         pos += 1
         return make_atom(_charset_from_codepoint(ord(ch), current_ignore_case, current_ascii_only))
@@ -1462,9 +1462,32 @@ def _analyze_regex_safety(pattern: str) -> None:
             "hasVarQuant": any(b["hasVarQuant"] for b in branches),
         }
 
+    def check_search_restarts(node: Dict[str, Any], anchored: bool = False, has_suffix: bool = False) -> None:
+        if node.get("isAssertion"):
+            if node.get("body"):
+                check_search_restarts(node["body"], anchored, has_suffix)
+        elif node["kind"] == "group":
+            check_search_restarts(node["body"], anchored, has_suffix)
+        elif node["kind"] == "alternation":
+            for branch in node["branches"]:
+                check_search_restarts(branch, anchored, has_suffix)
+        elif node["kind"] == "branch":
+            fixed_start = anchored
+            for i, item in enumerate(node["items"]):
+                suffix = has_suffix or any(n["minLen"] > 0 or n.get("canFail") or (n.get("body") and n.get("isAssertion"))
+                                           for n in node["items"][i + 1:])
+                check_search_restarts(item, fixed_start, bool(suffix))
+                if item.get("startAnchor"):
+                    fixed_start = True
+        elif node["kind"] == "quantified":
+            if not anchored and has_suffix and node["max"] is None and node["atom"]["kind"] != "atom":
+                fail_unsafe("Unanchored repeated groups with a fallible suffix risk quadratic search backtracking.")
+            check_search_restarts(node["atom"], anchored, has_suffix)
+
     root = parse_alternation()
     if pos != length:
         fail_syntax("Unmatched closing parenthesis in regex pattern.")
+    check_search_restarts(root)
     walk_var_chain(root, empty_chain)
     factor = compute_backtrack_factor(root, _EMPTY_CHARSET)
     max_factor = _MAX_BACKTRACK_FACTOR_WITH_VAR if root["hasVarQuant"] else _MAX_BACKTRACK_FACTOR
@@ -1501,6 +1524,9 @@ def _is_re2_enabled() -> bool:
 def _can_use_re2(pattern: str) -> bool:
     if not pattern:
         return False
+    # These constructs have different semantics in CPython re and RE2.
+    if "$" in pattern or "{," in pattern or "[:" in pattern:
+        return False
     n = len(pattern)
     i = 0
     while i < n:
@@ -1528,11 +1554,16 @@ class _Re2PatternWrapper:
     def __init__(self, compiled_re2: Any, pattern: str) -> None:
         self._rx = compiled_re2
         self.pattern = pattern
+        self._fallback = re.compile(pattern, re.IGNORECASE)
 
     def search(self, text: str) -> Any:
-        return self._rx.search(text)
+        # RE2 has different Unicode casefold behavior and cannot encode lone
+        # UTF-16 surrogates, both of which are accepted by Python's JSON parser.
+        return (self._rx if text.isascii() else self._fallback).search(text)
 
     def sub(self, repl: Any, text: str) -> str:
+        if not text.isascii():
+            return self._fallback.sub(repl, text)
         if callable(repl) and hasattr(self._rx, "finditer"):
             parts: List[str] = []
             last = 0
@@ -1561,10 +1592,10 @@ def _compile_with_re2(cleaned: str) -> _Re2PatternWrapper:
 
 
 @functools.lru_cache(maxsize=512)
-def _compile_safe_regex_cached(cleaned: str) -> Any:
+def _compile_safe_regex_cached(cleaned: str, re2_enabled: bool) -> Any:
     _check_regex_preconditions(cleaned)
     _analyze_regex_safety(cleaned)
-    if _re2 is not None and _is_re2_enabled() and _can_use_re2(cleaned):
+    if _re2 is not None and re2_enabled and _can_use_re2(cleaned):
         re2_err = getattr(_re2, "error", None)
         fallback_errors: Tuple[type, ...] = (
             (re.error, ValueError, RuntimeError, re2_err)
@@ -1584,7 +1615,7 @@ def _compile_safe_regex_cached(cleaned: str) -> Any:
 def _compile_safe_regex(raw: str) -> re.Pattern[str]:
     if not isinstance(raw, str):
         raise UnsafeRegexError("Regex pattern must be a non-empty string.")
-    return _compile_safe_regex_cached(raw.strip())
+    return _compile_safe_regex_cached(raw.strip(), _is_re2_enabled())
 
 
 def _compile_regex_list(patterns: Sequence[str]) -> List[re.Pattern[str]]:
@@ -1601,7 +1632,7 @@ def validate_regex_patterns(patterns: Sequence[str]) -> Tuple[bool, Optional[str
             continue
         cleaned = raw.strip()
         try:
-            _compile_safe_regex_cached(cleaned)
+            _compile_safe_regex_cached(cleaned, _is_re2_enabled())
         except RegexSyntaxError as exc:
             return False, f"Invalid regex pattern '{cleaned[:48]}': {exc}"
         except UnsafeRegexError as exc:
