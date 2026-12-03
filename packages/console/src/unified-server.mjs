@@ -50,6 +50,8 @@ const PLAYGROUND_STREAM_CONTROL_KEYS = new Set([
   'rule',
   'reason',
   'result',
+  'streamHoldbackAppliedChars',
+  'streamLookaheadTail',
 ]);
 
 function sanitizePlaygroundStreamChunk(raw) {
@@ -174,11 +176,11 @@ export async function createUnifiedConsoleServer({
   }
 
   function verifyPreAuthMutation(req) {
-    return verifyOriginForPort(req, actualPort) && verifyFetchSiteSameOriginOrNone(req, false) && broker.verifyPreAuthCsrf(req);
+    return verifyOriginForPort(req, actualPort, host) && verifyFetchSiteSameOriginOrNone(req, false) && broker.verifyPreAuthCsrf(req);
   }
 
   function verifyAuthMutation(req, session) {
-    return verifyOriginForPort(req, actualPort) && verifyFetchSiteSameOriginOrNone(req, false) && broker.verifyAuthenticatedCsrf(req, session);
+    return verifyOriginForPort(req, actualPort, host) && verifyFetchSiteSameOriginOrNone(req, false) && broker.verifyAuthenticatedCsrf(req, session);
   }
 
   async function readAuthenticatedJson(req, res, session) {
@@ -546,7 +548,7 @@ export async function createUnifiedConsoleServer({
 
   const server = http.createServer(async (req, res) => {
     try {
-      if (!verifyHostForPort(req, actualPort)) return sendJson(res, 403, { error: 'Rejected untrusted Host header.' });
+      if (!verifyHostForPort(req, actualPort, host)) return sendJson(res, 403, { error: 'Rejected untrusted Host header.' });
       if (!req.url || !req.url.startsWith('/') || req.url.startsWith('//')) return sendJson(res, 400, { error: 'Invalid request path.' });
       const reqUrl = new URL(req.url, `http://127.0.0.1:${actualPort}`);
 

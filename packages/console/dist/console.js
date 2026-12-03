@@ -270,6 +270,48 @@
     );
   }
 
+  // packages/console/web/console/config-drafts.mjs
+  var clone = (value) => JSON.parse(JSON.stringify(value));
+  var lines = (raw) => String(raw || "").split("\n").map((line) => line.trim()).filter(Boolean);
+  function createFenceEditorDraft(config) {
+    return {
+      config: clone(config),
+      keywordsText: (config.blockedKeywords || []).join("\n"),
+      forbiddenText: (config.forbiddenPatterns || []).join("\n"),
+      allowlistText: (config.allowlistPatterns || []).join("\n"),
+      redactPatterns: (config.redactPatterns || []).map((item) => typeof item === "string" ? { pattern: item, replacement: "[REDACTED]", ruleId: "" } : { pattern: item.pattern, replacement: item.replacement ?? "[REDACTED]", ruleId: item.ruleId || "" })
+    };
+  }
+  function buildFenceEditorConfig(draft) {
+    return {
+      ...clone(draft.config),
+      blockedKeywords: lines(draft.keywordsText),
+      forbiddenPatterns: lines(draft.forbiddenText),
+      allowlistPatterns: lines(draft.allowlistText),
+      redactPatterns: draft.redactPatterns.map((row) => ({
+        pattern: row.pattern,
+        replacement: row.replacement,
+        ...row.ruleId.trim() ? { ruleId: row.ruleId.trim() } : {}
+      }))
+    };
+  }
+  function createModerationEditorDraft(config) {
+    return {
+      config: clone(config),
+      routes: Object.entries(config.perRouteOverrides || {}).map(([route, policy]) => ({ route, policy: clone(policy) }))
+    };
+  }
+  function buildModerationEditorConfig(draft) {
+    const routes = /* @__PURE__ */ Object.create(null);
+    for (const row of draft.routes) {
+      const route = row.route.trim();
+      if (!route || ["__proto__", "constructor", "prototype"].includes(route)) throw new Error("\u8DEF\u7531\u540D\u79F0\u4E0D\u80FD\u4E3A\u7A7A\u6216\u4F7F\u7528\u4FDD\u7559\u540D\u79F0\u3002");
+      if (Object.hasOwn(routes, route)) throw new Error(`\u8DEF\u7531\u91CD\u590D\uFF1A${route}`);
+      routes[route] = clone(row.policy);
+    }
+    return { ...clone(draft.config), perRouteOverrides: routes };
+  }
+
   // packages/console/web/console/main.mjs
   var NAV_ITEMS = [
     { id: "overview", label: "\u603B\u89C8\u4E0E\u94FE\u8DEF", short: "OVW" },
@@ -354,7 +396,11 @@
     auth: null,
     status: null,
     moderationConfig: null,
+    moderationDraft: null,
+    moderationSaving: false,
     fenceConfig: null,
+    fenceDraft: null,
+    fenceSaving: false,
     fenceValidationError: null,
     alertConfig: null,
     alertDraft: null,
@@ -1218,14 +1264,26 @@
   function renderModerationPolicy() {
     const cfg = state.moderationConfig;
     if (!cfg) return el("div", { className: "ag-empty" }, "\u6B63\u5728\u52A0\u8F7D LLM \u5BA1\u67E5\u914D\u7F6E\u2026");
-    const draft = JSON.parse(JSON.stringify(cfg));
+    const editor = state.moderationDraft ||= createModerationEditorDraft(cfg);
+    const draft = editor.config;
     const saveConfig = async () => {
+      if (state.moderationSaving) return;
       try {
-        const res = await client.post("/api/moderation/config", { config: draft });
+        const payload = buildModerationEditorConfig(editor);
+        const submittedDraft = JSON.stringify(editor);
+        state.moderationSaving = true;
+        render();
+        const res = await client.post("/api/moderation/config", { config: payload });
         state.moderationConfig = res.config;
+        if (state.moderationDraft === editor && JSON.stringify(editor) === submittedDraft) {
+          state.moderationDraft = createModerationEditorDraft(res.config);
+        }
         setBanner("ok", "LLM \u5BA1\u67E5\u4E0E\u4EE3\u7406\u8DEF\u7531\u914D\u7F6E\u5DF2\u4FDD\u5B58\u5E76\u70ED\u751F\u6548\u3002");
       } catch (err) {
         setBanner("danger", `\u4FDD\u5B58\u5931\u8D25\uFF1A${err.message}`);
+      } finally {
+        state.moderationSaving = false;
+        render();
       }
     };
     const formCard = el(
@@ -1240,7 +1298,7 @@
           el("h2", { className: "ag-card-title" }, "\u591A\u6A21\u6001\u8BED\u4E49\u5BA1\u67E5\u4E0E\u4E0A\u6E38\u4EE3\u7406\u7B56\u7565"),
           el("p", { className: "ag-card-desc" }, "\u914D\u7F6E\u672C\u5730 Guard \u6A21\u578B\u3001\u91D1\u4E1D\u96C0\u9632\u8BF1\u5BFC\u63A2\u9488\u3001\u4E91\u7AEF\u5206\u5C42\u5347\u7EA7\u3001\u6D41\u5F0F\u6263\u7559\u4E0E OpenAI \u900F\u660E\u53CD\u5411\u4EE3\u7406\u3002")
         ),
-        el("button", { type: "button", className: "ag-btn ag-btn-primary", onClick: saveConfig }, "\u4FDD\u5B58\u7B56\u7565\u914D\u7F6E")
+        el("button", { type: "button", className: "ag-btn ag-btn-primary", disabled: state.moderationSaving, onClick: saveConfig }, "\u4FDD\u5B58\u7B56\u7565\u914D\u7F6E")
       ),
       el(
         "div",
@@ -1469,6 +1527,15 @@
       ),
       el("hr", { className: "ag-divider" }),
       el("h3", { className: "ag-card-title" }, "\u6D41\u5F0F\u6263\u7559\u4E0E\u4E91\u7AEF API \u5206\u5C42"),
+      el("p", { className: "ag-hint" }, "\u8349\u7A3F\u5728\u5207\u6362\u9875\u9762\u3001\u4E3B\u9898\u548C\u5237\u65B0\u72B6\u6001\u65F6\u4FDD\u7559\uFF1B\u70B9\u51FB\u4FDD\u5B58\u540E\u624D\u4F1A\u70ED\u751F\u6548\u3002"),
+      el(
+        "label",
+        { className: "ag-check" },
+        el("input", { type: "checkbox", checked: draft.streaming.deduplicateUpstreamHoldback === true, onChange: (e) => {
+          draft.streaming.deduplicateUpstreamHoldback = e.target.checked;
+        } }),
+        "\u6263\u7559\u53BB\u91CD\u517C\u5BB9\u9009\u9879\uFF08\u5F53\u524D\u4FDD\u7559\u72EC\u7ACB\u5B89\u5168\u7A97\u53E3\uFF0C\u4E0D\u51CF\u5C11\u7B2C\u4E8C\u9636\u6BB5\u6263\u7559\uFF09"
+      ),
       el(
         "div",
         { className: "ag-grid-3" },
@@ -1579,6 +1646,104 @@
           draft.cloudOptIn = e.target.checked;
         } }),
         "\u663E\u5F0F\u540C\u610F\u5411\u5916\u90E8\u4E91\u7AEF\u5BA1\u67E5 API \u53D1\u9001\u8131\u654F/\u5F85\u68C0\u5185\u5BB9 (cloudOptIn)"
+      ),
+      el("hr", { className: "ag-divider" }),
+      el("h3", { className: "ag-card-title" }, "\u6309\u8DEF\u7531\u8986\u76D6\u7B56\u7565"),
+      el("p", { className: "ag-hint" }, "\u7A7A\u503C\u7EE7\u627F\u5168\u5C40\u7B56\u7565\u3002\u8DEF\u7531\u6263\u7559\u53EF\u8BBE\u4E3A 0\uFF0C\u4F46\u4F1A\u5173\u95ED\u8BE5\u8DEF\u7531\u7684\u524D\u77BB\u4FDD\u62A4\uFF1B\u8DE8\u5206\u7247\u98CE\u9669\u53EF\u80FD\u5728\u524D\u7F00\u91CA\u653E\u540E\u624D\u88AB\u8BC6\u522B\u3002"),
+      ...editor.routes.map((row, index) => el(
+        "div",
+        { className: "ag-card ag-form" },
+        el(
+          "div",
+          { className: "ag-grid-3" },
+          el(
+            "div",
+            { className: "ag-field" },
+            el("label", { className: "ag-label" }, "\u8DEF\u7531"),
+            el("input", { className: "ag-input ag-mono", value: row.route, placeholder: "/v1/chat/completions", onInput: (e) => {
+              row.route = e.target.value;
+            } })
+          ),
+          el(
+            "div",
+            { className: "ag-field" },
+            el("label", { className: "ag-label" }, "\u5BA1\u67E5\u6A21\u5F0F"),
+            el(
+              "select",
+              { className: "ag-select", onChange: (e) => {
+                if (e.target.value) row.policy.mode = e.target.value;
+                else delete row.policy.mode;
+              } },
+              ...["", "local-only", "guard-plus-canary", "cloud-first", "hybrid-tiered"].map((value) => el("option", { value, selected: (row.policy.mode || "") === value }, value || "\u7EE7\u627F\u5168\u5C40"))
+            )
+          ),
+          el(
+            "div",
+            { className: "ag-field" },
+            el("label", { className: "ag-label" }, "\u5BA1\u67E5\u8303\u56F4"),
+            el(
+              "select",
+              { className: "ag-select", onChange: (e) => {
+                if (e.target.value) row.policy.scope = e.target.value;
+                else delete row.policy.scope;
+              } },
+              ...["", "input-only", "output-only", "combined"].map((value) => el("option", { value, selected: (row.policy.scope || "") === value }, value || "\u7EE7\u627F\u5168\u5C40"))
+            )
+          ),
+          el(
+            "div",
+            { className: "ag-field" },
+            el("label", { className: "ag-label" }, "\u6263\u7559\u5B57\u7B26\u6570\uFF08\u7559\u7A7A\u7EE7\u627F\uFF09"),
+            el("input", {
+              className: "ag-input ag-mono",
+              type: "number",
+              min: 0,
+              max: 2048,
+              value: row.policy.holdbackChars ?? "",
+              onInput: (e) => {
+                if (e.target.value === "") delete row.policy.holdbackChars;
+                else row.policy.holdbackChars = Number(e.target.value);
+              }
+            })
+          ),
+          el(
+            "div",
+            { className: "ag-field" },
+            el("label", { className: "ag-label" }, "\u5931\u8D25\u5904\u7406\u7B56\u7565"),
+            el(
+              "select",
+              { className: "ag-select", onChange: (e) => {
+                if (e.target.value) row.policy.policyProfile = e.target.value;
+                else delete row.policy.policyProfile;
+              } },
+              ...["", "strict", "balanced", "experimental-resilient"].map((value) => el("option", { value, selected: (row.policy.policyProfile || "") === value }, value || "\u7EE7\u627F\u5168\u5C40"))
+            )
+          )
+        ),
+        el(
+          "div",
+          { className: "ag-btn-row" },
+          el("label", { className: "ag-check" }, el("input", { type: "checkbox", checked: row.policy.enabled !== false, onChange: (e) => {
+            row.policy.enabled = e.target.checked;
+          } }), "\u542F\u7528\u6B64\u8DEF\u7531\u5BA1\u67E5"),
+          el("button", { type: "button", className: "ag-btn ag-btn-sm ag-btn-danger", onClick: () => {
+            editor.routes.splice(index, 1);
+            render();
+          } }, "\u5220\u9664\u8986\u76D6")
+        )
+      )),
+      el(
+        "div",
+        { className: "ag-btn-row" },
+        el("button", { type: "button", className: "ag-btn", onClick: () => {
+          editor.routes.push({ route: "", policy: {} });
+          render();
+        } }, "\u6DFB\u52A0\u8DEF\u7531\u8986\u76D6"),
+        el("button", { type: "button", className: "ag-btn", onClick: () => {
+          state.moderationDraft = createModerationEditorDraft(state.moderationConfig);
+          render();
+        } }, "\u653E\u5F03\u8349\u7A3F\uFF0C\u6062\u590D\u5DF2\u4FDD\u5B58\u914D\u7F6E"),
+        el("button", { type: "button", className: "ag-btn ag-btn-primary", disabled: state.moderationSaving, onClick: saveConfig }, "\u4FDD\u5B58\u7B56\u7565\u914D\u7F6E")
       )
     );
     const ol = state.ollamaStatus;
@@ -1708,34 +1873,27 @@
   function renderFenceEditor() {
     const cfg = state.fenceConfig;
     if (!cfg) return el("div", { className: "ag-empty" }, "\u6B63\u5728\u52A0\u8F7D\u79BB\u7EBF\u89C4\u5219\u56F4\u680F\u914D\u7F6E\u2026");
-    const draft = JSON.parse(JSON.stringify(cfg));
-    let keywordsText = (draft.blockedKeywords || []).join("\n");
-    let forbiddenText = (draft.forbiddenPatterns || []).join("\n");
-    let allowlistText = (draft.allowlistPatterns || []).join("\n");
-    let redactText = (draft.redactPatterns || []).map((item) => typeof item === "string" ? item : `${item.pattern} => ${item.replacement || "[REDACTED]"}`).join("\n");
-    const parseLines = (raw) => raw.split("\n").map((s) => s.trim()).filter(Boolean);
+    const editor = state.fenceDraft ||= createFenceEditorDraft(cfg);
+    const draft = editor.config;
     const saveFence = async () => {
+      if (state.fenceSaving) return;
       try {
-        const redactPatterns = parseLines(redactText).map((line) => {
-          const idx = line.indexOf("=>");
-          if (idx > 0) {
-            return { pattern: line.slice(0, idx).trim(), replacement: line.slice(idx + 2).trim() || "[REDACTED]" };
-          }
-          return { pattern: line, replacement: "[REDACTED]" };
-        });
-        const payload = {
-          ...draft,
-          blockedKeywords: parseLines(keywordsText),
-          forbiddenPatterns: parseLines(forbiddenText),
-          allowlistPatterns: parseLines(allowlistText),
-          redactPatterns
-        };
+        const payload = buildFenceEditorConfig(editor);
+        const submittedDraft = JSON.stringify(editor);
+        state.fenceSaving = true;
+        render();
         const res = await client.post("/api/fence/config", { config: payload });
         state.fenceConfig = res.config;
+        if (state.fenceDraft === editor && JSON.stringify(editor) === submittedDraft) {
+          state.fenceDraft = createFenceEditorDraft(res.config);
+        }
         state.fenceValidationError = null;
         setBanner("ok", "\u79BB\u7EBF\u89C4\u5219\u56F4\u680F\u7B56\u7565\u5DF2\u4FDD\u5B58\u5E76\u540C\u6B65\u81F3\u9694\u79BB\u5F15\u64CE\u3002");
       } catch (err) {
         setBanner("danger", `\u4FDD\u5B58\u89C4\u5219\u56F4\u680F\u5931\u8D25\uFF1A${err.message}`);
+      } finally {
+        state.fenceSaving = false;
+        render();
       }
     };
     return el(
@@ -1750,7 +1908,7 @@
           el("h2", { className: "ag-card-title" }, "\u79BB\u7EBF\u786E\u5B9A\u6027\u89C4\u5219\u56F4\u680F (Stage 1 \xB7 order: 10)"),
           el("p", { className: "ag-card-desc" }, "\u96F6\u5916\u90E8\u6A21\u578B\u4F9D\u8D56\uFF0C\u4F18\u5148\u62E6\u622A\u5BC6\u94A5\u6CC4\u6F0F\u3001\u8EAB\u4EFD\u8BC1/\u94F6\u884C\u5361 PII\u3001\u5E38\u89C1\u8D8A\u72F1\u6CE8\u5165\u4E0E\u5371\u9669\u547D\u4EE4\u3002")
         ),
-        el("button", { type: "button", className: "ag-btn ag-btn-primary", onClick: saveFence }, "\u4FDD\u5B58\u56F4\u680F\u914D\u7F6E")
+        el("button", { type: "button", className: "ag-btn ag-btn-primary", disabled: state.fenceSaving, onClick: saveFence }, "\u4FDD\u5B58\u56F4\u680F\u914D\u7F6E")
       ),
       state.fenceValidationError ? el("div", { className: "ag-banner is-danger" }, `\u78C1\u76D8\u4E0A\u7684\u89C4\u5219\u914D\u7F6E\u672A\u901A\u8FC7\u5B89\u5168\u6821\u9A8C\uFF08\u5DF2\u52A0\u8F7D\u8349\u7A3F\u4F9B\u4FEE\u590D\uFF09\uFF1A${state.fenceValidationError}`) : null,
       el(
@@ -1760,6 +1918,22 @@
           draft.enabled = e.target.checked;
         } }),
         "\u542F\u7528\u79BB\u7EBF\u89C4\u5219\u56F4\u680F"
+      ),
+      el(
+        "div",
+        { className: "ag-field" },
+        el("label", { className: "ag-label" }, "\u6D41\u5F0F\u6263\u7559\u7A97\u53E3\uFF0832\u20132048 \u5B57\u7B26\uFF09"),
+        el("input", {
+          className: "ag-input ag-mono",
+          type: "number",
+          min: 32,
+          max: 2048,
+          value: String(draft.streaming?.holdbackChars ?? 160),
+          onInput: (e) => {
+            draft.streaming = { ...draft.streaming || {}, holdbackChars: Number(e.target.value) };
+          }
+        }),
+        el("p", { className: "ag-hint" }, "\u8349\u7A3F\u5728\u5207\u6362\u9875\u9762\u3001\u4E3B\u9898\u548C\u5237\u65B0\u72B6\u6001\u65F6\u4FDD\u7559\uFF1B\u4FDD\u5B58\u540E\u751F\u6548\u3002")
       ),
       el(
         "div",
@@ -1842,34 +2016,77 @@
           "div",
           { className: "ag-field" },
           el("label", { className: "ag-label" }, "\u81EA\u5B9A\u4E49\u8FDD\u7981\u8BCD\u8868 (blockedKeywords\uFF0C\u6BCF\u884C\u4E00\u6761)"),
-          el("textarea", { className: "ag-textarea", value: keywordsText, onInput: (e) => {
-            keywordsText = e.target.value;
+          el("textarea", { className: "ag-textarea", value: editor.keywordsText, onInput: (e) => {
+            editor.keywordsText = e.target.value;
           } })
         ),
         el(
           "div",
           { className: "ag-field" },
           el("label", { className: "ag-label" }, "\u81EA\u5B9A\u4E49\u963B\u65AD\u6B63\u5219 (forbiddenPatterns\uFF0C\u6BCF\u884C\u4E00\u6761)"),
-          el("textarea", { className: "ag-textarea", value: forbiddenText, onInput: (e) => {
-            forbiddenText = e.target.value;
-          } })
-        ),
-        el(
-          "div",
-          { className: "ag-field" },
-          el("label", { className: "ag-label" }, "\u81EA\u5B9A\u4E49\u8131\u654F\u6B63\u5219 (pattern => [REDACTED])"),
-          el("textarea", { className: "ag-textarea", value: redactText, onInput: (e) => {
-            redactText = e.target.value;
+          el("textarea", { className: "ag-textarea", value: editor.forbiddenText, onInput: (e) => {
+            editor.forbiddenText = e.target.value;
           } })
         ),
         el(
           "div",
           { className: "ag-field" },
           el("label", { className: "ag-label" }, "\u8C41\u514D\u767D\u540D\u5355\u6B63\u5219 (allowlistPatterns\uFF0C\u6BCF\u884C\u4E00\u6761)"),
-          el("textarea", { className: "ag-textarea", value: allowlistText, onInput: (e) => {
-            allowlistText = e.target.value;
+          el("textarea", { className: "ag-textarea", value: editor.allowlistText, onInput: (e) => {
+            editor.allowlistText = e.target.value;
           } })
         )
+      ),
+      el("h3", { className: "ag-card-title" }, "\u81EA\u5B9A\u4E49\u8131\u654F\u89C4\u5219"),
+      el("p", { className: "ag-hint" }, "\u5206\u522B\u7F16\u8F91\u6B63\u5219\u3001\u66FF\u6362\u6587\u672C\u548C\u89C4\u5219 ID\uFF1B\u6B63\u5219\u6216\u66FF\u6362\u6587\u672C\u4E2D\u7684 => \u4F1A\u539F\u6837\u4FDD\u7559\u3002"),
+      ...editor.redactPatterns.map((row, index) => el(
+        "div",
+        { className: "ag-card ag-form" },
+        el(
+          "div",
+          { className: "ag-grid-3" },
+          el(
+            "div",
+            { className: "ag-field" },
+            el("label", { className: "ag-label" }, "\u5339\u914D\u6B63\u5219"),
+            el("input", { className: "ag-input ag-mono", value: row.pattern, onInput: (e) => {
+              row.pattern = e.target.value;
+            } })
+          ),
+          el(
+            "div",
+            { className: "ag-field" },
+            el("label", { className: "ag-label" }, "\u66FF\u6362\u6587\u672C"),
+            el("input", { className: "ag-input ag-mono", value: row.replacement, onInput: (e) => {
+              row.replacement = e.target.value;
+            } })
+          ),
+          el(
+            "div",
+            { className: "ag-field" },
+            el("label", { className: "ag-label" }, "\u89C4\u5219 ID\uFF08\u53EF\u7559\u7A7A\uFF09"),
+            el("input", { className: "ag-input ag-mono", value: row.ruleId, onInput: (e) => {
+              row.ruleId = e.target.value;
+            } })
+          )
+        ),
+        el("button", { type: "button", className: "ag-btn ag-btn-sm ag-btn-danger", onClick: () => {
+          editor.redactPatterns.splice(index, 1);
+          render();
+        } }, "\u5220\u9664\u89C4\u5219")
+      )),
+      el("button", { type: "button", className: "ag-btn", onClick: () => {
+        editor.redactPatterns.push({ pattern: "", replacement: "[REDACTED]", ruleId: "" });
+        render();
+      } }, "\u6DFB\u52A0\u8131\u654F\u89C4\u5219"),
+      el(
+        "div",
+        { className: "ag-btn-row" },
+        el("button", { type: "button", className: "ag-btn", onClick: () => {
+          state.fenceDraft = createFenceEditorDraft(state.fenceConfig);
+          render();
+        } }, "\u653E\u5F03\u8349\u7A3F\uFF0C\u6062\u590D\u5DF2\u4FDD\u5B58\u914D\u7F6E"),
+        el("button", { type: "button", className: "ag-btn ag-btn-primary", disabled: state.fenceSaving, onClick: saveFence }, "\u4FDD\u5B58\u56F4\u680F\u914D\u7F6E")
       )
     );
   }
@@ -2822,6 +3039,8 @@
               disconnectSse = null;
             }
             state.sseConnected = false;
+            state.moderationDraft = null;
+            state.fenceDraft = null;
             await refreshAuthState();
           }
         }, "\u9501\u5B9A\u5E76\u9000\u51FA")

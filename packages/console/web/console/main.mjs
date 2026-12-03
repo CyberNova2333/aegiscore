@@ -12,6 +12,12 @@ import {
   toggleTheme,
   uint8ArrayToBase64Url,
 } from '../shared/client.mjs';
+import {
+  buildFenceEditorConfig,
+  buildModerationEditorConfig,
+  createFenceEditorDraft,
+  createModerationEditorDraft,
+} from './config-drafts.mjs';
 
 const NAV_ITEMS = [
   { id: 'overview', label: '总览与链路', short: 'OVW' },
@@ -99,7 +105,11 @@ const state = {
   auth: null,
   status: null,
   moderationConfig: null,
+  moderationDraft: null,
+  moderationSaving: false,
   fenceConfig: null,
+  fenceDraft: null,
+  fenceSaving: false,
   fenceValidationError: null,
   alertConfig: null,
   alertDraft: null,
@@ -850,16 +860,27 @@ function renderModerationPolicy() {
   const cfg = state.moderationConfig;
   if (!cfg) return el('div', { className: 'ag-empty' }, '正在加载 LLM 审查配置…');
 
-  // Deep editable clone bound to form controls
-  const draft = JSON.parse(JSON.stringify(cfg));
+  const editor = state.moderationDraft ||= createModerationEditorDraft(cfg);
+  const draft = editor.config;
 
   const saveConfig = async () => {
+    if (state.moderationSaving) return;
     try {
-      const res = await client.post('/api/moderation/config', { config: draft });
+      const payload = buildModerationEditorConfig(editor);
+      const submittedDraft = JSON.stringify(editor);
+      state.moderationSaving = true;
+      render();
+      const res = await client.post('/api/moderation/config', { config: payload });
       state.moderationConfig = res.config;
+      if (state.moderationDraft === editor && JSON.stringify(editor) === submittedDraft) {
+        state.moderationDraft = createModerationEditorDraft(res.config);
+      }
       setBanner('ok', 'LLM 审查与代理路由配置已保存并热生效。');
     } catch (err) {
       setBanner('danger', `保存失败：${err.message}`);
+    } finally {
+      state.moderationSaving = false;
+      render();
     }
   };
 
@@ -869,7 +890,7 @@ function renderModerationPolicy() {
         el('h2', { className: 'ag-card-title' }, '多模态语义审查与上游代理策略'),
         el('p', { className: 'ag-card-desc' }, '配置本地 Guard 模型、金丝雀防诱导探针、云端分层升级、流式扣留与 OpenAI 透明反向代理。'),
       ),
-      el('button', { type: 'button', className: 'ag-btn ag-btn-primary', onClick: saveConfig }, '保存策略配置'),
+      el('button', { type: 'button', className: 'ag-btn ag-btn-primary', disabled: state.moderationSaving, onClick: saveConfig }, '保存策略配置'),
     ),
 
     el('div', { className: 'ag-grid-3' },
@@ -1023,6 +1044,11 @@ function renderModerationPolicy() {
 
     el('hr', { className: 'ag-divider' }),
     el('h3', { className: 'ag-card-title' }, '流式扣留与云端 API 分层'),
+    el('p', { className: 'ag-hint' }, '草稿在切换页面、主题和刷新状态时保留；点击保存后才会热生效。'),
+    el('label', { className: 'ag-check' },
+      el('input', { type: 'checkbox', checked: draft.streaming.deduplicateUpstreamHoldback === true, onChange: e => { draft.streaming.deduplicateUpstreamHoldback = e.target.checked; } }),
+      '扣留去重兼容选项（当前保留独立安全窗口，不减少第二阶段扣留）',
+    ),
     el('div', { className: 'ag-grid-3' },
       el('div', { className: 'ag-field' },
         el('label', { className: 'ag-label' }, '流式扣留窗口 (holdbackChars)'),
@@ -1099,6 +1125,36 @@ function renderModerationPolicy() {
     el('label', { className: 'ag-check' },
       el('input', { type: 'checkbox', checked: draft.cloudOptIn === true, onChange: e => { draft.cloudOptIn = e.target.checked; } }),
       '显式同意向外部云端审查 API 发送脱敏/待检内容 (cloudOptIn)',
+    ),
+    el('hr', { className: 'ag-divider' }),
+    el('h3', { className: 'ag-card-title' }, '按路由覆盖策略'),
+    el('p', { className: 'ag-hint' }, '空值继承全局策略。路由扣留可设为 0，但会关闭该路由的前瞻保护；跨分片风险可能在前缀释放后才被识别。'),
+    ...editor.routes.map((row, index) => el('div', { className: 'ag-card ag-form' },
+      el('div', { className: 'ag-grid-3' },
+        el('div', { className: 'ag-field' }, el('label', { className: 'ag-label' }, '路由'),
+          el('input', { className: 'ag-input ag-mono', value: row.route, placeholder: '/v1/chat/completions', onInput: e => { row.route = e.target.value; } })),
+        el('div', { className: 'ag-field' }, el('label', { className: 'ag-label' }, '审查模式'),
+          el('select', { className: 'ag-select', onChange: e => { if (e.target.value) row.policy.mode = e.target.value; else delete row.policy.mode; } },
+            ...['', 'local-only', 'guard-plus-canary', 'cloud-first', 'hybrid-tiered'].map(value => el('option', { value, selected: (row.policy.mode || '') === value }, value || '继承全局')))),
+        el('div', { className: 'ag-field' }, el('label', { className: 'ag-label' }, '审查范围'),
+          el('select', { className: 'ag-select', onChange: e => { if (e.target.value) row.policy.scope = e.target.value; else delete row.policy.scope; } },
+            ...['', 'input-only', 'output-only', 'combined'].map(value => el('option', { value, selected: (row.policy.scope || '') === value }, value || '继承全局')))),
+        el('div', { className: 'ag-field' }, el('label', { className: 'ag-label' }, '扣留字符数（留空继承）'),
+          el('input', { className: 'ag-input ag-mono', type: 'number', min: 0, max: 2048, value: row.policy.holdbackChars ?? '',
+            onInput: e => { if (e.target.value === '') delete row.policy.holdbackChars; else row.policy.holdbackChars = Number(e.target.value); } })),
+        el('div', { className: 'ag-field' }, el('label', { className: 'ag-label' }, '失败处理策略'),
+          el('select', { className: 'ag-select', onChange: e => { if (e.target.value) row.policy.policyProfile = e.target.value; else delete row.policy.policyProfile; } },
+            ...['', 'strict', 'balanced', 'experimental-resilient'].map(value => el('option', { value, selected: (row.policy.policyProfile || '') === value }, value || '继承全局')))),
+      ),
+      el('div', { className: 'ag-btn-row' },
+        el('label', { className: 'ag-check' }, el('input', { type: 'checkbox', checked: row.policy.enabled !== false, onChange: e => { row.policy.enabled = e.target.checked; } }), '启用此路由审查'),
+        el('button', { type: 'button', className: 'ag-btn ag-btn-sm ag-btn-danger', onClick: () => { editor.routes.splice(index, 1); render(); } }, '删除覆盖'),
+      ),
+    )),
+    el('div', { className: 'ag-btn-row' },
+      el('button', { type: 'button', className: 'ag-btn', onClick: () => { editor.routes.push({ route: '', policy: {} }); render(); } }, '添加路由覆盖'),
+      el('button', { type: 'button', className: 'ag-btn', onClick: () => { state.moderationDraft = createModerationEditorDraft(state.moderationConfig); render(); } }, '放弃草稿，恢复已保存配置'),
+      el('button', { type: 'button', className: 'ag-btn ag-btn-primary', disabled: state.moderationSaving, onClick: saveConfig }, '保存策略配置'),
     ),
   );
 
@@ -1215,38 +1271,28 @@ function renderFenceEditor() {
   const cfg = state.fenceConfig;
   if (!cfg) return el('div', { className: 'ag-empty' }, '正在加载离线规则围栏配置…');
 
-  const draft = JSON.parse(JSON.stringify(cfg));
-  let keywordsText = (draft.blockedKeywords || []).join('\n');
-  let forbiddenText = (draft.forbiddenPatterns || []).join('\n');
-  let allowlistText = (draft.allowlistPatterns || []).join('\n');
-  let redactText = (draft.redactPatterns || [])
-    .map(item => (typeof item === 'string' ? item : `${item.pattern} => ${item.replacement || '[REDACTED]'}`))
-    .join('\n');
-
-  const parseLines = raw => raw.split('\n').map(s => s.trim()).filter(Boolean);
+  const editor = state.fenceDraft ||= createFenceEditorDraft(cfg);
+  const draft = editor.config;
 
   const saveFence = async () => {
+    if (state.fenceSaving) return;
     try {
-      const redactPatterns = parseLines(redactText).map(line => {
-        const idx = line.indexOf('=>');
-        if (idx > 0) {
-          return { pattern: line.slice(0, idx).trim(), replacement: line.slice(idx + 2).trim() || '[REDACTED]' };
-        }
-        return { pattern: line, replacement: '[REDACTED]' };
-      });
-      const payload = {
-        ...draft,
-        blockedKeywords: parseLines(keywordsText),
-        forbiddenPatterns: parseLines(forbiddenText),
-        allowlistPatterns: parseLines(allowlistText),
-        redactPatterns,
-      };
+      const payload = buildFenceEditorConfig(editor);
+      const submittedDraft = JSON.stringify(editor);
+      state.fenceSaving = true;
+      render();
       const res = await client.post('/api/fence/config', { config: payload });
       state.fenceConfig = res.config;
+      if (state.fenceDraft === editor && JSON.stringify(editor) === submittedDraft) {
+        state.fenceDraft = createFenceEditorDraft(res.config);
+      }
       state.fenceValidationError = null;
       setBanner('ok', '离线规则围栏策略已保存并同步至隔离引擎。');
     } catch (err) {
       setBanner('danger', `保存规则围栏失败：${err.message}`);
+    } finally {
+      state.fenceSaving = false;
+      render();
     }
   };
 
@@ -1256,7 +1302,7 @@ function renderFenceEditor() {
         el('h2', { className: 'ag-card-title' }, '离线确定性规则围栏 (Stage 1 · order: 10)'),
         el('p', { className: 'ag-card-desc' }, '零外部模型依赖，优先拦截密钥泄漏、身份证/银行卡 PII、常见越狱注入与危险命令。'),
       ),
-      el('button', { type: 'button', className: 'ag-btn ag-btn-primary', onClick: saveFence }, '保存围栏配置'),
+      el('button', { type: 'button', className: 'ag-btn ag-btn-primary', disabled: state.fenceSaving, onClick: saveFence }, '保存围栏配置'),
     ),
 
     state.fenceValidationError
@@ -1266,6 +1312,15 @@ function renderFenceEditor() {
     el('label', { className: 'ag-check' },
       el('input', { type: 'checkbox', checked: draft.enabled !== false, onChange: e => { draft.enabled = e.target.checked; } }),
       '启用离线规则围栏',
+    ),
+    el('div', { className: 'ag-field' },
+      el('label', { className: 'ag-label' }, '流式扣留窗口（32–2048 字符）'),
+      el('input', {
+        className: 'ag-input ag-mono', type: 'number', min: 32, max: 2048,
+        value: String(draft.streaming?.holdbackChars ?? 160),
+        onInput: e => { draft.streaming = { ...(draft.streaming || {}), holdbackChars: Number(e.target.value) }; },
+      }),
+      el('p', { className: 'ag-hint' }, '草稿在切换页面、主题和刷新状态时保留；保存后生效。'),
     ),
 
     el('div', { className: 'ag-grid-2' },
@@ -1315,20 +1370,34 @@ function renderFenceEditor() {
     el('div', { className: 'ag-grid-2' },
       el('div', { className: 'ag-field' },
         el('label', { className: 'ag-label' }, '自定义违禁词表 (blockedKeywords，每行一条)'),
-        el('textarea', { className: 'ag-textarea', value: keywordsText, onInput: e => { keywordsText = e.target.value; } }),
+        el('textarea', { className: 'ag-textarea', value: editor.keywordsText, onInput: e => { editor.keywordsText = e.target.value; } }),
       ),
       el('div', { className: 'ag-field' },
         el('label', { className: 'ag-label' }, '自定义阻断正则 (forbiddenPatterns，每行一条)'),
-        el('textarea', { className: 'ag-textarea', value: forbiddenText, onInput: e => { forbiddenText = e.target.value; } }),
-      ),
-      el('div', { className: 'ag-field' },
-        el('label', { className: 'ag-label' }, '自定义脱敏正则 (pattern => [REDACTED])'),
-        el('textarea', { className: 'ag-textarea', value: redactText, onInput: e => { redactText = e.target.value; } }),
+        el('textarea', { className: 'ag-textarea', value: editor.forbiddenText, onInput: e => { editor.forbiddenText = e.target.value; } }),
       ),
       el('div', { className: 'ag-field' },
         el('label', { className: 'ag-label' }, '豁免白名单正则 (allowlistPatterns，每行一条)'),
-        el('textarea', { className: 'ag-textarea', value: allowlistText, onInput: e => { allowlistText = e.target.value; } }),
+        el('textarea', { className: 'ag-textarea', value: editor.allowlistText, onInput: e => { editor.allowlistText = e.target.value; } }),
       ),
+    ),
+    el('h3', { className: 'ag-card-title' }, '自定义脱敏规则'),
+    el('p', { className: 'ag-hint' }, '分别编辑正则、替换文本和规则 ID；正则或替换文本中的 => 会原样保留。'),
+    ...editor.redactPatterns.map((row, index) => el('div', { className: 'ag-card ag-form' },
+      el('div', { className: 'ag-grid-3' },
+        el('div', { className: 'ag-field' }, el('label', { className: 'ag-label' }, '匹配正则'),
+          el('input', { className: 'ag-input ag-mono', value: row.pattern, onInput: e => { row.pattern = e.target.value; } })),
+        el('div', { className: 'ag-field' }, el('label', { className: 'ag-label' }, '替换文本'),
+          el('input', { className: 'ag-input ag-mono', value: row.replacement, onInput: e => { row.replacement = e.target.value; } })),
+        el('div', { className: 'ag-field' }, el('label', { className: 'ag-label' }, '规则 ID（可留空）'),
+          el('input', { className: 'ag-input ag-mono', value: row.ruleId, onInput: e => { row.ruleId = e.target.value; } })),
+      ),
+      el('button', { type: 'button', className: 'ag-btn ag-btn-sm ag-btn-danger', onClick: () => { editor.redactPatterns.splice(index, 1); render(); } }, '删除规则'),
+    )),
+    el('button', { type: 'button', className: 'ag-btn', onClick: () => { editor.redactPatterns.push({ pattern: '', replacement: '[REDACTED]', ruleId: '' }); render(); } }, '添加脱敏规则'),
+    el('div', { className: 'ag-btn-row' },
+      el('button', { type: 'button', className: 'ag-btn', onClick: () => { state.fenceDraft = createFenceEditorDraft(state.fenceConfig); render(); } }, '放弃草稿，恢复已保存配置'),
+      el('button', { type: 'button', className: 'ag-btn ag-btn-primary', disabled: state.fenceSaving, onClick: saveFence }, '保存围栏配置'),
     ),
   );
 }
@@ -2079,6 +2148,8 @@ function renderShell() {
           client.clearTabToken();
           if (disconnectSse) { disconnectSse(); disconnectSse = null; }
           state.sseConnected = false;
+          state.moderationDraft = null;
+          state.fenceDraft = null;
           await refreshAuthState();
         },
       }, '锁定并退出'),

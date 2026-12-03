@@ -40,12 +40,16 @@ export function getTabAuthHeader(req) {
   return String(req.headers[TAB_AUTH_HEADER] || '');
 }
 
-export function allowedHostsForPort(boundPort) {
-  return new Set([`127.0.0.1:${boundPort}`, `localhost:${boundPort}`, `[::1]:${boundPort}`]);
+export function allowedHostsForPort(boundPort, boundHost = null) {
+  const allowed = new Set([`127.0.0.1:${boundPort}`, `localhost:${boundPort}`, `[::1]:${boundPort}`]);
+  if (boundHost && isLoopbackHost(boundHost)) {
+    allowed.add(new URL(formatLoopbackOrigin(boundHost, boundPort)).host.toLowerCase());
+  }
+  return allowed;
 }
 
-export function allowedOriginsForPort(boundPort) {
-  return new Set([`http://127.0.0.1:${boundPort}`, `http://localhost:${boundPort}`, `http://[::1]:${boundPort}`]);
+export function allowedOriginsForPort(boundPort, boundHost = null) {
+  return new Set([...allowedHostsForPort(boundPort, boundHost)].map(host => `http://${host}`));
 }
 
 export function formatLoopbackOrigin(host, port) {
@@ -54,12 +58,12 @@ export function formatLoopbackOrigin(host, port) {
   return `http://${formattedHost}:${port}`;
 }
 
-export function verifyHostForPort(req, boundPort) {
-  return allowedHostsForPort(boundPort).has(String(req.headers.host || '').toLowerCase());
+export function verifyHostForPort(req, boundPort, boundHost = null) {
+  return allowedHostsForPort(boundPort, boundHost).has(String(req.headers.host || '').toLowerCase());
 }
 
-export function verifyOriginForPort(req, boundPort) {
-  return allowedOriginsForPort(boundPort).has(String(req.headers.origin || '').toLowerCase());
+export function verifyOriginForPort(req, boundPort, boundHost = null) {
+  return allowedOriginsForPort(boundPort, boundHost).has(String(req.headers.origin || '').toLowerCase());
 }
 
 export function verifyFetchSiteSameOriginOrNone(req, allowTopNavigation = false) {
