@@ -15,7 +15,7 @@
   - Extension plugins use the public `@aegis/shared` SDK and its exported subpaths. The alias resolves to the same implementation as internal `@aegis-core/shared`, preserving the identity of classes, validation markers, and the secret-binding Symbol.
 - **Two-Stage Out-of-Process Fail-Closed Pipeline**
   1. **Stage 1 · Rule Fence (`@aegis/plugin-rule-fence`, `order: 10`)**: Deterministic offline Python loopback worker with zero model dependencies — detects cloud API secrets (AWS, OpenAI, GitHub, PEM, Slack, DB URIs), PII (GB 11643-1999 checksum IDs, Luhn payment cards, mobile numbers), prompt-injection signatures, destructive commands, plus custom keywords, regex blocks, redaction rules, and allowlists.
-  2. **Stage 2 · Multimodal LLM Guard (`@aegis/plugin-llm-guard`, `order: 50`)**: Isolated Python loopback engine supporting Local Guard classifiers (Llama Guard 3, ShieldGemma, Ollama), Zero-Tool Canary Inducement Probes, Cloud safety providers (OpenAI-compatible, HTTPS Webhook, Aliyun Green 2.0, Tencent TMS/IMS/AMS, Baidu AIP), gray-zone hybrid tiering, and offline JSONL comparative evaluation.
+  2. **Stage 2 · Multimodal LLM Guard (`@aegis/plugin-llm-guard`, `order: 50`)**: Isolated Python loopback engine supporting Local Guard classifiers (Llama Guard 3, ShieldGemma, Ollama), Zero-Tool Canary Inducement Probes, Cloud safety providers (OpenAI-compatible, HTTPS Webhook, Aliyun text PLUS with image review / AI Guardrails, Tencent TMS/IMS/AMS, Baidu AIP), gray-zone hybrid tiering, and offline JSONL comparative evaluation.
 - **Full Gateway Modes & Observability**
   - **Standalone Moderation APIs**: `POST /v1/inspect`, `POST /v1/inspect/stream`, and OpenAI-compatible `POST /v1/moderations`.
   - **OpenAI-Compatible Reverse Proxy**: `POST /v1/chat/completions` supporting non-streaming filtering/redaction and real-time SSE holdback buffers (`streaming.holdbackChars` with `perRouteOverrides` and independent holdback in both stages; the legacy `deduplicateUpstreamHoldback` option no longer reduces Stage 2 holdback) that abort upstream streams immediately upon mid-stream violations (`finish_reason: "content_filter"`). `proxy-contract.mjs` also provides `normalizeChatCompletionRequest(..., { allowMultimodalInputs: true })` for strict allowlisted inline raster images.
@@ -75,6 +75,35 @@ pnpm run eval       # 60-sample offline JSONL policy evaluator
 pnpm run test:ci && pnpm run build:console  # CI-equivalent suite + deterministic console bundle
 python3 -B scripts/smoke-cloud-providers.py --dry-run  # Cloud provider live smoke script (safe skip without secrets)
 ```
+
+---
+
+## Aliyun text and image review
+
+Keep `cloudProvider: "aliyun-green"` in the console policy or SDK moderation configuration and select the matching API set with `aliyunApiFamily`. The default remains `local-only` with `cloudOptIn: false`; cloud review requires explicit opt-in and a routing mode that invokes a cloud backend.
+
+| `aliyunApiFamily` | Text input / output | Images |
+| --- | --- | --- |
+| `content-security` (default) | `TextModerationPlus`: `llm_query_moderation` / `llm_response_moderation` | `ImageModeration`: `aigcCheck` |
+| `ai-guardrails` | `MultiModalGuard`: `query_security_check` / `response_security_check` | `MultiModalGuardForBase64`: image or joint text/image checks |
+
+```json
+{
+  "mode": "cloud-first",
+  "cloudOptIn": true,
+  "cloudProvider": "aliyun-green",
+  "aliyunApiFamily": "content-security",
+  "cloudRegion": "cn-shanghai"
+}
+```
+
+The selected family provides both text and image checks. API errors do not switch to the other family. The PLUS image route obtains temporary STS credentials, uploads validated image bytes with an OSS V4 signed request, and requests image review. The long-lived Green secret is never sent to OSS; credentials and images are not written to local files. The official temporary-image workflow documents a 30-minute retention period. This route currently supports the Shanghai, Beijing, Hangzhou, Shenzhen and Chengdu regions.
+
+The Aliyun adapter accepts at most one fully decoded, single-frame image per inspection. Images enter through the standalone inspection API or SDK; the `/v1/chat/completions` HTTP proxy retains its text-only allowlist.
+
+The adapter's release policy accepts only an explicit `RiskLevel: none` for Content Security, so `low` is also blocked; Guardrails requires `pass`. The host verifies the returned API family, completed calls and text/image coverage. Upgrade the plugin and Worker together: missing evidence from a stale Worker cannot authorize release. Detection dimensions still depend on cloud account configuration.
+
+See the [LLM plugin guide](plugins/llm-guard/README.md#aliyun-api-families) for protocols, upload boundaries and official references. Normal tests use offline fixtures. The manual `plugins/llm-guard/test/aliyun_live_smoke.py` script requires `--live`, accepts `--api-family` and can include an image with `--include-image`; its availability does not establish successful live-account validation.
 
 ---
 

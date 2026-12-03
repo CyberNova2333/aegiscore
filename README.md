@@ -14,7 +14,7 @@
   - 扩展插件使用公共 SDK 入口 `@aegis/shared` 及其导出的子路径；它与内部 `@aegis-core/shared` 解析到同一实现，保持类、校验标记与密钥绑定 Symbol 的运行时身份一致。
 - **两阶段进程外隔离审查流水线（Fail-Closed）**
   1. **Stage 1 · 离线规则围栏 (`@aegis/plugin-rule-fence`, `order: 10`)**：独立 Python 环回进程，零模型依赖、毫秒级拦截云密钥泄漏（AWS / OpenAI / GitHub / PEM / Slack / DB URI）、个人敏感信息 PII（GB 11643-1999 身份证校验、Luhn 银行卡、中国手机号）、高置信提示词注入与破坏性系统命令，并支持自定义关键词、正则阻断、脱敏改写与豁免白名单。
-  2. **Stage 2 · 多模态 LLM 审查引擎 (`@aegis/plugin-llm-guard`, `order: 50`)**：独立 Python 环回进程，支持本地护栏模型（Llama Guard 3 / ShieldGemma / Ollama）、Zero-Tool 金丝雀防诱导探针（Canary Probe）、多云端内容安全 API（OpenAI 兼容、自定义 HTTPS Webhook、阿里云内容安全 2.0、腾讯云 TMS/IMS/AMS、百度智能云）与灰区混合分层路由。
+  2. **Stage 2 · 多模态 LLM 审查引擎 (`@aegis/plugin-llm-guard`, `order: 50`)**：独立 Python 环回进程，支持本地护栏模型（Llama Guard 3 / ShieldGemma / Ollama）、Zero-Tool 金丝雀防诱导探针（Canary Probe）、多云端内容安全 API（OpenAI 兼容、自定义 HTTPS Webhook、阿里云文本 PLUS 与配套图片审核／AI 安全护栏、腾讯云 TMS/IMS/AMS、百度智能云）与灰区混合分层路由。
 - **全功能网关接入模式**
   - **独立审查 API**：`POST /v1/inspect`、`POST /v1/inspect/stream`、OpenAI 兼容 `POST /v1/moderations`。
   - **OpenAI 兼容文本反向代理**：`POST /v1/chat/completions`（非流式自动脱敏/阻断；流式 SSE 滑动扣留窗口支持 `holdbackChars` 路由级覆盖与双阶段独立安全窗口（`deduplicateUpstreamHoldback` 兼容保留，当前不减少第二阶段窗口），发现跨分片违规立即中止上游并下发 `finish_reason: "content_filter"`，避免违规尾部泄漏）；`proxy-contract.mjs` 同时提供显式 `normalizeChatCompletionRequest(..., { allowMultimodalInputs: true })` 受控内联光栅图白名单能力。
@@ -183,6 +183,35 @@ pnpm run eval
 # 云端审查接口真实联调冒烟脚本（无环境变量凭据时默认安全跳过）
 python3 -B scripts/smoke-cloud-providers.py --dry-run
 ```
+
+---
+
+## 阿里云文字与图片审核
+
+在控制台策略配置或 SDK 审核配置中保留 `cloudProvider: "aliyun-green"`，用 `aliyunApiFamily` 选择配套接口。默认仍为 `local-only`、`cloudOptIn: false`；选择阿里云时需显式开启云审查，并配置可调用云后端的路由模式。
+
+| `aliyunApiFamily` | 文字输入／输出 | 图片 |
+| --- | --- | --- |
+| `content-security`（默认） | `TextModerationPlus`：`llm_query_moderation` / `llm_response_moderation` | `ImageModeration`：`aigcCheck` |
+| `ai-guardrails` | `MultiModalGuard`：`query_security_check` / `response_security_check` | `MultiModalGuardForBase64`：图片或图文安全检测 |
+
+```json
+{
+  "mode": "cloud-first",
+  "cloudOptIn": true,
+  "cloudProvider": "aliyun-green",
+  "aliyunApiFamily": "content-security",
+  "cloudRegion": "cn-shanghai"
+}
+```
+
+文字与图片能力使用同一个显式选择，不会因所选 API 失败而切换到另一家族。PLUS 图片路线获取临时 STS 凭据并通过 OSS V4 上传已验证的图片，再提交审核；长期 Green 密钥不用于上传，凭据与图片均不在本机落盘。阿里云官方临时图片流程标注文件保留 30 分钟。此路线目前支持上海、北京、杭州、深圳、成都五个国内地域。
+
+阿里云后端每次接受至多一张已完整解码的单帧图片。图片可以通过独立审查接口或 SDK 进入；当前 `/v1/chat/completions` HTTP 代理仍采用文本白名单，新增云图片后端不改变该入口契约。
+
+本地放行策略对内容安全只接受明确的 `RiskLevel: none`，`low` 也会阻断；护栏只接受 `pass`。宿主会检查 Worker 返回的接口家族、审核调用和文字／图片覆盖，旧 Worker 缺少证据时不能放行。升级时应同步插件与 Worker。账号检测维度仍需在阿里云控制台配置。
+
+配套协议、图片上传边界和官方文档见 [LLM 插件说明](plugins/llm-guard/README.md#aliyun-api-families)。常规测试仅使用离线 fixture；手动云验证脚本 `plugins/llm-guard/test/aliyun_live_smoke.py` 必须显式传入 `--live`，并以 `--api-family` 选择路线、`--include-image` 加入图片测试。当前未据此宣称真实云账号联调通过。
 
 ---
 
