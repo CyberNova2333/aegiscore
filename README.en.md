@@ -17,7 +17,7 @@
   2. **Stage 2 · Multimodal LLM Guard (`@aegis-core/plugin-llm-guard`, `order: 50`)**: Isolated Python loopback engine supporting Local Guard classifiers (Llama Guard 3, ShieldGemma, Ollama), Zero-Tool Canary Inducement Probes, Cloud safety providers (OpenAI-compatible, HTTPS Webhook, Aliyun Green 2.0, Tencent TMS/IMS/AMS, Baidu AIP), gray-zone hybrid tiering, and offline JSONL comparative evaluation.
 - **Full Gateway Modes & Observability**
   - **Standalone Moderation APIs**: `POST /v1/inspect`, `POST /v1/inspect/stream`, and OpenAI-compatible `POST /v1/moderations`.
-  - **OpenAI-Compatible Reverse Proxy**: `POST /v1/chat/completions` supporting non-streaming filtering/redaction and real-time SSE holdback buffers (`streaming.holdbackChars` with `perRouteOverrides` and opt-in `deduplicateUpstreamHoldback` TTFB optimization) that abort upstream streams immediately upon mid-stream violations (`finish_reason: "content_filter"`). `proxy-contract.mjs` also provides `normalizeChatCompletionRequest(..., { allowMultimodalInputs: true })` for strict allowlisted inline raster images.
+  - **OpenAI-Compatible Reverse Proxy**: `POST /v1/chat/completions` supporting non-streaming filtering/redaction and real-time SSE holdback buffers (`streaming.holdbackChars` with `perRouteOverrides` and independent holdback in both stages; the legacy `deduplicateUpstreamHoldback` option no longer reduces Stage 2 holdback) that abort upstream streams immediately upon mid-stream violations (`finish_reason: "content_filter"`). `proxy-contract.mjs` also provides `normalizeChatCompletionRequest(..., { allowMultimodalInputs: true })` for strict allowlisted inline raster images.
   - **Metrics & Worker Self-Healing**: Admin-authenticated `GET /v1/metrics` reports pipeline latency quantiles (`p50`/`p95`/`p99`), request counters, and worker health in JSON or Prometheus text format (`?format=prometheus`). Node service managers enforce `AEGIS_WORKER_MAX_RSS_MB` (default `512`) and cleanly recycle idle Python workers exceeding the RSS ceiling.
   - **Node.js SDK**: Embed directly via `startAegisDaemon` and `createModerationDispatchPipeline`.
 - **Automated Global / Per-Channel / Per-Conversation Threshold Alerting**
@@ -35,7 +35,7 @@
 
 - **Node.js** `>= 24`
 - **pnpm** `12.x`
-- **Python** `>= 3.10` (standard library only for core engines and tests; optional extras in `pyproject.toml`: `pip install -e ".[media]"` for `Pillow` image decoding, `".[regex]"` for linear-time `google-re2`, or `".[all]"`. Set `AEGIS_SANDBOX_PDF_EXTRACT=1` to opt into isolated `-B -I` subprocess PDF extraction)
+- **Python** `>= 3.10` (standard library only for core engines and tests; optional extras in `pyproject.toml`: `pip install -e ".[media]"` for `Pillow` image decoding, `".[regex]"` for optional `google-re2` (also set `AEGIS_FENCE_USE_RE2=1`), `".[pdf]"` for `pypdf`, or `".[all]"`. Set `AEGIS_SANDBOX_PDF_EXTRACT=1` to opt into isolated `-B -I` subprocess text-only PDF extraction; images, attachments, actions and drawing operators remain blocked)
 
 ---
 
@@ -50,6 +50,8 @@ pnpm run build:console
 pnpm run preview
 ```
 
+Raster inspection requires Pillow even before cloud dispatch: MIME/magic, complete decoding and single-frame checks are mandatory. Custom regex requests run in isolated short-lived processes (up to four concurrent, three-second wall deadline) and fail closed on resource exhaustion. Console policy drafts stay in page memory across tab/theme/status refreshes, with separate pattern/replacement/rule-ID fields and route holdback controls.
+
 For persistent production-style local operation:
 
 ```bash
@@ -59,6 +61,8 @@ pnpm run start -- --state-dir ~/.aegis-core --require-frozen-rpm
 ```
 
 ---
+
+Frozen manifests now hash each root plugin’s complete `src/` tree, including its contract. Regenerate `rpm.json` from verified source after upgrading; old entry-only manifests are rejected.
 
 ## Verification & Testing
 
@@ -84,4 +88,4 @@ Production application requests require a configured GATEWAY_API_KEY. A separate
 
 ### Text proxy security profile
 
-The current `/v1/chat/completions` endpoint permits only an explicitly bounded text-message and single-choice profile. Unsupported content types, tool calls and arbitrary request fields are rejected. Upstream output is reconstructed from reviewed text and limited structured metadata. SSE inspection is sequential and backpressured, with an 8 MiB aggregate limit, 256 KiB event limit and 8192 data-event limit. A terminal marker is required; failures must not masquerade as normal completion. Gateway authorization credentials are never forwarded upstream; legacy `forwardAuthHeader` is normalized off. Multimodal inspection remains a separate capability requiring coverage validation.
+Global holdback accepts `32..2048` characters; route overrides accept `0..2048`. Explicit zero disables LLM-stage lookahead on that route, and finite windows cannot guarantee arbitrary-length semantic correlation. The current `/v1/chat/completions` endpoint permits only an explicitly bounded text-message and single-choice profile. Unsupported content types, tool calls and arbitrary request fields are rejected. Upstream output is reconstructed from reviewed text and limited structured metadata. SSE inspection is sequential and backpressured, with an 8 MiB aggregate limit, 256 KiB event limit and 8192 data-event limit. A terminal marker is required; failures must not masquerade as normal completion. Gateway authorization credentials are never forwarded upstream; legacy `forwardAuthHeader` is normalized off. Multimodal inspection remains a separate capability requiring coverage validation.
