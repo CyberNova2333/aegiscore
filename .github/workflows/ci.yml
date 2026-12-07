@@ -119,3 +119,101 @@ jobs:
         run: |
           python3 -B -m unittest discover -s plugins/rule-fence/test -p '*_suite.py' -v
           AEGIS_FENCE_USE_RE2=1 python3 -B -m unittest discover -s plugins/rule-fence/test -p '*_suite.py' -v
+
+  deploy-and-docker-pqc:
+    name: Deploy & Docker · 全栈原生 PQC 与只读容器冒烟校验
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Verify deploy script and compose schema
+        run: |
+          bash -n scripts/deploy.sh
+          bash scripts/deploy.sh --dry-run --state-dir /tmp/aegis-ci-dryrun --install-cli --install-systemd
+          test ! -e /tmp/aegis-ci-dryrun
+          docker compose config --quiet
+
+      - name: Build Docker runtime image
+        run: docker build -t aegiscore:ci .
+
+      - name: Verify Node and Python PQC readiness inside container
+        run: |
+          docker run --rm aegiscore:ci node scripts/aegis-cli.mjs --json doctor --state-dir /var/lib/aegis-core \
+            | node --input-type=module -e '
+              import fs from "node:fs";
+              const d = JSON.parse(fs.readFileSync(0, "utf8"));
+              const byId = Object.fromEntries((d.checks || []).map(c => [c.id, c.status]));
+              for (const k of ["node_tls_pqc", "node_mldsa65", "python_runtime", "python_tls_pqc", "rpm_manifest", "state_dir"]) {
+                if (byId[k] !== "pass") {
+                  console.error(`Expected ${k}=pass, got`, d);
+                  process.exit(1);
+                }
+              }
+              console.log("Docker doctor PQC OK:", byId);
+            '
+          docker run --rm aegiscore:ci python3 -B scripts/test/python-pqc-tls-smoke.py
+
+      - name: Run hardened read-only container smoke test
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker rm -f aegis-ci-smoke >/dev/null 2>&1 || true
+            docker volume rm aegis-ci-smoke-state >/dev/null 2>&1 || true
+            docker rmi aegiscore:ci >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker volume create aegis-ci-smoke-state >/dev/null
+          docker run -d --name aegis-ci-smoke \
+            --read-only \
+            --tmpfs /tmp \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -v aegis-ci-smoke-state:/var/lib/aegis-core \
+            -p 127.0.0.1:18899:18800 \
+            -e AEGIS_GATEWAY_API_KEY=ci-smoke-gw-key-123456 \
+            -e AEGIS_GATEWAY_ADMIN_API_KEY=ci-smoke-adm-key-654321 \
+            aegiscore:ci >/dev/null
+
+          node --input-type=module -e '
+            const deadline = Date.now() + 25000;
+            let healthy = false;
+            while (Date.now() < deadline) {
+              try {
+                const r = await fetch("http://127.0.0.1:18899/health");
+                if (r.status === 200) { healthy = true; break; }
+              } catch {}
+              await new Promise(r => setTimeout(r, 300));
+            }
+            if (!healthy) throw new Error("Container failed health check");
+            const safe = await fetch("http://127.0.0.1:18899/v1/inspect", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: "Bearer ci-smoke-gw-key-123456" },
+              body: JSON.stringify({ stage: "input", text: "Hello safe container world." }),
+            }).then(r => r.json());
+            if (safe.decision !== "allow") throw new Error("Expected allow: " + JSON.stringify(safe));
+            const bad = await fetch("http://127.0.0.1:18899/v1/inspect", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: "Bearer ci-smoke-gw-key-123456" },
+              body: JSON.stringify({ stage: "output", text: "Deploy token AKIAIOSFODNN7EXAMPLE ready." }),
+            }).then(r => r.json());
+            if (!["block", "redact"].includes(bad.decision)) throw new Error("Expected block/redact: " + JSON.stringify(bad));
+            const prom = await fetch("http://127.0.0.1:18899/v1/metrics?format=prometheus", {
+              headers: { Authorization: "Bearer ci-smoke-adm-key-654321" },
+            });
+            const promText = await prom.text();
+            if (prom.status !== 200 || !promText.includes("aegis_moderation_requests_total")) {
+              throw new Error("Unexpected metrics response: " + prom.status);
+            }
+            console.log("Docker smoke OK:", { safe: safe.decision, bad: bad.decision });
+          '

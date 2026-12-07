@@ -41,6 +41,9 @@
     '
     pnpm run build:console
     git diff --exit-code packages/console/dist/
+    bash -n scripts/deploy.sh
+    bash scripts/deploy.sh --dry-run --state-dir /tmp/aegis-cnb-dryrun
+    test ! -e /tmp/aegis-cnb-dryrun
 
 .check-python-media: &check-python-media
   name: Python 3.12 含 Pillow/PDF/RE2 全量媒体校验 (0 skipped)
@@ -66,6 +69,13 @@
     python3 -B -m unittest discover -s plugins/rule-fence/test -p '*_suite.py' -v
     AEGIS_FENCE_USE_RE2=1 python3 -B -m unittest discover -s plugins/rule-fence/test -p '*_suite.py' -v
 
+.check-python-pqc: &check-python-pqc
+  name: Python 3.15 出站 HTTPS PQC (TLS 1.3 + X25519MLKEM768) 握手与拒降级验证
+  image: python:3.15-slim-trixie
+  script: |
+    set -eu
+    python3 -B scripts/test/python-pqc-tls-smoke.py
+
 main:
   push:
     - name: 主分支推送自动化质检
@@ -78,6 +88,7 @@ main:
       stages:
         - *check-workspace
         - *check-python-media
+        - *check-python-pqc
 
   pull_request:
     - name: PR 自动化质检
@@ -87,6 +98,7 @@ main:
       stages:
         - *check-workspace
         - *check-python-media
+        - *check-python-pqc
 
   web_trigger_check:
     - name: 手动运行全量质检
@@ -96,3 +108,4 @@ main:
       stages:
         - *check-workspace
         - *check-python-media
+        - *check-python-pqc
