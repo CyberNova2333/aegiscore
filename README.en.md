@@ -33,11 +33,43 @@
 
 ---
 
+## Architecture Overview
+
+```text
+Client / App
+     │
+     ▼
+┌────────────────────────────────────────────────────────────────────┐
+│  @aegis-core/gateway (in-process-root · default 127.0.0.1:18800)   │
+│  /v1/inspect · /v1/inspect/stream · /v1/moderations                │
+│  /v1/chat/completions (OpenAI-compatible text proxy + SSE holdback)│
+└───────────────────────────────┬────────────────────────────────────┘
+                                │ Cordis 4 MechanismSlot (non-replaceable)
+                                ▼
+┌────────────────────────────────────────────────────────────────────┐
+│  @aegis-core/kernel (Cordis 4 + RPM verify + KernelGuard + Policy) │
+├─────────────────────────────────┬──────────────────────────────────┤
+│ Stage 1 (order: 10)             │ Stage 2 (order: 50)              │
+│ @aegis/plugin-rule-fence        │ @aegis/plugin-llm-guard          │
+│ [out-of-process Python]         │ [out-of-process Python]          │
+│ Secrets/PII/Injection/RCE/Regex │ Local Guard / Canary / Cloud APIs│
+└─────────────────────────────────┴──────────────────────────────────┘
+                                ▲
+                                │ Callbacks & 0600 stores only
+┌───────────────────────────────┴────────────────────────────────────┐
+│  @aegis-core/console (in-process-root · default 127.0.0.1:18897)   │
+│  Zero-CDN bundle · PassKey/scrypt · Playground · Ollama · Vault    │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
 ## Requirements
 
-- **Node.js** `>= 24`
+- **Node.js** `>= 24` (built-in `node:sqlite` & `node:test`, native TLS 1.3 `X25519MLKEM768` & `ML-DSA-65` AKP support)
 - **pnpm** `12.x`
 - **Python** `>= 3.10` (standard library only for core engines and tests; optional extras in `pyproject.toml`: `pip install -e ".[media]"` for `Pillow` image decoding, `".[regex]"` for optional `google-re2` (also set `AEGIS_FENCE_USE_RE2=1`), `".[pdf]"` for `pypdf`, or `".[all]"`. Set `AEGIS_SANDBOX_PDF_EXTRACT=1` to opt into isolated `-B -I` subprocess text-only PDF extraction; images, attachments, actions and drawing operators remain blocked)
+- **Outbound HTTPS (`TLS 1.3 + X25519MLKEM768`)**: Both the Node gateway and Python LLM worker enforce hybrid post-quantum TLS 1.3 without silent downgrade. If system Python links an older OpenSSL lacking `X25519MLKEM768`, point `AEGIS_PYTHON_PATH` to a compatible interpreter (see [Gateway Outbound HTTPS](./packages/gateway/README.md#outbound-https) and [LLM Guard Runtime](./plugins/llm-guard/README.md#outbound-https-runtime)).
 
 ---
 
@@ -65,6 +97,19 @@ pnpm run start -- --state-dir ~/.aegis-core --require-frozen-rpm
 ---
 
 Frozen manifests now hash each root plugin’s complete `src/` tree, including its contract. Regenerate `rpm.json` from verified source after upgrading; old entry-only manifests are rejected.
+
+## Workspace Structure
+
+| Path | Package | Responsibility |
+| --- | --- | --- |
+| `packages/shared` | `@aegis-core/shared` / `@aegis/shared` | Zero-dependency contracts, validators, network SSRF policy, and config schemas |
+| `packages/kernel` | `@aegis-core/kernel` | Cordis 4 microkernel launcher, `KernelGuard`, RPM verification, `PolicyTree`, and layering checks |
+| `packages/gateway` | `@aegis-core/gateway` | Moderation pipeline, HTTP API, OpenAI proxy, SQLite injection alerts, Ollama manager, and 0600 secrets vault |
+| `packages/console` | `@aegis-core/console` | Single-origin loopback console server, PassKey/scrypt auth, and `esbuild` offline web bundle |
+| `plugins/rule-fence` | `@aegis/plugin-rule-fence` | Stage 1 out-of-process deterministic offline rule fence (`order: 10`) |
+| `plugins/llm-guard` | `@aegis/plugin-llm-guard` | Stage 2 out-of-process multimodal LLM moderation engine & offline evaluator (`order: 50`) |
+
+---
 
 ## Verification & Testing
 

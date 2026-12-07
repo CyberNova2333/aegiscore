@@ -64,9 +64,10 @@ Client / App
 
 ## 环境要求
 
-- **Node.js** `>= 24`（内置 `node:sqlite` 与 `node:test`）
+- **Node.js** `>= 24`（内置 `node:sqlite` 与 `node:test`；需支持原生 TLS 1.3 `X25519MLKEM768` 与 WebAuthn `ML-DSA-65` AKP 公钥导入）
 - **pnpm** `12.x`
 - **Python** `>= 3.10`（纯标准库即可运行核心引擎与单元测试；可选依赖见 `pyproject.toml`：`pip install -e ".[media]"` 启用 `Pillow` 深度图片解码，`".[regex]"` 安装可选 `google-re2`（同时设 `AEGIS_FENCE_USE_RE2=1`），`".[pdf]"` 安装 PDF 提取器 `pypdf`，`".[all]"` 安装全部可选增强组件；另支持 `AEGIS_SANDBOX_PDF_EXTRACT=1` 启用独立 `-B -I` 子进程纯文本 PDF 提取沙箱；图像、附件、主动动作与绘图内容继续阻断）
+- **出站 HTTPS（TLS 1.3 + `X25519MLKEM768`）**：网关与云端审核 Worker 的 HTTPS 出站均强制启用混合后量子密钥交换且禁止静默降级；如系统默认 Python 所链接的 OpenSSL 不支持 `X25519MLKEM768`，请通过 `AEGIS_PYTHON_PATH` 指定支持该组的解释器（详见 [Gateway 说明](./packages/gateway/README.md#outbound-https) 与 [LLM 插件说明](./plugins/llm-guard/README.md#outbound-https-runtime)）。
 
 ---
 
