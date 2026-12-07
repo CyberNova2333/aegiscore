@@ -25,7 +25,7 @@ import {
 } from './http-security.mjs';
 import { CONSOLE_PREVIEW_LOCKED_COOKIE, CONSOLE_SID_COOKIE } from './session-broker.mjs';
 import { BRAND_ICON_SVG, loadBuiltAsset, renderConsoleHtml } from './html.mjs';
-import { toBase64Url, verifyAuthenticationResponse, verifyRegistrationResponse } from './webauthn.mjs';
+import { PASSKEY_ALGORITHM, toBase64Url, verifyAuthenticationResponse, verifyRegistrationResponse } from './webauthn.mjs';
 import {
   enrollPasskeySync,
   publicWebUiAuthSummary,
@@ -434,7 +434,7 @@ export async function createUnifiedConsoleServer({
             name: safeUserLabel(),
             displayName: 'AegisCore Owner',
           },
-          pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -35 }, { type: 'public-key', alg: -257 }, { type: 'public-key', alg: -8 }],
+          pubKeyCredParams: [{ type: 'public-key', alg: PASSKEY_ALGORITHM }],
           timeout: 120000,
           attestation: 'none',
           authenticatorSelection: { userVerification: 'required', residentKey: 'preferred' },

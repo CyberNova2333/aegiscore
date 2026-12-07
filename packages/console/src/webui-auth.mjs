@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Private 0600 console authentication store: PassKey (WebAuthn), scrypt strong password, single-use setup tickets.
+import { PASSKEY_ALGORITHM } from './webauthn.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -453,6 +454,9 @@ export async function setStrongPasswordAsync(stateDir, { password, setupToken, a
 }
 
 export function enrollPasskeySync(stateDir, { credential, label = 'Local PassKey', requirePrivateState = true } = {}) {
+  if (credential?.alg !== PASSKEY_ALGORITHM || crypto.createPublicKey(credential.publicKeyPem).asymmetricKeyType !== 'ml-dsa-65') {
+    throw new Error('New PassKeys require an ML-DSA-65 credential.');
+  }
   const rec = readWebUiAuthSync(stateDir, { requirePrivateState });
   if (rec.error) throw new Error(rec.error);
   if (rec.passkeys.length >= MAX_PASSKEYS) throw new Error(`Maximum of ${MAX_PASSKEYS} PassKeys reached.`);

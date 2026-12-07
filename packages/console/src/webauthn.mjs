@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Zero-dependency RFC 8949 CBOR/COSE WebAuthn PassKey verifier (ES256, ES384, RS256, Ed25519).
+// Zero-dependency RFC 8949 CBOR/COSE WebAuthn PassKey verifier.
 import crypto from 'node:crypto';
 
 export function toBase64Url(buffer) {
@@ -114,44 +114,27 @@ export function decodeCborPrefix(buffer) {
   return decodeCborInternal(buffer, { allowTrailing: true });
 }
 
+// RFC 9964 uses COSE algorithm -49 for ML-DSA-65 and AKP key type 7.
+export const PASSKEY_ALGORITHM = -49;
+
 export function cosePublicKeyToPem(coseMap) {
   if (!(coseMap instanceof Map)) throw new Error('Invalid COSE public key.');
-  const kty = coseMap.get(1);
-  const alg = coseMap.get(3);
-
-  if (kty === 2 && (alg === -7 || alg === -35)) {
-    const crv = coseMap.get(-1);
-    const x = coseMap.get(-2);
-    const y = coseMap.get(-3);
-    const expectedCrv = alg === -7 ? 1 : 2;
-    const coordLen = alg === -7 ? 32 : 48;
-    const crvName = alg === -7 ? 'P-256' : 'P-384';
-    if (crv !== expectedCrv || !Buffer.isBuffer(x) || !Buffer.isBuffer(y) || x.length !== coordLen || y.length !== coordLen) {
-      throw new Error('Invalid EC2 COSE key parameters.');
-    }
-    const keyObj = crypto.createPublicKey({ key: { kty: 'EC', crv: crvName, x: toBase64Url(x), y: toBase64Url(y) }, format: 'jwk' });
-    return { alg, publicKeyPem: keyObj.export({ type: 'spki', format: 'pem' }) };
+  if (coseMap.get(1) !== 7 || coseMap.get(3) !== PASSKEY_ALGORITHM) {
+    throw new Error('New PassKeys require an authenticator supporting ML-DSA-65.');
   }
-
-  if (kty === 3 && alg === -257) {
-    const n = coseMap.get(-1);
-    const e = coseMap.get(-2);
-    if (!Buffer.isBuffer(n) || !Buffer.isBuffer(e) || n.length < 256 || !e.length || e.length > 8) {
-      throw new Error('Invalid or undersized RSA COSE key.');
-    }
-    const keyObj = crypto.createPublicKey({ key: { kty: 'RSA', n: toBase64Url(n), e: toBase64Url(e) }, format: 'jwk' });
-    return { alg, publicKeyPem: keyObj.export({ type: 'spki', format: 'pem' }) };
+  const pub = coseMap.get(-1);
+  if (!Buffer.isBuffer(pub) || pub.length !== 1952 || coseMap.has(-2)) {
+    throw new Error('Invalid ML-DSA-65 public key.');
   }
-
-  if (kty === 1 && alg === -8) {
-    const crv = coseMap.get(-1);
-    const x = coseMap.get(-2);
-    if (crv !== 6 || !Buffer.isBuffer(x) || x.length !== 32) throw new Error('Invalid Ed25519 COSE key parameters.');
-    const keyObj = crypto.createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: toBase64Url(x) }, format: 'jwk' });
-    return { alg, publicKeyPem: keyObj.export({ type: 'spki', format: 'pem' }) };
+  try {
+    const key = crypto.createPublicKey({
+      key: { kty: 'AKP', alg: 'ML-DSA-65', pub: toBase64Url(pub) },
+      format: 'jwk',
+    });
+    return { alg: PASSKEY_ALGORITHM, publicKeyPem: key.export({ type: 'spki', format: 'pem' }) };
+  } catch (cause) {
+    throw new Error('Cannot import this ML-DSA-65 credential. Check that the Node.js runtime supports AKP public keys.', { cause });
   }
-
-  throw new Error(`Unsupported WebAuthn key algorithm (kty=${String(kty)}, alg=${String(alg)}).`);
 }
 
 export function parseAuthenticatorData(authDataBytes) {
@@ -233,8 +216,11 @@ export function verifyAuthenticationResponse({ credential, storedPasskey, expect
   const { clientDataBytes } = parseAndVerifyClientData(credential.response.clientDataJSON, { expectedType: 'webauthn.get', expectedChallenge, allowedOrigins });
   const authDataBytes = fromBase64Url(credential.response.authenticatorData);
   const signature = fromBase64Url(credential.response.signature);
+  if (storedPasskey.alg === PASSKEY_ALGORITHM ? signature.length !== 3309 : signature.length > 2048) {
+    throw new Error('Invalid PassKey signature length.');
+  }
+  if (authDataBytes[32] & 0x40) throw new Error('Attested credential data is not permitted in authentication assertions.');
   const authData = parseAuthenticatorData(authDataBytes);
-  if (authData.at) throw new Error('Attested credential data is not permitted in authentication assertions.');
   const expectedHash = crypto.createHash('sha256').update(expectedRpId).digest();
   if (!crypto.timingSafeEqual(authData.rpIdHash, expectedHash)) throw new Error('WebAuthn RP ID mismatch.');
   if (!authData.up || !authData.uv) throw new Error('PassKey authentication requires User Presence and User Verification.');
@@ -245,6 +231,7 @@ export function verifyAuthenticationResponse({ credential, storedPasskey, expect
   const signedPayload = Buffer.concat([authDataBytes, clientHash]);
   const keyObj = crypto.createPublicKey(storedPasskey.publicKeyPem);
   const algSpec = {
+    [PASSKEY_ALGORITHM]: { hash: null, keyType: 'ml-dsa-65' },
     '-7': { hash: 'sha256', keyType: 'ec', namedCurve: 'prime256v1' },
     '-35': { hash: 'sha384', keyType: 'ec', namedCurve: 'secp384r1' },
     '-257': { hash: 'sha256', keyType: 'rsa' },

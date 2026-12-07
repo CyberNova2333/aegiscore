@@ -260,7 +260,10 @@ async function handlePasskeyRegister({ setupToken, label }) {
     user: { ...pk.user, id: base64UrlToUint8Array(pk.user.id) },
     excludeCredentials: (pk.excludeCredentials || []).map(c => ({ ...c, id: base64UrlToUint8Array(c.id) })),
   };
-  const cred = await navigator.credentials.create({ publicKey: creationOptions });
+  const cred = await navigator.credentials.create({ publicKey: creationOptions }).catch(err => {
+    if (err.name === 'NotSupportedError') throw new Error('此浏览器或认证器不支持新通行密钥所需的 ML-DSA-65。请换用支持该算法的认证器。');
+    throw err;
+  });
   if (!cred) throw new Error('浏览器未返回 PassKey 凭据。');
   const payload = {
     challengeId: opts.challengeId,

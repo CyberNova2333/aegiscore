@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -706,8 +707,8 @@ test('Console prevents async scrypt TOCTOU races, bounds concurrent scrypt attem
       enrollPasskeySync(raceDir, {
         credential: {
           credentialId: 'pk-race-cred-1',
-          alg: -7,
-          publicKeyPem: '-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----',
+          alg: -49,
+          publicKeyPem: generateKeyPairSync('ml-dsa-65').publicKey.export({ type: 'spki', format: 'pem' }),
           signCount: 1,
           transports: ['internal'],
         },
@@ -899,4 +900,111 @@ test('Console authentication attempt reservations release idempotently and prese
     Date.now = originalNow;
     broker.clearAll();
   }
+});
+
+test('WebAuthn enforces ML-DSA-65 for new registrations while preserving legacy assertion verification', async () => {
+  const crypto = await import('node:crypto');
+  const {
+    PASSKEY_ALGORITHM,
+    cosePublicKeyToPem,
+    decodeCbor,
+    verifyAuthenticationResponse,
+  } = await import('../src/webauthn.mjs');
+
+  assert.equal(PASSKEY_ALGORITHM, -49);
+
+  // 1. cosePublicKeyToPem accepts RFC 9964 AKP/ML-DSA-65 (kty=7, alg=-49, 1952-byte pub)
+  const mlDsa = generateKeyPairSync('ml-dsa-65');
+  const mlJwk = mlDsa.publicKey.export({ format: 'jwk' });
+  const rawPub = Buffer.from(mlJwk.pub, 'base64url');
+  assert.equal(rawPub.length, 1952);
+  const mlCose = Buffer.concat([
+    Buffer.from([0xa3, 0x01, 0x07, 0x03, 0x38, 0x30, 0x20, 0x59, 0x07, 0xa0]),
+    rawPub,
+  ]);
+  const imported = cosePublicKeyToPem(decodeCbor(mlCose));
+  assert.equal(imported.alg, -49);
+  assert.equal(crypto.createPublicKey(imported.publicKeyPem).asymmetricKeyType, 'ml-dsa-65');
+
+  // 2. cosePublicKeyToPem rejects legacy EC2 (-7) and wrong-length AKP keys for new enrollment
+  const legacyEc2Cose = Buffer.from([0xa3, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01]);
+  assert.throws(() => cosePublicKeyToPem(decodeCbor(legacyEc2Cose)), /ML-DSA-65/);
+  const shortAkpCose = Buffer.concat([
+    Buffer.from([0xa3, 0x01, 0x07, 0x03, 0x38, 0x30, 0x20, 0x58, 0x20]),
+    Buffer.alloc(32, 1),
+  ]);
+  assert.throws(() => cosePublicKeyToPem(decodeCbor(shortAkpCose)), /Invalid ML-DSA-65 public key/);
+
+  // 3. enrollPasskeySync rejects legacy algorithms (-7 / Ed25519)
+  const edPair = generateKeyPairSync('ed25519');
+  const edPem = edPair.publicKey.export({ type: 'spki', format: 'pem' });
+  const tempDir = makeTempStateDir('aegis-webauthn-mldsa-');
+  try {
+    assert.throws(() => enrollPasskeySync(tempDir, {
+      credential: { credentialId: 'legacy-ed', alg: -8, publicKeyPem: edPem, signCount: 0 },
+    }), /ML-DSA-65/);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+
+  // 4. verifyAuthenticationResponse verifies ML-DSA-65 and legacy Ed25519 credentials, and rejects bad lengths
+  const allowedOrigins = new Set(['http://localhost:18897']);
+  const challenge = 'mldsa-auth-challenge-1';
+  const clientDataJSON = Buffer.from(JSON.stringify({
+    type: 'webauthn.get',
+    challenge,
+    origin: 'http://localhost:18897',
+  }), 'utf8').toString('base64url');
+  const rpIdHash = crypto.createHash('sha256').update('localhost').digest();
+  const counterBuf = Buffer.alloc(4);
+  counterBuf.writeUInt32BE(2, 0);
+  const authDataBytes = Buffer.concat([rpIdHash, Buffer.from([0x05]), counterBuf]);
+  const signedPayload = Buffer.concat([
+    authDataBytes,
+    crypto.createHash('sha256').update(Buffer.from(clientDataJSON, 'base64url')).digest(),
+  ]);
+
+  const mlSig = crypto.sign(null, signedPayload, mlDsa.privateKey);
+  assert.equal(mlSig.length, 3309);
+  const mlAuthRes = verifyAuthenticationResponse({
+    credential: {
+      response: {
+        clientDataJSON,
+        authenticatorData: authDataBytes.toString('base64url'),
+        signature: mlSig.toString('base64url'),
+      },
+    },
+    storedPasskey: { alg: -49, publicKeyPem: imported.publicKeyPem, signCount: 1 },
+    expectedChallenge: challenge,
+    allowedOrigins,
+  });
+  assert.equal(mlAuthRes.newSignCount, 2);
+
+  assert.throws(() => verifyAuthenticationResponse({
+    credential: {
+      response: {
+        clientDataJSON,
+        authenticatorData: authDataBytes.toString('base64url'),
+        signature: Buffer.alloc(64).toString('base64url'),
+      },
+    },
+    storedPasskey: { alg: -49, publicKeyPem: imported.publicKeyPem, signCount: 1 },
+    expectedChallenge: challenge,
+    allowedOrigins,
+  }), /Invalid PassKey signature length/);
+
+  const edSig = crypto.sign(null, signedPayload, edPair.privateKey);
+  const edAuthRes = verifyAuthenticationResponse({
+    credential: {
+      response: {
+        clientDataJSON,
+        authenticatorData: authDataBytes.toString('base64url'),
+        signature: edSig.toString('base64url'),
+      },
+    },
+    storedPasskey: { alg: -8, publicKeyPem: edPem, signCount: 1 },
+    expectedChallenge: challenge,
+    allowedOrigins,
+  });
+  assert.equal(edAuthRes.newSignCount, 2);
 });

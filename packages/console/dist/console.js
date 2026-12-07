@@ -547,7 +547,10 @@
       user: { ...pk.user, id: base64UrlToUint8Array(pk.user.id) },
       excludeCredentials: (pk.excludeCredentials || []).map((c) => ({ ...c, id: base64UrlToUint8Array(c.id) }))
     };
-    const cred = await navigator.credentials.create({ publicKey: creationOptions });
+    const cred = await navigator.credentials.create({ publicKey: creationOptions }).catch((err) => {
+      if (err.name === "NotSupportedError") throw new Error("\u6B64\u6D4F\u89C8\u5668\u6216\u8BA4\u8BC1\u5668\u4E0D\u652F\u6301\u65B0\u901A\u884C\u5BC6\u94A5\u6240\u9700\u7684 ML-DSA-65\u3002\u8BF7\u6362\u7528\u652F\u6301\u8BE5\u7B97\u6CD5\u7684\u8BA4\u8BC1\u5668\u3002");
+      throw err;
+    });
     if (!cred) throw new Error("\u6D4F\u89C8\u5668\u672A\u8FD4\u56DE PassKey \u51ED\u636E\u3002");
     const payload = {
       challengeId: opts.challengeId,

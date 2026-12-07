@@ -120,6 +120,8 @@ pnpm run start -- --state-dir ~/.aegis-core --require-frozen-rpm
 
 访问 `http://127.0.0.1:18897`，在「首次初始化 / 绑定」页粘贴配置码，设置管理员强口令（或通过 `http://localhost:18897` 绑定本机 PassKey）。
 
+新通行密钥注册要求浏览器和认证器都支持 ML-DSA-65。已登记的旧凭据可继续登录；先登记并测试新凭据，再移除旧凭据。
+
 ---
 
 ## OpenAI 兼容文本反向代理用法

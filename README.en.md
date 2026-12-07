@@ -28,6 +28,7 @@
 - **Single-Origin Loopback Control Console (`@aegis-core/console`)**
   - Strictly loopback-bound (default `127.0.0.1:18897`) with `Host`, `Origin`, `Sec-Fetch-Site`, dual-phase CSRF, and per-tab auth header (`X-Aegis-Tab-Auth`) enforcement.
   - Supports **PassKey (WebAuthn)**, **scrypt strong passwords**, and zero-init local **Preview** mode (`pnpm run preview`).
+  - New passkeys require ML-DSA-65 support in both the browser and authenticator. Previously enrolled credentials continue to authenticate. Enroll and test a replacement before removing an old credential.
   - Includes a live moderation playground, policy & proxy editor, rule-fence editor, Ollama manager, write-only 0600 secrets vault, and 10-minute sliding-window prompt-injection alerts.
 
 ---
