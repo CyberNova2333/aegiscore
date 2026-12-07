@@ -9,6 +9,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import {
   DEFAULT_GATEWAY_PORT,
   alertConfigFilePath,
+  assertPrivateState,
   createOllamaController,
   createPluginSecretsStore,
   fenceConfigFilePath,
@@ -17,6 +18,7 @@ import {
   readAlertConfigSync,
   readFenceConfigSync,
   readModerationConfigSync,
+  readRecentAuditLogsSync,
   redactSecretsFromText,
   startAegisDaemon,
 } from '@aegis-core/gateway';
@@ -210,6 +212,14 @@ function printHelp() {
 
   aegis-core config <show|validate> [--kind all|fence|moderation|alert] [--state-dir <path>]
                                    查看（脱敏）或校验已持久化策略配置
+
+  aegis-core logs [options]        按条件检索 0600 脱敏审计日志 (audit.jsonl)
+    --limit <1..500>               返回最近条数 (默认 50)
+    --event <name>                 按事件名过滤 (如 moderation_decision / alert_triggered)
+    --decision <allow|block|redact|escalate>
+    --rule <ruleId>                按命中的规则 ID 过滤
+    --since <ISO|10m|2h|1d>        过滤时间窗口起点 (ISO-8601 或相对时长 s/m/h/d)
+    --state-dir <path>             要查询的状态目录
 
   aegis-core auth <subcmd>         控制台身份与 PassKey 管理
     init   [--state-dir <path>]    签发一次性控制台初始化配置码 (10 分钟有效)
@@ -859,6 +869,78 @@ function cmdAuth(args) {
   throw makeCliError('UNKNOWN_SUBCOMMAND', 'Unknown auth subcommand. Use: aegis-core auth <init|list|revoke> [--state-dir <path>]');
 }
 
+function parseSinceArg(raw) {
+  if (raw === null || raw === undefined) return null;
+  const text = String(raw).trim();
+  const rel = /^(\d+)([smhd])$/i.exec(text);
+  if (rel) {
+    const qty = Number(rel[1]);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      throw makeCliError('INVALID_SINCE', '--since relative duration must be positive (e.g. 10m, 2h, 1d).');
+    }
+    const unit = rel[2].toLowerCase();
+    const mult = unit === 's' ? 1000 : unit === 'm' ? 60_000 : unit === 'h' ? 3_600_000 : 86_400_000;
+    return Date.now() - qty * mult;
+  }
+  if (/[-T:]/.test(text)) {
+    const parsed = Date.parse(text);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  throw makeCliError('INVALID_SINCE', '--since must be an ISO-8601 timestamp or relative duration (e.g. 10m, 2h, 1d).');
+}
+
+function cmdLogs(args) {
+  const stateDir = path.resolve(getFlag(args, '--state-dir', defaultStateDir()));
+  const limitRaw = getFlag(args, '--limit', '50');
+  const limit = Number(limitRaw);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+    throw makeCliError('INVALID_LIMIT', '--limit must be an integer between 1 and 500.');
+  }
+  const eventFilter = getFlag(args, '--event', null);
+  const decisionFilter = getFlag(args, '--decision', null);
+  if (decisionFilter && !['allow', 'block', 'redact', 'escalate'].includes(decisionFilter)) {
+    throw makeCliError('INVALID_DECISION', '--decision must be one of allow, block, redact, escalate.');
+  }
+  const ruleFilter = getFlag(args, '--rule', null);
+  const sinceRaw = getFlag(args, '--since', null);
+  const sinceMs = parseSinceArg(sinceRaw);
+
+  const filters = {
+    limit,
+    event: eventFilter || null,
+    decision: decisionFilter || null,
+    rule: ruleFilter || null,
+    since: sinceMs !== null ? new Date(sinceMs).toISOString() : null,
+  };
+
+  if (!fs.existsSync(stateDir)) {
+    console.log(JSON.stringify({ ok: true, stateDir, totalMatched: 0, count: 0, filters, items: [] }, null, 2));
+    return;
+  }
+  assertPrivateState(stateDir, { requirePrivateState: true });
+  const recent = readRecentAuditLogsSync(stateDir, { limit: 500 });
+  const matched = recent.filter(entry => {
+    if (eventFilter && entry?.event !== eventFilter) return false;
+    if (decisionFilter && entry?.decision !== decisionFilter) return false;
+    if (ruleFilter && (entry?.ruleId || entry?.rule) !== ruleFilter) return false;
+    if (sinceMs !== null) {
+      const ts = Date.parse(entry?.time || '');
+      if (!Number.isFinite(ts) || ts < sinceMs) return false;
+    }
+    return true;
+  });
+  const sliced = matched.slice(0, limit);
+  const items = JSON.parse(redactSecretsFromText(JSON.stringify(sliced)));
+  console.log(JSON.stringify({
+    ok: true,
+    stateDir,
+    totalMatched: matched.length,
+    count: items.length,
+    filters,
+    items,
+  }, null, 2));
+}
+
 async function cmdOllama(args) {
   const sub = args[0] || 'status';
   const rest = args.slice(1);
@@ -975,6 +1057,7 @@ async function main() {
     case 'secrets': cmdSecrets(rest, extraSecretsToRedact); break;
     case 'config': cmdConfig(rest); break;
     case 'auth': cmdAuth(rest); break;
+    case 'logs': cmdLogs(rest); break;
     case 'ollama': await cmdOllama(rest); break;
     case 'generate-rpm': await cmdRpm(rest); break;
     case 'eval': await cmdEval(rest); break;

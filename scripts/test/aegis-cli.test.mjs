@@ -10,7 +10,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { setStrongPasswordSync } from '@aegis-core/console';
 import { enrollPasskeySync } from '@aegis-core/console/webui-auth';
-import { startAegisDaemon, writeFenceConfigSync } from '@aegis-core/gateway';
+import { appendSanitizedAuditLog, startAegisDaemon, writeFenceConfigSync } from '@aegis-core/gateway';
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '../..');
 const CLI_PATH = path.join(ROOT_DIR, 'scripts', 'aegis-cli.mjs');
@@ -226,6 +226,58 @@ test('aegis-cli secrets rotate supports --grace-seconds dual-key window and vali
     const invalid = runCli(['--json', 'secrets', 'rotate', '--target', 'gateway', '--grace-seconds', '90000', '--state-dir', stateDir]);
     assert.equal(invalid.status, 1);
     assert.equal(JSON.parse(invalid.stderr).error.code, 'INVALID_GRACE_SECONDS');
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('aegis-cli logs filters sanitized audit entries by event, decision, rule, since, and limit', () => {
+  const stateDir = makeTempStateDir('aegis-cli-logs-');
+  try {
+    appendSanitizedAuditLog(stateDir, 'moderation_decision', {
+      decision: 'allow',
+      route: '/v1/inspect',
+    });
+    appendSanitizedAuditLog(stateDir, 'moderation_decision', {
+      decision: 'block',
+      ruleId: 'rule.secret.aws',
+      route: '/v1/inspect',
+    });
+    appendSanitizedAuditLog(stateDir, 'alert_triggered', {
+      scope: 'conversation',
+      ruleId: 'conv-rule-1',
+    });
+
+    const byDecisionRule = JSON.parse(execFileSync(
+      process.execPath,
+      [CLI_PATH, 'logs', '--decision', 'block', '--rule', 'rule.secret.aws', '--state-dir', stateDir],
+      { encoding: 'utf8' },
+    ));
+    assert.equal(byDecisionRule.ok, true);
+    assert.equal(byDecisionRule.count, 1);
+    assert.equal(byDecisionRule.items[0].decision, 'block');
+    assert.equal(byDecisionRule.items[0].ruleId, 'rule.secret.aws');
+
+    const byEvent = JSON.parse(execFileSync(
+      process.execPath,
+      [CLI_PATH, 'logs', '--event', 'alert_triggered', '--state-dir', stateDir],
+      { encoding: 'utf8' },
+    ));
+    assert.equal(byEvent.count, 1);
+    assert.equal(byEvent.items[0].scope, 'conversation');
+
+    const recentLimited = JSON.parse(execFileSync(
+      process.execPath,
+      [CLI_PATH, 'logs', '--since', '10m', '--limit', '2', '--state-dir', stateDir],
+      { encoding: 'utf8' },
+    ));
+    assert.equal(recentLimited.totalMatched, 3);
+    assert.equal(recentLimited.count, 2);
+    assert.equal(recentLimited.items[0].event, 'alert_triggered');
+
+    const badSince = runCli(['--json', 'logs', '--since', 'not-a-duration', '--state-dir', stateDir]);
+    assert.equal(badSince.status, 1);
+    assert.equal(JSON.parse(badSince.stderr).error.code, 'INVALID_SINCE');
   } finally {
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
