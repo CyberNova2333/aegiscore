@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Prometheus alerting rules for AegisCore (/v1/metrics?format=prometheus).
+groups:
+  - name: aegis-core
+    rules:
+      - alert: AegisWorkerDown
+        expr: aegis_worker_running == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AegisCore moderation worker {{ $labels.worker }} is down"
+          description: "Out-of-process worker {{ $labels.worker }} has been down for > 1m; fail-closed moderation will reject traffic."
+
+      - alert: AegisHighModerationLatencyP99
+        expr: aegis_moderation_latency_ms{quantile="0.99"} > 1500
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AegisCore p99 moderation latency above 1500ms"
+          description: "Gateway pipeline p99 latency exceeded 1500ms for 5m (current: {{ $value }}ms)."
+
+      - alert: AegisGatewayConcurrencySaturation
+        expr: (aegis_gateway_inflight_requests / clamp_min(aegis_gateway_max_inflight_requests, 1)) > 0.85
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AegisCore gateway concurrency above 85%"
+          description: "In-flight requests have stayed above 85% of maxInFlightRequests for 2m."
+
+      - alert: AegisFrequentWorkerRecycles
+        expr: increase(aegis_worker_recycles_total[15m]) >= 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Frequent RSS watchdog recycles on {{ $labels.worker }}"
+          description: "Worker {{ $labels.worker }} exceeded AEGIS_WORKER_MAX_RSS_MB and recycled >= 3 times in 15m."
+
+      - alert: AegisElevatedBlockRate
+        expr: |
+          (
+            sum(rate(aegis_moderation_decisions_total{decision=~"block|escalate"}[5m]))
+            / clamp_min(sum(rate(aegis_moderation_requests_total[5m])), 0.001)
+          ) > 0.25
+          and sum(rate(aegis_moderation_requests_total[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated AegisCore block/escalate ratio (>25%)"
+          description: "Over 25% of recent moderation requests resulted in block or escalate over the past 5m."
