@@ -10,6 +10,17 @@ Out-of-process multimodal Generative LLM content safety plugin (`executionBounda
 - **Multimodal Sanitization**: Magic-byte verification, PNG pixel-bomb protection, SVG XXE/script/external-href rejection, and fail-closed optional decoder probing (`pillow`, `av`, `faster_whisper`, `rapidocr_onnxruntime`).
 - **Offline Comparative Evaluator**: `engine/eval_runner.py` benchmarks JSONL datasets with precision, recall, F1, FPR, p50/p95 latency, and baseline diff gating.
 
+## Outbound HTTPS runtime
+
+Cloud moderation and HTTPS model endpoints require TLS 1.3 with `X25519MLKEM768`. Select an interpreter whose `ssl.SSLContext.set_groups` can enable the group in the loaded OpenSSL library. Test the same executable that will launch the worker.
+
+```sh
+export AEGIS_PYTHON_PATH=/absolute/path/to/your/python
+"$AEGIS_PYTHON_PATH" -c 'import ssl; c = ssl.create_default_context(); c.set_groups("X25519MLKEM768"); print(ssl.OPENSSL_VERSION)'
+```
+
+The manager uses the explicit plugin `pythonPath` first, then `AEGIS_PYTHON_PATH`, then the system Python. A supervised interpreter with a private OpenSSL installation can use a wrapper that sets its own library search path and forwards all arguments. Keep that executable under trusted operator control. For private TLS trust, set `SSL_CERT_FILE` or `SSL_CERT_DIR` before starting the gateway. The worker verifies the original hostname and trust chain while connecting to the approved IP. An unsupported TLS runtime or peer causes the HTTPS request to fail. Offline review and explicitly authorized local HTTP retain their existing transport requirements.
+
 ## Aliyun API families
 
 Keep `cloudProvider: "aliyun-green"` and select `aliyunApiFamily` explicitly:

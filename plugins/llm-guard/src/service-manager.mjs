@@ -217,7 +217,7 @@ export function buildFailClosedModerationVerdict(stage, reason, { ruleId = 'MODE
 
 export function createModerationEngineClient({
   baseUrl = null,
-  pythonPath = process.platform === 'win32' ? 'python' : 'python3',
+  pythonPath = process.env.AEGIS_PYTHON_PATH || (process.platform === 'win32' ? 'python' : 'python3'),
   host = '127.0.0.1',
   port = 0,
   spawnService = !baseUrl,

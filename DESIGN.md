@@ -74,7 +74,7 @@
 - **单源边界**：严格校验 `Host`、`Origin`、`Sec-Fetch-Site`、`Content-Type: application/json`，CSP 锁定 `default-src 'none'; script-src 'self'; style-src 'self'`，零外部 CDN。
 - **双态认证与防 CSRF**：支持本机 WebAuthn PassKey（优先）与 scrypt (`N=16384, r=8, p=1`) 强口令（最少 14 位且校验字符类别），首次设置需在终端签发 10 分钟一次性配置码；变更操作强制校验 `X-Aegis-CSRF`，默认 `tab` 持久化模式要求 `X-Aegis-Tab-Auth`（存储于浏览器 `sessionStorage`）。
 - **只写插件密钥库**：隔离存放于 `<stateDir>/plugin-secrets/<unitId>.secrets.json`（目录 `0700`、文件 `0600`、禁止符号链接与硬链接），管理 API 仅返回键名列表与时间戳，永不向前端回显密钥明文。
-- **零明文审计与自动阈值告警**：`injection-alerts.sqlite` 与 JSONL 审计日志仅记录哈希会话引用、规则 ID、裁决动作与时间窗口统计，绝不持久化用户原始对话正文。告警引擎按全局 / 指定渠道 / 指定会话的独立时间窗、阈值与冷却期自动触发出站通知（Webhook HMAC / 飞书 / 钉钉 / 企业微信 / Slack），控制台策略草稿仅保存在当前页面内存，切换页签、主题与刷新状态不会丢失，保存成功后更新；脱敏规则的正则、替换文本与 `ruleId` 独立编辑并保真。所有告警出口同样受 DNS 固定 SSRF 校验、TLS >= 1.2 与禁重定向约束，签名密钥隔离于 `alert-notifier` 只写密钥命名空间。
+- **零明文审计与自动阈值告警**：`injection-alerts.sqlite` 与 JSONL 审计日志仅记录哈希会话引用、规则 ID、裁决动作与时间窗口统计，绝不持久化用户原始对话正文。告警引擎按全局 / 指定渠道 / 指定会话的独立时间窗、阈值与冷却期自动触发出站通知（Webhook HMAC / 飞书 / 钉钉 / 企业微信 / Slack），控制台策略草稿仅保存在当前页面内存，切换页签、主题与刷新状态不会丢失，保存成功后更新；脱敏规则的正则、替换文本与 `ruleId` 独立编辑并保真。所有告警出口同样受 DNS 固定 SSRF 校验、TLS 1.3 (X25519MLKEM768) 与禁重定向约束，签名密钥隔离于 `alert-notifier` 只写密钥命名空间。
 
 ---
 

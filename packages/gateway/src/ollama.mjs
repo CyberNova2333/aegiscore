@@ -3,6 +3,7 @@
 import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
+import { outboundTlsOptions } from './outbound-tls.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
@@ -121,6 +122,7 @@ export async function ollamaHttpRequest(urlStr, {
   const pinned = await resolvePinnedTarget(urlStr, { allowPrivateNetwork, blockedOrigins, dnsLookup });
   const payload = body !== null && body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : null;
   const transport = pinned.isHttps ? https : http;
+  const tlsOptions = pinned.isHttps ? outboundTlsOptions(pinned.servername) : {};
   const targetPort = pinned.port;
 
   return new Promise((resolve, reject) => {
@@ -141,7 +143,7 @@ export async function ollamaHttpRequest(urlStr, {
       port: targetPort,
       path: pinned.parsed.pathname + pinned.parsed.search,
       method,
-      ...(pinned.isHttps ? { ...(pinned.servername ? { servername: pinned.servername } : {}), minVersion: 'TLSv1.2' } : {}),
+      ...tlsOptions,
       headers: {
         Host: pinned.parsed.host,
         Accept: 'application/json',
@@ -193,6 +195,7 @@ async function ollamaStreamPull(urlStr, model, {
   const pinned = await resolvePinnedTarget(pullUrl, { allowPrivateNetwork, blockedOrigins, dnsLookup });
   const payload = Buffer.from(JSON.stringify({ model: cleanModel, stream: true }), 'utf8');
   const transport = pinned.isHttps ? https : http;
+  const tlsOptions = pinned.isHttps ? outboundTlsOptions(pinned.servername) : {};
   const targetPort = pinned.port;
 
   return new Promise((resolve, reject) => {
@@ -211,7 +214,7 @@ async function ollamaStreamPull(urlStr, model, {
       port: targetPort,
       path: pinned.parsed.pathname,
       method: 'POST',
-      ...(pinned.isHttps ? { ...(pinned.servername ? { servername: pinned.servername } : {}), minVersion: 'TLSv1.2' } : {}),
+      ...tlsOptions,
       headers: {
         Host: pinned.parsed.host,
         'Content-Type': 'application/json',

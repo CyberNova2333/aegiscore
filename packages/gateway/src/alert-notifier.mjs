@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
+import { outboundTlsOptions } from './outbound-tls.mjs';
 import {
   assertSafeTargetUrl,
   classifyIpLiteral,
@@ -260,6 +261,7 @@ async function postPinnedJson(urlStr, { rawBody, headers, timeoutMs, allowLoopba
   });
   const payloadBuf = Buffer.from(rawBody, 'utf8');
   const transport = pinned.isHttps ? https : http;
+  const tlsOptions = pinned.isHttps ? outboundTlsOptions(pinned.servername) : {};
   const targetPort = pinned.port;
 
   return new Promise((resolve, reject) => {
@@ -279,7 +281,7 @@ async function postPinnedJson(urlStr, { rawBody, headers, timeoutMs, allowLoopba
       port: targetPort,
       path: pinned.parsed.pathname + pinned.parsed.search,
       method: 'POST',
-      ...(pinned.isHttps ? { ...(pinned.servername ? { servername: pinned.servername } : {}), minVersion: 'TLSv1.2' } : {}),
+      ...tlsOptions,
       headers: {
         Host: pinned.parsed.host,
         'Content-Type': 'application/json; charset=utf-8',

@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
+import { outboundTlsOptions } from './outbound-tls.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { once } from 'node:events';
 import {
@@ -197,6 +198,7 @@ async function forwardUpstreamJson(urlStr, { method = 'POST', body, headers = {}
   const pinned = await resolvePinnedUpstream(urlStr, proxyOpts);
   const payloadBuf = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : null;
   const transport = pinned.isHttps ? https : http;
+  const tlsOptions = pinned.isHttps ? outboundTlsOptions(pinned.servername) : {};
   const targetPort = pinned.port;
 
   return new Promise((resolve, reject) => {
@@ -217,7 +219,7 @@ async function forwardUpstreamJson(urlStr, { method = 'POST', body, headers = {}
       port: targetPort,
       path: pinned.parsed.pathname + pinned.parsed.search,
       method,
-      ...(pinned.isHttps ? { ...(pinned.servername ? { servername: pinned.servername } : {}), minVersion: 'TLSv1.2' } : {}),
+      ...tlsOptions,
       headers: {
         Host: pinned.parsed.host,
         Accept: 'application/json',
@@ -260,6 +262,7 @@ async function forwardUpstreamSse(urlStr, { body, headers = {}, timeoutMs = 1200
   const pinned = await resolvePinnedUpstream(urlStr, proxyOpts);
   const payloadBuf = Buffer.from(JSON.stringify(body), 'utf8');
   const transport = pinned.isHttps ? https : http;
+  const tlsOptions = pinned.isHttps ? outboundTlsOptions(pinned.servername) : {};
   const targetPort = pinned.port;
 
   return new Promise((resolve, reject) => {
@@ -291,7 +294,7 @@ async function forwardUpstreamSse(urlStr, { body, headers = {}, timeoutMs = 1200
       port: targetPort,
       path: pinned.parsed.pathname + pinned.parsed.search,
       method: 'POST',
-      ...(pinned.isHttps ? { ...(pinned.servername ? { servername: pinned.servername } : {}), minVersion: 'TLSv1.2' } : {}),
+      ...tlsOptions,
       headers: {
         Host: pinned.parsed.host,
         Accept: 'text/event-stream, application/json',

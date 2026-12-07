@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import socket
+import ssl
 import subprocess
 import struct
 import sys
@@ -29,6 +30,7 @@ from engine.net_guard import (
     MAX_PINNED_ADDRS,
     SecurityPolicyError,
     UpstreamError,
+    create_outbound_tls_context,
     resolve_pinned_target,
     safe_http_request,
     validate_safe_url,
@@ -2025,6 +2027,23 @@ class EngineTransportRegressionSuite(unittest.TestCase):
                 )
                 self.assertEqual(res["verdict"]["decision"], "block")
                 self.assertEqual(res["verdict"]["ruleId"], "MOD-RULE-PROHIBITED-KEYWORD")
+
+    def test_create_outbound_tls_context_enforces_tls13_x25519mlkem768(self):
+        fake_ctx = mock.MagicMock()
+        with mock.patch("engine.net_guard.ssl.create_default_context", return_value=fake_ctx):
+            ctx = create_outbound_tls_context()
+        self.assertIs(ctx, fake_ctx)
+        self.assertEqual(fake_ctx.minimum_version, ssl.TLSVersion.TLSv1_3)
+        self.assertEqual(fake_ctx.maximum_version, ssl.TLSVersion.TLSv1_3)
+        fake_ctx.set_groups.assert_called_once_with("X25519MLKEM768")
+
+        failing_ctx = mock.MagicMock()
+        failing_ctx.set_groups.side_effect = ssl.SSLError("unrecognized group")
+        with mock.patch("engine.net_guard.ssl.create_default_context", return_value=failing_ctx):
+            with self.assertRaises(SecurityPolicyError) as err:
+                create_outbound_tls_context()
+        self.assertIn("X25519MLKEM768", str(err.exception))
+        self.assertIn("AEGIS_PYTHON_PATH", str(err.exception))
 
 
 if __name__ == "__main__":

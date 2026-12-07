@@ -1351,3 +1351,21 @@ test('GET /v1/metrics enforces admin auth and serves structured JSON and Prometh
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('outboundTlsOptions enforces TLS 1.3 with X25519MLKEM768 and does not mutate shared defaults', async () => {
+  const { outboundTlsOptions } = await import('../src/outbound-tls.mjs');
+  const base = outboundTlsOptions();
+  assert.equal(base.minVersion, 'TLSv1.3');
+  assert.equal(base.maxVersion, 'TLSv1.3');
+  assert.equal(base.ecdhCurve, 'X25519MLKEM768');
+  assert.equal(base.rejectUnauthorized, true);
+  assert.equal(Object.hasOwn(base, 'servername'), false);
+  assert.throws(() => { base.minVersion = 'TLSv1.2'; }, TypeError);
+
+  const withSni = outboundTlsOptions('api.example.com');
+  assert.equal(withSni.servername, 'api.example.com');
+  assert.equal(withSni.minVersion, 'TLSv1.3');
+  assert.equal(withSni.maxVersion, 'TLSv1.3');
+  assert.equal(withSni.ecdhCurve, 'X25519MLKEM768');
+  assert.equal(withSni.rejectUnauthorized, true);
+});

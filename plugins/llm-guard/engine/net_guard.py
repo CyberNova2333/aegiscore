@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Strict SSRF, DNS pinning, TLS >= 1.2, no-redirect, and bounded-response HTTP helper using Python stdlib only."""
+"""Strict SSRF, DNS pinning, hybrid TLS 1.3, no-redirect, and bounded-response HTTP helper using Python stdlib only."""
 
 from __future__ import annotations
 
@@ -19,6 +19,20 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 class SecurityPolicyError(ValueError):
     """Raised when an outbound URL or redirect violates SSRF / TLS security boundaries."""
+
+
+def create_outbound_tls_context() -> ssl.SSLContext:
+    context = ssl.create_default_context()
+    context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
+    try:
+        context.set_groups("X25519MLKEM768")
+    except (AttributeError, NotImplementedError, ValueError, ssl.SSLError) as exc:
+        raise SecurityPolicyError(
+            "Outbound HTTPS requires Python SSLContext.set_groups and native TLS 1.3/"
+            f"X25519MLKEM768 support (loaded {ssl.OPENSSL_VERSION}). "
+            "Select a compatible interpreter with AEGIS_PYTHON_PATH or pythonPath."
+        ) from exc
+    return context
 
 
 @dataclass
@@ -602,8 +616,7 @@ def _safe_http_request_impl(
     timeout = _remaining_timeout(_deadline_budget.deadline)
     deadline = _deadline_budget.deadline
     if target.scheme == "https":
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ssl_ctx = create_outbound_tls_context()
         conn: http.client.HTTPConnection = _PinnedHTTPSConnection(target, timeout=timeout, context=ssl_ctx, deadline=deadline, deadline_guard=_deadline_budget)
     else:
         conn = _PinnedHTTPConnection(target, timeout=timeout, deadline=deadline, deadline_guard=_deadline_budget)
