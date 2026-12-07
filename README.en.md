@@ -112,6 +112,7 @@ aegis-core status --state-dir ~/.aegis-core
 aegis-core metrics --format prometheus --state-dir ~/.aegis-core
 aegis-core alerts --state-dir ~/.aegis-core
 aegis-core inspect --state-dir ~/.aegis-core --stage input --text "hello world"
+aegis-core logs --decision block --since 1h --limit 20 --state-dir ~/.aegis-core
 aegis-core auth list --state-dir ~/.aegis-core
 aegis-core auth revoke --id <credentialId> --state-dir ~/.aegis-core
 ```
@@ -127,6 +128,11 @@ docker compose up -d --build
 `compose.yaml` binds strictly to `127.0.0.1:18800` by default and runs with a non-root user, `read_only: true`, `/tmp` tmpfs, and `cap_drop: [ALL]`. The container image bundles Node 24 and Python 3.15 on Debian 13 Trixie (OpenSSL 3.5+), enabling native `TLS 1.3 + X25519MLKEM768` out of the box for both the gateway and Python moderation workers (`AEGIS_PYTHON_PATH` remains available for bare-metal overrides).
 
 The Console **Alerts & Security** tab also lists enrolled PassKeys, surfaces migration guidance for legacy non-`ML-DSA-65` keys, and offers lockout-protected credential revocation (`POST /api/auth/passkey/revoke`).
+
+### Inbound PQC Reverse Proxy & Monitoring (`deploy/`)
+
+- **Reverse Proxy**: Ready-to-use `TLS 1.3 + X25519MLKEM768` templates for Caddy (`deploy/reverse-proxy/Caddyfile.aegis-core`) and Nginx (`deploy/reverse-proxy/nginx.aegis-core.conf`), exposing only `:18800` (never `:18897`); see `deploy/reverse-proxy/README.md` for positive and anti-downgrade verification.
+- **Monitoring**: Prometheus alerting rules (`deploy/monitoring/prometheus-alerts.yaml`) and Grafana dashboard (`deploy/monitoring/grafana-dashboard.json`).
 
 ---
 
@@ -152,6 +158,7 @@ pnpm run check      # Node.js syntax check, Unicode regex table sync & Python py
 pnpm run layering   # Mechanical static architecture layering guard
 pnpm test           # Full Node.js integration & Python unit test suites (incl. Cloud Golden Fixtures)
 pnpm run eval       # 60-sample offline JSONL policy evaluator
+pnpm run bench -- --requests 120 --concurrency 16 --stream-requests 30 --json  # Concurrent & SSE streaming latency benchmark
 pnpm run test:ci && pnpm run build:console  # CI-equivalent suite + deterministic console bundle
 python3 -B scripts/smoke-cloud-providers.py --dry-run  # Cloud provider live smoke script (safe skip without secrets)
 ```

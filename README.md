@@ -140,6 +140,7 @@ pnpm run cli -- status --state-dir ~/.aegis-core
 pnpm run cli -- metrics --format prometheus --state-dir ~/.aegis-core
 pnpm run cli -- alerts --state-dir ~/.aegis-core
 pnpm run cli -- inspect --state-dir ~/.aegis-core --stage input --text "hello world"
+pnpm run cli -- logs --decision block --since 1h --limit 20 --state-dir ~/.aegis-core
 pnpm run cli -- auth list --state-dir ~/.aegis-core
 pnpm run cli -- auth revoke --id <credentialId> --state-dir ~/.aegis-core
 ```
@@ -155,6 +156,11 @@ docker compose up -d --build
 `compose.yaml` 默认仅绑定宿主机环回端口 `127.0.0.1:18800`，以非 root 用户、只读根文件系统（`read_only: true`）、`/tmp` 内存挂载与 `cap_drop: [ALL]` 运行。镜像基于 Debian 13 Trixie 内置 Node 24 与 Python 3.15（OpenSSL 3.5+），网关与云端审核 Worker 开箱原生支持 `TLS 1.3 + X25519MLKEM768`；宿主机直跑时如需切换解释器，仍可通过 `AEGIS_PYTHON_PATH` 覆盖。
 
 控制台「告警与安全」页面内置通行密钥清单、旧算法密钥迁移告警与安全吊销按钮（`POST /api/auth/passkey/revoke`），可在线绑定 `ML-DSA-65` 新凭据并安全移除旧凭据。
+
+#### 方式 D：入站 PQC 反代与监控模板（`deploy/`）
+
+- **入站 PQC 反向代理**（[deploy/reverse-proxy/](./deploy/reverse-proxy/README.md)）：提供强制 `TLS 1.3 + X25519MLKEM768` 的 Caddy（`Caddyfile.aegis-core`）与 Nginx（`nginx.aegis-core.conf`）配置模板（仅代理网关 `:18800`，不暴露控制台 `:18897`）。
+- **监控告警模板**：提供 Prometheus 告警规则（`deploy/monitoring/prometheus-alerts.yaml`）与 Grafana 大盘（`deploy/monitoring/grafana-dashboard.json`）。
 
 根插件的冻结摘要现在覆盖完整 `src/` 源文件树；从旧版本升级后，须在验证源码和控制台构建后重新生成 `rpm.json`。
 
@@ -221,6 +227,9 @@ pnpm run build:console && git diff --exit-code packages/console/dist/
 
 # 运行 60 样本离线基准评测器（Local Guard / Canary 回归对比）
 pnpm run eval
+
+# 运行并发与流式 SSE 基准压测（自动启停隔离临时守护进程）
+pnpm run bench -- --requests 120 --concurrency 16 --stream-requests 30 --json
 
 # 云端审查接口真实联调冒烟脚本（无环境变量凭据时默认安全跳过）
 python3 -B scripts/smoke-cloud-providers.py --dry-run
