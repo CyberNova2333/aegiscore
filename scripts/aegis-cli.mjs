@@ -1,17 +1,34 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: AGPL-3.0-only
-// AegisCore unified CLI: start, preview, auth init, ollama, generate-rpm, eval.
+// AegisCore unified management & runtime CLI.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   DEFAULT_GATEWAY_PORT,
+  alertConfigFilePath,
   createOllamaController,
+  createPluginSecretsStore,
+  fenceConfigFilePath,
+  moderationConfigFilePath,
+  outboundTlsOptions,
+  readAlertConfigSync,
+  readFenceConfigSync,
+  readModerationConfigSync,
+  redactSecretsFromText,
   startAegisDaemon,
 } from '@aegis-core/gateway';
-import { DEFAULT_CONSOLE_PORT, issueSetupTicketSync } from '@aegis-core/console';
+import {
+  DEFAULT_CONSOLE_PORT,
+  issueSetupTicketSync,
+  publicWebUiAuthSummary,
+  readWebUiAuthSync,
+  revokePasskeySync,
+} from '@aegis-core/console';
 import { buildWorkspaceRpm, verifyWorkspaceRpm } from '@aegis-core/kernel';
+import { isLoopbackHost } from '@aegis-core/shared';
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 
@@ -30,6 +47,18 @@ function hasFlag(args, name) {
   return args.includes(name);
 }
 
+function stripFlag(args, name, takesValue = false) {
+  const out = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === name) {
+      if (takesValue && i + 1 < args.length) i += 1;
+      continue;
+    }
+    out.push(args[i]);
+  }
+  return out;
+}
+
 function ensurePrivateDir(dirPath) {
   fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
   if (process.platform !== 'win32') {
@@ -37,8 +66,118 @@ function ensurePrivateDir(dirPath) {
   }
 }
 
+function makeCliError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function parseGatewayUrl(raw) {
+  const candidate = String(raw || `http://127.0.0.1:${DEFAULT_GATEWAY_PORT}`).trim();
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw makeCliError('INVALID_GATEWAY_URL', `Invalid gateway URL: ${candidate}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw makeCliError('INVALID_GATEWAY_URL', `Unsupported gateway protocol: ${parsed.protocol}`);
+  }
+  if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
+    throw makeCliError('INSECURE_GATEWAY_URL', 'Plaintext http:// gateway URLs are restricted to loopback hosts; use https:// for remote hosts.');
+  }
+  return parsed.origin;
+}
+
+function readSecretInput(args, extraSecretsToRedact) {
+  if (hasFlag(args, '--value-stdin')) {
+    const raw = fs.readFileSync(0, 'utf8').replace(/\r?\n$/, '');
+    extraSecretsToRedact.push(raw);
+    return raw;
+  }
+  const envVar = getFlag(args, '--from-env', null);
+  if (envVar) {
+    if (!Object.hasOwn(process.env, envVar) || !process.env[envVar]) {
+      throw makeCliError('MISSING_ENV_SECRET', `Environment variable ${envVar} is not set or is empty.`);
+    }
+    extraSecretsToRedact.push(process.env[envVar]);
+    return process.env[envVar];
+  }
+  const direct = getFlag(args, '--value', null);
+  if (direct !== null) {
+    extraSecretsToRedact.push(direct);
+    return direct;
+  }
+  throw makeCliError('MISSING_SECRET_VALUE', 'Provide a secret value using --value-stdin, --from-env <ENV_VAR>, or --value <VALUE>.');
+}
+
+function redactText(raw, extraSecrets = []) {
+  let msg = redactSecretsFromText(String(raw ?? ''));
+  for (const s of extraSecrets) {
+    if (typeof s === 'string' && s.length >= 6) {
+      msg = msg.split(s).join('[REDACTED]');
+    }
+  }
+  return msg;
+}
+
+function resolveToken(stateDir, { envKey, unitId, secretKey }) {
+  const fromEnv = process.env[envKey]?.trim();
+  if (fromEnv) return { token: fromEnv, source: 'env' };
+  try {
+    if (stateDir && fs.existsSync(stateDir)) {
+      const store = createPluginSecretsStore({ stateDir, requirePrivateState: true });
+      const facade = store.bindUnit(unitId);
+      if (facade.hasSecret(secretKey)) {
+        const val = facade.getSecret(secretKey);
+        if (typeof val === 'string' && val.trim()) {
+          return { token: val.trim(), source: 'vault' };
+        }
+      }
+    }
+  } catch {}
+  return { token: null, source: 'missing' };
+}
+
+function inspectPythonCapabilities(pythonBin) {
+  const probeScript = [
+    'import json, ssl, sys',
+    'out = {"pythonVersion": ".".join(map(str, sys.version_info[:3])), "opensslVersion": ssl.OPENSSL_VERSION, "x25519mlkem768": False, "pillow": False, "pypdf": False, "re2": False}',
+    'try:',
+    '    ctx = ssl.create_default_context()',
+    '    ctx.set_groups("X25519MLKEM768")',
+    '    out["x25519mlkem768"] = True',
+    'except Exception as exc:',
+    '    out["tlsError"] = str(exc)',
+    'for mod, key in (("PIL.Image", "pillow"), ("pypdf", "pypdf"), ("re2", "re2")):',
+    '    try:',
+    '        __import__(mod)',
+    '        out[key] = True',
+    '    except Exception:',
+    '        out[key] = False',
+    'print(json.dumps(out))',
+  ].join('\n');
+  const res = spawnSync(pythonBin, ['-B', '-c', probeScript], {
+    encoding: 'utf8',
+    timeout: 5000,
+    env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
+  });
+  if (res.error || res.status !== 0) {
+    return {
+      ok: false,
+      pythonBin,
+      error: res.error?.message || res.stderr?.trim() || `Exited with status ${res.status}`,
+    };
+  }
+  try {
+    return { ok: true, pythonBin, ...JSON.parse(String(res.stdout || '').trim()) };
+  } catch (err) {
+    return { ok: false, pythonBin, error: err?.message || 'Invalid probe JSON output' };
+  }
+}
+
 function printHelp() {
-  console.log(`AegisCore CLI — 生成式 LLM 审查过滤网关
+  console.log(`AegisCore CLI — 生成式 LLM 审查过滤网关与管理工具
 
 用法:
   aegis-core start [options]       启动完整网关 + 双进程外审查插件 + 环回控制台
@@ -51,26 +190,56 @@ function printHelp() {
     --no-llm-guard                 禁用 Stage 2 多模态 LLM 审查引擎
     --require-frozen-rpm           强制校验根目录下冻结的 rpm.json
 
-  无头模式 / 环境变量（优先于本地密钥库，不落盘）:
-    AEGIS_STATE_DIR                默认状态目录
-    AEGIS_GATEWAY_API_KEY          网关普通调用鉴权密钥 (Authorization: Bearer ...)
-    AEGIS_GATEWAY_ADMIN_API_KEY    管理查询接口鉴权密钥 (/v1/status, /v1/alerts，须与普通密钥不同)
-    AEGIS_UPSTREAM_API_KEY         转发至上游 LLM 的 Bearer 密钥
+  aegis-core doctor [options]      诊断 Node/Python PQC 支持、可选依赖、目录权限与 RPM 状态
+    --state-dir <path>             要检查的状态目录
+    --python <path>                显式指定要探测的 Python 解释器
+    --gateway-url <url>            可选：顺带探测运行中网关的 /health 状态
 
-  aegis-core auth init             签发一次性控制台初始化配置码 (10 分钟有效)
-    --state-dir <path>
+  aegis-core status [options]      查询运行中网关的 /health 与 /v1/status
+  aegis-core metrics [options]     查询运行中网关的 /v1/metrics (--format json|prometheus)
+  aegis-core alerts [options]      查询运行中网关的 /v1/alerts 告警列表与投递记录
+  aegis-core inspect [options]     调用运行中网关 /v1/inspect 执行单次审查
+    --stage <input|output|combined> --text <str> | --stdin
+    --gateway-url <url>            网关地址 (默认 http://127.0.0.1:${DEFAULT_GATEWAY_PORT})
+
+  aegis-core secrets <subcmd>      管理 0600 插件密钥库 (默认仅输出键名与时间戳，不回显明文)
+    list   [--unit <id>] [--state-dir <path>]
+    set    --unit <id> --key <KEY> (--value-stdin | --from-env <VAR> | --value <VAL>) [--dry-run]
+    delete --unit <id> --key <KEY> [--dry-run]
+    rotate --target <gateway|admin> [--dry-run] [--print-once]
+
+  aegis-core config <show|validate> [--kind all|fence|moderation|alert] [--state-dir <path>]
+                                   查看（脱敏）或校验已持久化策略配置
+
+  aegis-core auth <subcmd>         控制台身份与 PassKey 管理
+    init   [--state-dir <path>]    签发一次性控制台初始化配置码 (10 分钟有效)
+    list   [--state-dir <path>]    列出当前密码状态及已登记 PassKey (含 ML-DSA-65 标识)
+    revoke --id <credId> [--force] [--state-dir <path>]
+                                   吊销指定 PassKey (默认禁止删除最后一个无口令兜底的凭据)
 
   aegis-core ollama <subcmd>       本机 / 局域网 Ollama 模型管理
     status [--endpoint URL] [--allow-private]
     start  [--endpoint URL]
     pull   --model <tag> [--endpoint URL] [--allow-private] [--no-wait]
-                                   默认阻塞等待拉取完成并在 stderr 输出进度与最终错误
     test   --model <tag> [--endpoint URL] [--allow-private]
 
   aegis-core generate-rpm [--verify] [--out <path>]
                                    生成或校验冻结的 rpm.json
 
-  aegis-core eval [args...]        运行离线 JSONL 基准对比评测器 (eval_runner)
+  aegis-core eval [args...]        运行 60 样本离线 JSONL 基准对比评测器 (eval_runner)
+
+  全局参数:
+    --json                         强制以结构化脱敏 JSON 输出结果与错误
+
+  核心环境变量:
+    AEGIS_STATE_DIR                默认状态目录
+    AEGIS_GATEWAY_API_KEY          网关业务调用鉴权密钥 (Authorization: Bearer ...)
+    AEGIS_GATEWAY_ADMIN_API_KEY    管理员端点密钥 (/v1/status, /v1/alerts, /v1/metrics，须与业务密钥不同)
+    AEGIS_UPSTREAM_API_KEY         转发至上游 LLM 的 Bearer 密钥
+    AEGIS_PYTHON_PATH              指定链接支持 X25519MLKEM768 的 OpenSSL 3.5+ 的 Python 解释器路径
+    AEGIS_WORKER_MAX_RSS_MB        Worker 进程 RSS 看门狗阈值 (默认 512，0 表示关闭)
+    AEGIS_FENCE_USE_RE2            设为 1 启用可选 google-re2 线性正则后端 (需安装 .[regex])
+    AEGIS_SANDBOX_PDF_EXTRACT      设为 1 启用受限 -B -I 子进程纯文本 PDF 沙箱 (需安装 .[pdf])
 `);
 }
 
@@ -122,21 +291,509 @@ async function cmdStart(args) {
   process.on('SIGTERM', () => { void shutdown(); });
 }
 
-function cmdAuth(args) {
-  const sub = args[0];
-  if (sub !== 'init') {
-    throw new Error('Unknown auth subcommand. Use: aegis-core auth init [--state-dir <path>]');
+async function cmdDoctor(args) {
+  const stateDir = path.resolve(getFlag(args, '--state-dir', defaultStateDir()));
+  const pythonBin = getFlag(args, '--python', null)
+    || process.env.AEGIS_PYTHON_PATH?.trim()
+    || (process.platform === 'win32' ? 'python' : 'python3');
+  const gatewayUrlArg = getFlag(args, '--gateway-url', null);
+  const checks = [];
+
+  const nodeMajor = Number(String(process.versions.node || '').split('.')[0]);
+  checks.push({
+    id: 'node_version',
+    status: Number.isInteger(nodeMajor) && nodeMajor >= 24 ? 'pass' : 'fail',
+    detail: `Node.js v${process.versions.node}`,
+    ...(nodeMajor < 24 ? { hint: 'Upgrade to Node.js >= 24.' } : {}),
+  });
+
+  try {
+    const tls = outboundTlsOptions();
+    checks.push({
+      id: 'node_tls_pqc',
+      status: 'pass',
+      detail: `${tls.minVersion} (${tls.ecdhCurve}) supported by Node`,
+    });
+  } catch (err) {
+    checks.push({
+      id: 'node_tls_pqc',
+      status: 'fail',
+      detail: err?.message || 'Node TLS 1.3 X25519MLKEM768 unsupported',
+      hint: 'Use a Node.js >= 24 build linked against OpenSSL 3.5+ with X25519MLKEM768.',
+    });
   }
-  const stateDir = path.resolve(getFlag(args.slice(1), '--state-dir', defaultStateDir()));
-  ensurePrivateDir(stateDir);
-  const ticket = issueSetupTicketSync(stateDir, { requirePrivateState: true });
+
+  try {
+    crypto.generateKeyPairSync('ml-dsa-65');
+    checks.push({
+      id: 'node_mldsa65',
+      status: 'pass',
+      detail: 'ML-DSA-65 AKP PassKey cryptography supported',
+    });
+  } catch (err) {
+    checks.push({
+      id: 'node_mldsa65',
+      status: 'fail',
+      detail: err?.message || 'ML-DSA-65 unsupported by Node runtime',
+      hint: 'Upgrade Node.js/OpenSSL so crypto supports ml-dsa-65 and AKP JWK import.',
+    });
+  }
+
+  const pyProbe = inspectPythonCapabilities(pythonBin);
+  if (!pyProbe.ok) {
+    checks.push({
+      id: 'python_runtime',
+      status: 'fail',
+      detail: `Failed to execute ${pythonBin}: ${pyProbe.error}`,
+      hint: 'Install Python >= 3.10 or set AEGIS_PYTHON_PATH / --python.',
+    });
+  } else {
+    const parts = pyProbe.pythonVersion.split('.').map(Number);
+    const pyOk = parts[0] > 3 || (parts[0] === 3 && parts[1] >= 10);
+    checks.push({
+      id: 'python_runtime',
+      status: pyOk ? 'pass' : 'fail',
+      detail: `Python ${pyProbe.pythonVersion} (${pyProbe.opensslVersion}) via ${pythonBin}`,
+      ...(pyOk ? {} : { hint: 'Python >= 3.10 is required.' }),
+    });
+    checks.push({
+      id: 'python_tls_pqc',
+      status: pyProbe.x25519mlkem768 ? 'pass' : 'warn',
+      detail: pyProbe.x25519mlkem768
+        ? `X25519MLKEM768 enabled (${pyProbe.opensslVersion})`
+        : `X25519MLKEM768 unsupported by ${pyProbe.opensslVersion} (outbound cloud/remote HTTPS will fail closed; offline mode still works)`,
+      ...(pyProbe.x25519mlkem768 ? {} : { hint: 'Set AEGIS_PYTHON_PATH to a Python built against OpenSSL 3.5+ before enabling cloud moderation or remote HTTPS endpoints.' }),
+    });
+    const missingExtras = [];
+    if (!pyProbe.pillow) missingExtras.push('Pillow (.[media])');
+    if (!pyProbe.pypdf) missingExtras.push('pypdf (.[pdf])');
+    if (!pyProbe.re2) missingExtras.push('google-re2 (.[regex])');
+    checks.push({
+      id: 'python_extras',
+      status: missingExtras.length === 0 ? 'pass' : 'warn',
+      detail: missingExtras.length === 0
+        ? 'All optional Python extras installed (Pillow, pypdf, google-re2)'
+        : `Optional Python extras missing: ${missingExtras.join(', ')}`,
+      ...(missingExtras.length > 0 ? { hint: 'Install optional extras with: pip install -e ".[all]"' } : {}),
+    });
+  }
+
+  const consoleDistPath = path.join(ROOT_DIR, 'packages', 'console', 'dist', 'console.js');
+  const hasConsoleDist = fs.existsSync(consoleDistPath);
+  checks.push({
+    id: 'console_bundle',
+    status: hasConsoleDist ? 'pass' : 'fail',
+    detail: hasConsoleDist ? 'Offline console bundle present' : 'Missing packages/console/dist/console.js',
+    ...(hasConsoleDist ? {} : { hint: 'Run: pnpm run build:console' }),
+  });
+
+  const rpmPath = path.join(ROOT_DIR, 'rpm.json');
+  if (!fs.existsSync(rpmPath)) {
+    checks.push({
+      id: 'rpm_manifest',
+      status: 'warn',
+      detail: 'rpm.json not found (required only for --require-frozen-rpm)',
+      hint: 'Generate with: pnpm run generate:rpm',
+    });
+  } else {
+    try {
+      const parsedRpm = JSON.parse(fs.readFileSync(rpmPath, 'utf8'));
+      await verifyWorkspaceRpm(ROOT_DIR, parsedRpm);
+      checks.push({
+        id: 'rpm_manifest',
+        status: 'pass',
+        detail: `rpm.json verified (${parsedRpm.manifestHash})`,
+      });
+    } catch (err) {
+      checks.push({
+        id: 'rpm_manifest',
+        status: 'fail',
+        detail: `rpm.json invalid or stale: ${err?.message || 'verification error'}`,
+        hint: 'Regenerate from trusted source with: pnpm run generate:rpm',
+      });
+    }
+  }
+
+  let stateDirOk = false;
+  if (!fs.existsSync(stateDir)) {
+    checks.push({
+      id: 'state_dir',
+      status: 'warn',
+      detail: `State directory does not exist yet: ${stateDir}`,
+      hint: 'Run deploy.sh or aegis-core auth init / secrets rotate to initialize with 0700.',
+    });
+  } else {
+    const st = fs.lstatSync(stateDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      checks.push({ id: 'state_dir', status: 'fail', detail: `State path must be a regular directory: ${stateDir}` });
+    } else if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+      checks.push({
+        id: 'state_dir',
+        status: 'fail',
+        detail: `State directory permissions too permissive (${(st.mode & 0o777).toString(8)}): ${stateDir}`,
+        hint: `Restrict permissions with: chmod 700 ${stateDir}`,
+      });
+    } else {
+      stateDirOk = true;
+      checks.push({ id: 'state_dir', status: 'pass', detail: `Private directory ready: ${stateDir}` });
+    }
+  }
+
+  const gwTok = resolveToken(stateDirOk ? stateDir : null, {
+    envKey: 'AEGIS_GATEWAY_API_KEY',
+    unitId: 'gateway-upstream',
+    secretKey: 'GATEWAY_API_KEY',
+  });
+  const admTok = resolveToken(stateDirOk ? stateDir : null, {
+    envKey: 'AEGIS_GATEWAY_ADMIN_API_KEY',
+    unitId: 'gateway-admin',
+    secretKey: 'GATEWAY_ADMIN_API_KEY',
+  });
+  const upTok = resolveToken(stateDirOk ? stateDir : null, {
+    envKey: 'AEGIS_UPSTREAM_API_KEY',
+    unitId: 'gateway-upstream',
+    secretKey: 'UPSTREAM_API_KEY',
+  });
+  const distinctOk = !(gwTok.token && admTok.token && gwTok.token === admTok.token);
+  checks.push({
+    id: 'credentials',
+    status: !distinctOk ? 'fail' : (gwTok.token && admTok.token ? 'pass' : 'warn'),
+    detail: `GATEWAY_API_KEY=${gwTok.source}, GATEWAY_ADMIN_API_KEY=${admTok.source}, UPSTREAM_API_KEY=${upTok.source}`,
+    ...(!distinctOk
+      ? { hint: 'GATEWAY_ADMIN_API_KEY must differ from GATEWAY_API_KEY. Rotate one with: aegis-core secrets rotate --target admin' }
+      : (!(gwTok.token && admTok.token)
+          ? { hint: 'Initialize production keys with: aegis-core secrets rotate --target gateway && aegis-core secrets rotate --target admin' }
+          : {})),
+  });
+
+  if (gatewayUrlArg) {
+    const origin = parseGatewayUrl(gatewayUrlArg);
+    try {
+      const resp = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(2500) });
+      const body = await resp.json().catch(() => null);
+      checks.push({
+        id: 'gateway_live',
+        status: resp.ok ? 'pass' : 'fail',
+        detail: `HTTP ${resp.status} ${body?.status || ''}`.trim(),
+      });
+    } catch (err) {
+      checks.push({
+        id: 'gateway_live',
+        status: 'fail',
+        detail: `Unable to reach ${origin}/health: ${err?.message || 'network error'}`,
+      });
+    }
+  }
+
+  const hasFail = checks.some(c => c.status === 'fail');
+  if (hasFail) process.exitCode = 1;
+  console.log(JSON.stringify({ ok: !hasFail, stateDir, checks }, null, 2));
+}
+
+async function fetchGatewayEndpoint(origin, pathname, { method = 'GET', token = null, body = undefined } = {}) {
+  const headers = { Accept: 'application/json, text/plain;version=0.0.4' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const resp = await fetch(`${origin}${pathname}`, {
+    method,
+    headers,
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(10000),
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    let parsedErr = text;
+    try {
+      const j = JSON.parse(text);
+      parsedErr = j?.error?.message || j?.error || text;
+    } catch {}
+    throw makeCliError(`HTTP_${resp.status}`, `Gateway ${method} ${pathname} returned HTTP ${resp.status}: ${parsedErr}`);
+  }
+  return {
+    status: resp.status,
+    contentType: resp.headers.get('content-type') || '',
+    text,
+  };
+}
+
+async function cmdStatus(args) {
+  const origin = parseGatewayUrl(getFlag(args, '--gateway-url', null));
+  const stateDir = path.resolve(getFlag(args, '--state-dir', defaultStateDir()));
+  const { token, source } = resolveToken(stateDir, {
+    envKey: 'AEGIS_GATEWAY_ADMIN_API_KEY',
+    unitId: 'gateway-admin',
+    secretKey: 'GATEWAY_ADMIN_API_KEY',
+  });
+  const healthRes = await fetchGatewayEndpoint(origin, '/health');
+  const statusRes = await fetchGatewayEndpoint(origin, '/v1/status', { token });
   console.log(JSON.stringify({
     ok: true,
-    stateDir,
-    setupToken: ticket.setupToken,
-    expiresAt: new Date(ticket.expiresAt).toISOString(),
-    hint: 'Paste setupToken in Console -> 首次初始化 / 绑定 within 10 minutes.',
+    gatewayUrl: origin,
+    authSource: source,
+    health: JSON.parse(healthRes.text),
+    status: JSON.parse(statusRes.text),
   }, null, 2));
+}
+
+async function cmdMetrics(args, { jsonOutput }) {
+  const origin = parseGatewayUrl(getFlag(args, '--gateway-url', null));
+  const stateDir = path.resolve(getFlag(args, '--state-dir', defaultStateDir()));
+  const format = getFlag(args, '--format', 'json');
+  if (format !== 'json' && format !== 'prometheus') {
+    throw makeCliError('INVALID_FORMAT', '--format must be json or prometheus.');
+  }
+  const { token, source } = resolveToken(stateDir, {
+    envKey: 'AEGIS_GATEWAY_ADMIN_API_KEY',
+    unitId: 'gateway-admin',
+    secretKey: 'GATEWAY_ADMIN_API_KEY',
+  });
+  const suffix = format === 'prometheus' ? '?format=prometheus' : '';
+  const res = await fetchGatewayEndpoint(origin, `/v1/metrics${suffix}`, { token });
+  if (format === 'prometheus') {
+    if (jsonOutput) {
+      console.log(JSON.stringify({ ok: true, gatewayUrl: origin, authSource: source, format, metricsText: res.text }, null, 2));
+    } else {
+      process.stdout.write(res.text);
+    }
+    return;
+  }
+  console.log(JSON.stringify({ ok: true, gatewayUrl: origin, authSource: source, ...JSON.parse(res.text) }, null, 2));
+}
+
+async function cmdAlerts(args) {
+  const origin = parseGatewayUrl(getFlag(args, '--gateway-url', null));
+  const stateDir = path.resolve(getFlag(args, '--state-dir', defaultStateDir()));
+  const { token, source } = resolveToken(stateDir, {
+    envKey: 'AEGIS_GATEWAY_ADMIN_API_KEY',
+    unitId: 'gateway-admin',
+    secretKey: 'GATEWAY_ADMIN_API_KEY',
+  });
+  const res = await fetchGatewayEndpoint(origin, '/v1/alerts', { token });
+  console.log(JSON.stringify({ ok: true, gatewayUrl: origin, authSource: source, ...JSON.parse(res.text) }, null, 2));
+}
+
+async function cmdInspect(args) {
+  const origin = parseGatewayUrl(getFlag(args, '--gateway-url', null));
+  const stateDir = path.resolve(getFlag(args, '--state-dir', defaultStateDir()));
+  const stage = getFlag(args, '--stage', 'input');
+  if (!['input', 'output', 'combined'].includes(stage)) {
+    throw makeCliError('INVALID_STAGE', '--stage must be input, output, or combined.');
+  }
+  const text = hasFlag(args, '--stdin')
+    ? fs.readFileSync(0, 'utf8')
+    : getFlag(args, '--text', null);
+  if (typeof text !== 'string') {
+    throw makeCliError('MISSING_INPUT', 'Provide --text <string> or --stdin for inspect.');
+  }
+  const { token, source } = resolveToken(stateDir, {
+    envKey: 'AEGIS_GATEWAY_API_KEY',
+    unitId: 'gateway-upstream',
+    secretKey: 'GATEWAY_API_KEY',
+  });
+  const res = await fetchGatewayEndpoint(origin, '/v1/inspect', {
+    method: 'POST',
+    token,
+    body: { stage, text },
+  });
+  console.log(JSON.stringify({ ok: true, gatewayUrl: origin, authSource: source, ...JSON.parse(res.text) }, null, 2));
+}
+
+function cmdSecrets(args, extraSecretsToRedact) {
+  const sub = args[0];
+  const rest = args.slice(1);
+  const stateDir = path.resolve(getFlag(rest, '--state-dir', defaultStateDir()));
+  const dryRun = hasFlag(rest, '--dry-run');
+
+  if (sub === 'list') {
+    const unitId = getFlag(rest, '--unit', null);
+    if (!fs.existsSync(stateDir)) {
+      console.log(JSON.stringify({ ok: true, stateDir, exists: false, units: [] }, null, 2));
+      return;
+    }
+    const store = createPluginSecretsStore({ stateDir, requirePrivateState: true });
+    if (unitId) {
+      const meta = store.adminView.getUnitSecretMeta(unitId);
+      console.log(JSON.stringify({ ok: true, stateDir, units: [meta] }, null, 2));
+      return;
+    }
+    const units = store.adminView.listUnitsMeta();
+    console.log(JSON.stringify({ ok: true, stateDir, units }, null, 2));
+    return;
+  }
+
+  if (sub === 'set') {
+    const unitId = getFlag(rest, '--unit', null);
+    const key = getFlag(rest, '--key', null);
+    if (!unitId || !key) throw makeCliError('MISSING_ARGS', 'Usage: aegis-core secrets set --unit <id> --key <KEY> (--value-stdin | --from-env <VAR> | --value <VAL>)');
+    const value = readSecretInput(rest, extraSecretsToRedact);
+    if (dryRun) {
+      const memStore = createPluginSecretsStore({ stateDir: null, requirePrivateState: false });
+      const meta = memStore.adminView.setSecrets(unitId, { [key]: value });
+      console.log(JSON.stringify({ ok: true, dryRun: true, stateDir, meta }, null, 2));
+      return;
+    }
+    ensurePrivateDir(stateDir);
+    const store = createPluginSecretsStore({ stateDir, requirePrivateState: true });
+    const meta = store.adminView.setSecrets(unitId, { [key]: value });
+    console.log(JSON.stringify({ ok: true, dryRun: false, stateDir, meta }, null, 2));
+    return;
+  }
+
+  if (sub === 'delete') {
+    const unitId = getFlag(rest, '--unit', null);
+    const key = getFlag(rest, '--key', null);
+    if (!unitId || !key) throw makeCliError('MISSING_ARGS', 'Usage: aegis-core secrets delete --unit <id> --key <KEY>');
+    if (dryRun) {
+      console.log(JSON.stringify({ ok: true, dryRun: true, stateDir, unitId, key }, null, 2));
+      return;
+    }
+    const store = createPluginSecretsStore({ stateDir, requirePrivateState: true });
+    const out = store.adminView.deleteSecret(unitId, key);
+    console.log(JSON.stringify({ ok: true, dryRun: false, stateDir, ...out }, null, 2));
+    return;
+  }
+
+  if (sub === 'rotate') {
+    const target = getFlag(rest, '--target', null);
+    const printOnce = hasFlag(rest, '--print-once');
+    if (target !== 'gateway' && target !== 'admin') {
+      throw makeCliError('INVALID_TARGET', 'Usage: aegis-core secrets rotate --target <gateway|admin> [--dry-run] [--print-once]');
+    }
+    const spec = target === 'gateway'
+      ? { unitId: 'gateway-upstream', key: 'GATEWAY_API_KEY', peerUnit: 'gateway-admin', peerKey: 'GATEWAY_ADMIN_API_KEY', peerEnv: 'AEGIS_GATEWAY_ADMIN_API_KEY' }
+      : { unitId: 'gateway-admin', key: 'GATEWAY_ADMIN_API_KEY', peerUnit: 'gateway-upstream', peerKey: 'GATEWAY_API_KEY', peerEnv: 'AEGIS_GATEWAY_API_KEY' };
+    const peerTok = resolveToken(fs.existsSync(stateDir) ? stateDir : null, {
+      envKey: spec.peerEnv,
+      unitId: spec.peerUnit,
+      secretKey: spec.peerKey,
+    });
+    let generated = crypto.randomBytes(32).toString('base64url');
+    while (peerTok.token && generated === peerTok.token) {
+      generated = crypto.randomBytes(32).toString('base64url');
+    }
+    if (!printOnce) extraSecretsToRedact.push(generated);
+    if (dryRun) {
+      console.log(JSON.stringify({ ok: true, dryRun: true, target, unitId: spec.unitId, key: spec.key, stateDir, secretRedacted: true }, null, 2));
+      return;
+    }
+    ensurePrivateDir(stateDir);
+    const store = createPluginSecretsStore({ stateDir, requirePrivateState: true });
+    const meta = store.adminView.setSecrets(spec.unitId, { [spec.key]: generated });
+    console.log(JSON.stringify({
+      ok: true,
+      dryRun: false,
+      target,
+      stateDir,
+      meta,
+      ...(printOnce ? { secret: generated } : { secretRedacted: true }),
+    }, null, 2));
+    return;
+  }
+
+  throw makeCliError('UNKNOWN_SUBCOMMAND', 'Unknown secrets subcommand. Use: aegis-core secrets <list|set|delete|rotate>');
+}
+
+function summarizeStoredConfig(kind, rawConfig) {
+  const text = JSON.stringify(rawConfig);
+  return JSON.parse(redactSecretsFromText(text));
+}
+
+function cmdConfig(args) {
+  const sub = args[0] || 'show';
+  const rest = args.slice(1);
+  if (sub !== 'show' && sub !== 'validate') {
+    throw makeCliError('UNKNOWN_SUBCOMMAND', 'Unknown config subcommand. Use: aegis-core config <show|validate> [--kind all|fence|moderation|alert]');
+  }
+  const stateDir = path.resolve(getFlag(rest, '--state-dir', defaultStateDir()));
+  const kind = getFlag(rest, '--kind', 'all');
+  if (!['all', 'fence', 'moderation', 'alert'].includes(kind)) {
+    throw makeCliError('INVALID_KIND', '--kind must be all, fence, moderation, or alert.');
+  }
+  const kinds = kind === 'all' ? ['fence', 'moderation', 'alert'] : [kind];
+  const stateExists = fs.existsSync(stateDir);
+  const results = {};
+  let allValid = true;
+
+  for (const k of kinds) {
+    const filePath = k === 'fence'
+      ? fenceConfigFilePath(stateDir)
+      : k === 'moderation'
+        ? moderationConfigFilePath(stateDir)
+        : alertConfigFilePath(stateDir);
+    const exists = stateExists && fs.existsSync(filePath);
+    try {
+      const cfg = k === 'fence'
+        ? (stateExists ? readFenceConfigSync(stateDir, { requirePrivateState: true }) : readFenceConfigSync(null))
+        : k === 'moderation'
+          ? (stateExists ? readModerationConfigSync(stateDir, { requirePrivateState: true }) : readModerationConfigSync(null))
+          : (stateExists ? readAlertConfigSync(stateDir, { requirePrivateState: true }) : readAlertConfigSync(null));
+      results[k] = {
+        exists,
+        valid: true,
+        schemaVersion: cfg?.schemaVersion ?? null,
+        ...(sub === 'show' ? { config: summarizeStoredConfig(k, cfg) } : {}),
+      };
+    } catch (err) {
+      allValid = false;
+      results[k] = {
+        exists,
+        valid: false,
+        error: redactSecretsFromText(err?.message || 'Config validation failed.'),
+      };
+    }
+  }
+
+  if (!allValid) process.exitCode = 1;
+  console.log(JSON.stringify({ ok: allValid, mode: sub, stateDir, configs: results }, null, 2));
+}
+
+function cmdAuth(args) {
+  const sub = args[0];
+  const rest = args.slice(1);
+  const stateDir = path.resolve(getFlag(rest, '--state-dir', defaultStateDir()));
+
+  if (sub === 'init') {
+    ensurePrivateDir(stateDir);
+    const ticket = issueSetupTicketSync(stateDir, { requirePrivateState: true });
+    console.log(JSON.stringify({
+      ok: true,
+      stateDir,
+      setupToken: ticket.setupToken,
+      expiresAt: new Date(ticket.expiresAt).toISOString(),
+      hint: 'Paste setupToken in Console -> 首次初始化 / 绑定 within 10 minutes.',
+    }, null, 2));
+    return;
+  }
+
+  if (sub === 'list') {
+    if (!fs.existsSync(stateDir)) {
+      console.log(JSON.stringify({ ok: true, stateDir, initialized: false, hasPassword: false, passkeyCount: 0, passkeys: [] }, null, 2));
+      return;
+    }
+    const rec = readWebUiAuthSync(stateDir, { requirePrivateState: true });
+    const summary = publicWebUiAuthSummary(rec, { includePrivateMeta: true });
+    const passkeys = (summary.passkeys || []).map(pk => ({
+      ...pk,
+      isMlDsa65: pk.alg === -49,
+    }));
+    console.log(JSON.stringify({ ok: !summary.error, stateDir, ...summary, passkeys }, null, 2));
+    if (summary.error) process.exitCode = 1;
+    return;
+  }
+
+  if (sub === 'revoke') {
+    const credentialId = getFlag(rest, '--id', null);
+    const force = hasFlag(rest, '--force');
+    const result = revokePasskeySync(stateDir, {
+      credentialId,
+      allowEmpty: force,
+      requirePrivateState: true,
+    });
+    console.log(JSON.stringify({ ok: true, stateDir, ...result }, null, 2));
+    return;
+  }
+
+  throw makeCliError('UNKNOWN_SUBCOMMAND', 'Unknown auth subcommand. Use: aegis-core auth <init|list|revoke> [--state-dir <path>]');
 }
 
 async function cmdOllama(args) {
@@ -156,7 +813,7 @@ async function cmdOllama(args) {
     return;
   }
   if (sub === 'pull') {
-    if (!model) throw new Error('--model <tag> is required.');
+    if (!model) throw makeCliError('MISSING_MODEL', '--model <tag> is required.');
     const wait = !hasFlag(rest, '--no-wait');
     let lastStage = '';
     let lastPercent = -1;
@@ -188,11 +845,11 @@ async function cmdOllama(args) {
     return;
   }
   if (sub === 'test') {
-    if (!model) throw new Error('--model <tag> is required.');
+    if (!model) throw makeCliError('MISSING_MODEL', '--model <tag> is required.');
     console.log(JSON.stringify(await ctrl.testModel({ endpoint, model, allowPrivateNetwork }), null, 2));
     return;
   }
-  throw new Error(`Unknown ollama subcommand: ${sub}`);
+  throw makeCliError('UNKNOWN_SUBCOMMAND', `Unknown ollama subcommand: ${sub}`);
 }
 
 async function cmdRpm(args) {
@@ -216,13 +873,14 @@ async function cmdRpm(args) {
 
 async function cmdEval(args) {
   const pluginDir = path.join(ROOT_DIR, 'plugins', 'llm-guard');
+  const pythonBin = process.env.AEGIS_PYTHON_PATH?.trim() || (process.platform === 'win32' ? 'python' : 'python3');
   const defaultDataset = path.join(pluginDir, 'test', 'fixtures', 'offline-policy.jsonl');
   const defaultBaseline = path.join(pluginDir, 'test', 'fixtures', 'offline-baseline.json');
   const pyArgs = args.length > 0
     ? ['-B', '-m', 'engine.eval_runner', ...args]
     : ['-B', '-m', 'engine.eval_runner', '--dataset', defaultDataset, '--baseline', defaultBaseline];
   const exitCode = await new Promise((resolve, reject) => {
-    const child = spawn(process.platform === 'win32' ? 'python' : 'python3', pyArgs, {
+    const child = spawn(pythonBin, pyArgs, {
       cwd: pluginDir,
       stdio: 'inherit',
       env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
@@ -233,28 +891,44 @@ async function cmdEval(args) {
   process.exitCode = exitCode;
 }
 
+const extraSecretsToRedact = [];
+const rawArgv = process.argv.slice(2);
+const jsonOutput = hasFlag(rawArgv, '--json');
+
 async function main() {
-  const rawArgs = process.argv.slice(2);
-  const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs;
-  const [cmd, ...rest] = args;
+  const withoutJson = stripFlag(rawArgv[0] === '--' ? rawArgv.slice(1) : rawArgv, '--json', false);
+  const [cmd, ...rest] = withoutJson;
   if (!cmd || cmd === '-h' || cmd === '--help' || cmd === 'help') {
     printHelp();
     return;
   }
   switch (cmd) {
     case 'start': await cmdStart(rest); break;
+    case 'doctor': await cmdDoctor(rest); break;
+    case 'status': await cmdStatus(rest); break;
+    case 'metrics': await cmdMetrics(rest, { jsonOutput }); break;
+    case 'alerts': await cmdAlerts(rest); break;
+    case 'inspect': await cmdInspect(rest); break;
+    case 'secrets': cmdSecrets(rest, extraSecretsToRedact); break;
+    case 'config': cmdConfig(rest); break;
     case 'auth': cmdAuth(rest); break;
     case 'ollama': await cmdOllama(rest); break;
     case 'generate-rpm': await cmdRpm(rest); break;
     case 'eval': await cmdEval(rest); break;
     default:
-      console.error(`Unknown command: ${cmd}`);
-      printHelp();
-      process.exitCode = 1;
+      throw makeCliError('UNKNOWN_COMMAND', `Unknown command: ${cmd}`);
   }
 }
 
 main().catch(err => {
-  console.error(err?.message || err);
+  const safeMsg = redactText(err?.message || err, extraSecretsToRedact);
+  if (jsonOutput) {
+    console.error(JSON.stringify({
+      ok: false,
+      error: { code: err?.code || 'CLI_ERROR', message: safeMsg },
+    }, null, 2));
+  } else {
+    console.error(safeMsg);
+  }
   process.exitCode = 1;
 });

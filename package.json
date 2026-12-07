@@ -13,9 +13,9 @@
   },
   "scripts": {
     "test": "pnpm run test:workspace && pnpm run test:python",
-    "test:workspace": "node --test packages/*/test/*.test.mjs plugins/*/test/*.test.mjs",
+    "test:workspace": "node --test packages/*/test/*.test.mjs plugins/*/test/*.test.mjs scripts/test/*.test.mjs",
     "test:python": "python3 -B -m unittest discover -s plugins/llm-guard/test -p '*_suite.py' && python3 -B -m unittest discover -s plugins/rule-fence/test -p '*_suite.py'",
-    "test:ci": "node --test --test-concurrency=1 packages/*/test/*.test.mjs plugins/*/test/*.test.mjs && pnpm run test:python",
+    "test:ci": "node --test --test-concurrency=1 packages/*/test/*.test.mjs plugins/*/test/*.test.mjs scripts/test/*.test.mjs && pnpm run test:python",
     "layering": "node --test packages/kernel/test/layering.test.mjs",
     "build:console": "pnpm --filter @aegis-core/console run build",
     "generate:rpm": "node scripts/generate-rpm.mjs",
@@ -25,7 +25,7 @@
     "eval": "node scripts/aegis-cli.mjs eval",
     "check:regex-tables": "python3 -B scripts/sync-regex-unicode-tables.py --check",
     "check:workspace": "pnpm -r --if-present run check",
-    "check": "pnpm run check:workspace && pnpm run check:regex-tables && node --check scripts/aegis-cli.mjs && node --check scripts/generate-rpm.mjs && node --check scripts/preview-console.mjs"
+    "check": "pnpm run check:workspace && pnpm run check:regex-tables && node --check scripts/aegis-cli.mjs && node --check scripts/generate-rpm.mjs && node --check scripts/preview-console.mjs && node --check scripts/test/aegis-cli.test.mjs"
   },
   "dependencies": {
     "@aegis-core/console": "workspace:*",

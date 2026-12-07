@@ -1008,3 +1008,36 @@ test('WebAuthn enforces ML-DSA-65 for new registrations while preserving legacy 
   });
   assert.equal(edAuthRes.newSignCount, 2);
 });
+
+test('revokePasskeySync blocks last-credential lockout unless force/replacement or password exists', async () => {
+  const { revokePasskeySync } = await import('../src/index.mjs');
+  const dir = makeTempStateDir('aegis-revoke-pk-');
+  try {
+    const k1 = generateKeyPairSync('ml-dsa-65').publicKey.export({ type: 'spki', format: 'pem' });
+    const k2 = generateKeyPairSync('ml-dsa-65').publicKey.export({ type: 'spki', format: 'pem' });
+    enrollPasskeySync(dir, { credential: { credentialId: 'pk-1', alg: -49, publicKeyPem: k1, signCount: 0 }, label: 'Key 1' });
+    // Cannot revoke the sole passkey when no strong password is set unless allowEmpty=true
+    assert.throws(() => revokePasskeySync(dir, { credentialId: 'pk-1' }), /Cannot revoke the last PassKey/);
+
+    enrollPasskeySync(dir, { credential: { credentialId: 'pk-2', alg: -49, publicKeyPem: k2, signCount: 0 }, label: 'Key 2' });
+    const before = readWebUiAuthSync(dir);
+    const rev1 = revokePasskeySync(dir, { credentialId: 'pk-1' });
+    assert.deepEqual(rev1, { revoked: true, credentialId: 'pk-1', remainingPasskeys: 1, hasPassword: false });
+    const after1 = readWebUiAuthSync(dir);
+    assert.equal(after1.authVersion, before.authVersion + 1);
+    assert.equal(after1.passkeys.length, 1);
+    assert.equal(after1.passkeys[0].id, 'pk-2');
+
+    // Non-existent ID throws
+    assert.throws(() => revokePasskeySync(dir, { credentialId: 'missing-id' }), /not found/i);
+
+    // Forced removal clears requirePasskey so user is not permanently locked out
+    const rev2 = revokePasskeySync(dir, { credentialId: 'pk-2', allowEmpty: true });
+    assert.equal(rev2.remainingPasskeys, 0);
+    const after2 = readWebUiAuthSync(dir);
+    assert.equal(after2.requirePasskey, false);
+    assert.equal(after2.passkeys.length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -492,6 +492,32 @@ export function updatePasskeySignCountSync(stateDir, { credentialId, newSignCoun
   return readWebUiAuthSync(stateDir, { requirePrivateState });
 }
 
+export function revokePasskeySync(stateDir, { credentialId, allowEmpty = false, requirePrivateState = true } = {}) {
+  const cleanId = typeof credentialId === 'string' ? credentialId.trim() : '';
+  if (!cleanId) throw new Error('PassKey credential ID is required.');
+  const rec = readWebUiAuthSync(stateDir, { requirePrivateState });
+  if (rec.error) throw new Error(rec.error);
+  if (!rec.passkeys.some(pk => pk.id === cleanId)) {
+    throw new Error('PassKey credential not found.');
+  }
+  const nextPasskeys = rec.passkeys.filter(pk => pk.id !== cleanId);
+  if (!allowEmpty && nextPasskeys.length === 0 && !rec.passwordHash) {
+    throw new Error('Cannot revoke the last PassKey when no strong password is set. Enroll a replacement PassKey or set a strong password first.');
+  }
+  saveAuthState(stateDir, {
+    ...rec,
+    requirePasskey: nextPasskeys.length > 0 ? rec.requirePasskey : false,
+    passkeys: nextPasskeys,
+    authVersion: (rec.authVersion || 1) + 1,
+  }, { requirePrivateState });
+  return {
+    revoked: true,
+    credentialId: cleanId,
+    remainingPasskeys: nextPasskeys.length,
+    hasPassword: Boolean(rec.passwordHash),
+  };
+}
+
 export function setSessionPersistenceSync(stateDir, { sessionPersistence, requirePrivateState = true } = {}) {
   const rec = readWebUiAuthSync(stateDir, { requirePrivateState });
   if (rec.error) throw new Error(rec.error);

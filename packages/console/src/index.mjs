@@ -14,6 +14,7 @@ export {
   hashStrongPasswordAsync,
   issueSetupTicketSync,
   readWebUiAuthSync,
+  revokePasskeySync,
   setStrongPasswordAsync,
   setStrongPasswordSync,
   validateStrongPassword,

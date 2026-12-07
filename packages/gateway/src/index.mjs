@@ -15,6 +15,7 @@ export { contract } from './contract.mjs';
 export { startAegisDaemon } from './daemon.mjs';
 export { createModerationDispatchPipeline, ContentBlockedError, sanitizeRawStreamChunk } from './pipeline.mjs';
 export { createAegisHttpServer, DEFAULT_GATEWAY_PORT, resolvePinnedUpstream } from './http-server.mjs';
+export { outboundTlsOptions } from './outbound-tls.mjs';
 export { createPluginSecretsStore } from './plugin-secrets.mjs';
 export { createInjectionAlertStore } from './injection-alerts.mjs';
 export { createAlertNotifier, buildSanitizedAlertEnvelope, formatAlertPayloadForTarget } from './alert-notifier.mjs';
