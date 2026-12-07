@@ -23,7 +23,10 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
-from PIL import Image
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
 from engine.backends.cloud_aliyun import aliyun_cloud_capabilities, run_aliyun_green_moderation
 from engine.backends.cloud_aliyun_oss import _sign_oss_v4, upload_aliyun_image
 from engine.media_sanitizer import sanitize_modality_packets
@@ -124,6 +127,7 @@ class AliyunDualApiSuite(unittest.TestCase):
         self.assertEqual(caps["apiFamilies"]["content-security"]["actions"], ["TextModerationPlus", "DescribeUploadToken", "ImageModeration"])
         self.assertEqual(caps["apiFamilies"]["ai-guardrails"]["actions"], ["MultiModalGuard", "MultiModalGuardForBase64"])
 
+    @unittest.skipIf(Image is None, "Pillow is optional")
     def test_invalid_family_or_region_with_image_fails_before_network(self):
         _, image = sanitized_image()
         for family in ("", "auto", "content-security-pro", None, []):
@@ -182,6 +186,7 @@ class AliyunDualApiSuite(unittest.TestCase):
             self.assertEqual(self.inspect(family, requester=requester)["verdict"]["decision"], "block")
             self.assertEqual(actions, [action])
 
+    @unittest.skipIf(Image is None, "Pillow is optional")
     def test_content_security_upload_then_exact_image_review(self):
         for text in ("", "hello"):
             for stage in ("input", "output"):
@@ -219,6 +224,7 @@ class AliyunDualApiSuite(unittest.TestCase):
                     self.assertEqual([x["action"] for x in result.provider_review["calls"]], (["TextModerationPlus"] if text else []) + ["ImageModeration"])
                     self.assertNotIn("temporary-", json.dumps(result.provider_review))
 
+    @unittest.skipIf(Image is None, "Pillow is optional")
     def test_green_region_and_temporary_oss_region_are_independent(self):
         raw, image = sanitized_image()
         observed = []
@@ -243,6 +249,7 @@ class AliyunDualApiSuite(unittest.TestCase):
         self.assertEqual(result.provider_review["apiFamily"], "content-security")
         self.assertEqual(observed, ["DescribeUploadToken", "OSS-PUT", "ImageModeration"])
 
+    @unittest.skipIf(Image is None, "Pillow is optional")
     def test_guardrails_raw_image_and_joint_review_preserve_bytes(self):
         for text in ("", "hello"):
             raw, image = sanitized_image()
@@ -258,6 +265,7 @@ class AliyunDualApiSuite(unittest.TestCase):
             self.assertEqual(self.call(family="ai-guardrails", text=text, packets=[image], requester=requester).decision, "allow")
             self.assertEqual(actions, (["MultiModalGuard"] if text else []) + ["MultiModalGuardForBase64"])
 
+    @unittest.skipIf(Image is None, "Pillow is optional")
     def test_broken_image_and_extra_media_fail_before_text_network(self):
         for family in ("content-security", "ai-guardrails"):
             broken = {"modality": "image", "refKind": "inline", "mimeType": "image/png", "inlineData": "YWJj"}
@@ -267,6 +275,7 @@ class AliyunDualApiSuite(unittest.TestCase):
             with self.assertRaises(UpstreamError):
                 self.call(family=family, packets=[image, image], requester=lambda *a, **k: self.fail("multiple images reached network"))
 
+    @unittest.skipIf(Image is None, "Pillow is optional")
     def test_decoded_dimensions_enforce_cloud_limits_before_network(self):
         for family, width in (("content-security", 16385), ("ai-guardrails", 30001)):
             raw, image = sanitized_image(width=width, height=1)
@@ -275,6 +284,7 @@ class AliyunDualApiSuite(unittest.TestCase):
             with self.assertRaises(UpstreamError):
                 self.call(family=family, packets=[image], requester=lambda *a, **k: self.fail("oversized side reached network"))
 
+    @unittest.skipIf(Image is None, "Pillow is optional")
     def test_failed_image_review_cannot_reuse_successful_text_review(self):
         _, packet = image_packet()
         def requester(url, *, method, headers, body, **kwargs):
@@ -288,6 +298,7 @@ class AliyunDualApiSuite(unittest.TestCase):
         self.assertEqual(result["verdict"]["decision"], "block")
         self.assertNotIn("providerReview", result["telemetry"])
 
+    @unittest.skipIf(Image is None, "Pillow is optional")
     def test_upload_token_validation_rejects_untrusted_targets_and_fields(self):
         _, image = sanitized_image()
         bad_fields = {
@@ -314,6 +325,7 @@ class AliyunDualApiSuite(unittest.TestCase):
                 upload_aliyun_image(token, image=image, region="cn-shanghai", deadline=time.monotonic()+10,
                                     http_requester=lambda *a, **k: self.fail("invalid token reached network"))
 
+    @unittest.skipIf(Image is None, "Pillow is optional")
     def test_upload_errors_redirects_and_etag_mismatch_fail_closed(self):
         _, image = sanitized_image()
         for status, headers in ((204, {}), (302, {"location": "https://example.com"}), (200, {"etag": "wrong"})):
@@ -326,6 +338,7 @@ class AliyunDualApiSuite(unittest.TestCase):
             upload_aliyun_image(upload_token(), image=image, region="cn-shanghai", deadline=time.monotonic()+10, http_requester=leaking_error)
         self.assertNotIn("temporary-", str(caught.exception))
 
+    @unittest.skipIf(Image is None, "Pillow is optional")
     def test_oss_dns_private_address_is_rejected_before_connect(self):
         _, image = sanitized_image()
         answers = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
