@@ -25,7 +25,7 @@
     "eval": "node scripts/aegis-cli.mjs eval",
     "check:regex-tables": "python3 -B scripts/sync-regex-unicode-tables.py --check",
     "check:workspace": "pnpm -r --if-present run check",
-    "check": "pnpm run check:workspace && pnpm run check:regex-tables && node --check scripts/aegis-cli.mjs && node --check scripts/generate-rpm.mjs && node --check scripts/preview-console.mjs && node --check scripts/test/aegis-cli.test.mjs"
+    "check": "pnpm run check:workspace && pnpm run check:regex-tables && node --check scripts/aegis-cli.mjs && node --check scripts/generate-rpm.mjs && node --check scripts/preview-console.mjs && node --check scripts/test/aegis-cli.test.mjs && python3 -B -m py_compile scripts/test/python-pqc-tls-smoke.py"
   },
   "dependencies": {
     "@aegis-core/console": "workspace:*",

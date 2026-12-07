@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # SPDX-License-Identifier: AGPL-3.0-only
 
-FROM node:24-bookworm-slim AS builder
+FROM node:24-trixie-slim AS builder
 WORKDIR /app
 
 # Enable pnpm 12 matching root packageManager
@@ -26,22 +26,23 @@ COPY scripts scripts
 RUN pnpm run build:console && pnpm run generate:rpm
 
 
-FROM node:24-bookworm-slim AS runtime
+FROM python:3.15-slim-trixie AS runtime
 WORKDIR /app
 
-# Set INSTALL_PYTHON_EXTRAS=1 at build time to include distro Pillow for image checks.
-# Note: Outbound cloud HTTPS requires a Python runtime linked against OpenSSL 3.5+ with
-# X25519MLKEM768; mount one and point AEGIS_PYTHON_PATH at it if enabling cloud backends.
+# Runtime base pairs Python 3.15 (OpenSSL 3.5+ with native TLS 1.3 X25519MLKEM768)
+# and Node 24 copied from the Trixie builder stage.
+# Set INSTALL_PYTHON_EXTRAS=1 at build time to include Pillow and pypdf extras.
 ARG INSTALL_PYTHON_EXTRAS=0
 
 ENV NODE_ENV=production \
     PYTHONDONTWRITEBYTECODE=1 \
     AEGIS_STATE_DIR=/var/lib/aegis-core
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 ca-certificates \
-    && if [ "$INSTALL_PYTHON_EXTRAS" = "1" ]; then apt-get install -y --no-install-recommends python3-pil; fi \
-    && rm -rf /var/lib/apt/lists/* \
+COPY --from=builder /usr/local/bin/node /usr/local/bin/node
+
+RUN if [ "$INSTALL_PYTHON_EXTRAS" = "1" ]; then \
+      pip install --no-cache-dir "Pillow>=10.0.0" "pypdf>=5.0.0"; \
+    fi \
     && groupadd -g 10001 aegis \
     && useradd -u 10001 -g 10001 -r -m -s /usr/sbin/nologin aegis \
     && install -d -m 0700 -o 10001 -g 10001 /var/lib/aegis-core
