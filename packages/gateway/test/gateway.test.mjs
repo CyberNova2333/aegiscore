@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -1368,4 +1370,131 @@ test('outboundTlsOptions enforces TLS 1.3 with X25519MLKEM768 and does not mutat
   assert.equal(withSni.maxVersion, 'TLSv1.3');
   assert.equal(withSni.ecdhCurve, 'X25519MLKEM768');
   assert.equal(withSni.rejectUnauthorized, true);
+});
+
+function createLoopbackMlDsa65Cert() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ml-dsa-65');
+  const spki = publicKey.export({ type: 'spki', format: 'der' });
+  const pkcs8Pem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+
+  const derLen = n => {
+    if (n < 128) return Buffer.from([n]);
+    const bytes = [];
+    for (let x = n; x > 0; x >>= 8) bytes.unshift(x & 0xff);
+    return Buffer.from([0x80 | bytes.length, ...bytes]);
+  };
+  const derTlv = (tag, ...parts) => {
+    const body = Buffer.concat(parts);
+    return Buffer.concat([Buffer.from([tag]), derLen(body.length), body]);
+  };
+  const utcTime = date => {
+    const p = n => String(n).padStart(2, '0');
+    return Buffer.from(
+      `${p(date.getUTCFullYear() % 100)}${p(date.getUTCMonth() + 1)}${p(date.getUTCDate())}`
+      + `${p(date.getUTCHours())}${p(date.getUTCMinutes())}${p(date.getUTCSeconds())}Z`,
+    );
+  };
+
+  // OID 2.16.840.1.101.3.4.3.18 (id-ml-dsa-65)
+  const algId = derTlv(0x30, Buffer.from('0609608648016503040312', 'hex'));
+  const cnAttr = derTlv(0x30, Buffer.from('0603550403', 'hex'), derTlv(0x0c, Buffer.from('localhost')));
+  const name = derTlv(0x30, derTlv(0x31, cnAttr));
+  const now = Date.now();
+  const validity = derTlv(0x30, derTlv(0x17, utcTime(new Date(now - 60_000))), derTlv(0x17, utcTime(new Date(now + 86_400_000))));
+  const sanVal = derTlv(0x30, derTlv(0x82, Buffer.from('localhost')), derTlv(0x87, Buffer.from([127, 0, 0, 1])));
+  const sanExt = derTlv(0x30, Buffer.from('0603551d11', 'hex'), derTlv(0x04, sanVal));
+  const bcExt = derTlv(0x30, Buffer.from('0603551d13', 'hex'), Buffer.from('0101ff', 'hex'), derTlv(0x04, derTlv(0x30, Buffer.from('0101ff', 'hex'))));
+  const exts = derTlv(0xa3, derTlv(0x30, bcExt, sanExt));
+
+  const tbs = derTlv(
+    0x30,
+    derTlv(0xa0, derTlv(0x02, Buffer.from([2]))),
+    derTlv(0x02, Buffer.from([1])),
+    algId,
+    name,
+    validity,
+    name,
+    spki,
+    exts,
+  );
+  const sig = crypto.sign(null, tbs, privateKey);
+  const certDer = derTlv(0x30, tbs, algId, derTlv(0x03, Buffer.concat([Buffer.from([0]), sig])));
+  const certPem = `-----BEGIN CERTIFICATE-----\n${certDer.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`;
+  return { certPem, keyPem: pkcs8Pem };
+}
+
+test('outboundTlsOptions completes loopback TLS 1.3 X25519MLKEM768 handshake and rejects classical X25519 downgrade', async () => {
+  const { outboundTlsOptions } = await import('../src/outbound-tls.mjs');
+  const { certPem, keyPem } = createLoopbackMlDsa65Cert();
+
+  const requestWithOutboundTls = port => new Promise((resolve, reject) => {
+    const req = https.request({
+      hostname: '127.0.0.1',
+      port,
+      path: '/',
+      method: 'GET',
+      agent: false,
+      ca: certPem,
+      ...outboundTlsOptions('localhost'),
+    }, res => {
+      const protocol = res.socket?.getProtocol?.();
+      const chunks = [];
+      res.on('data', d => chunks.push(d));
+      res.on('end', () => resolve({
+        statusCode: res.statusCode,
+        protocol,
+        body: Buffer.concat(chunks).toString('utf8'),
+      }));
+    });
+    req.setTimeout(5000, () => req.destroy(new Error('TLS handshake timed out')));
+    req.on('error', reject);
+    req.end();
+  });
+
+  const pqcServer = https.createServer({
+    key: keyPem,
+    cert: certPem,
+    minVersion: 'TLSv1.3',
+    maxVersion: 'TLSv1.3',
+    ecdhCurve: 'X25519MLKEM768',
+  }, (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('pqc-ok');
+  });
+
+  try {
+    await new Promise(resolve => pqcServer.listen(0, '127.0.0.1', resolve));
+    const port = pqcServer.address().port;
+    const res = await requestWithOutboundTls(port);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.protocol, 'TLSv1.3');
+    assert.equal(res.body, 'pqc-ok');
+  } finally {
+    pqcServer.closeAllConnections?.();
+    await new Promise(resolve => pqcServer.close(resolve));
+  }
+
+  // Classical-only X25519 server must fail TLS handshake (no silent downgrade)
+  const classicalServer = https.createServer({
+    key: keyPem,
+    cert: certPem,
+    minVersion: 'TLSv1.3',
+    maxVersion: 'TLSv1.3',
+    ecdhCurve: 'X25519',
+  }, (_req, res) => {
+    res.writeHead(200);
+    res.end('should-not-negotiate');
+  });
+
+  try {
+    await new Promise(resolve => classicalServer.listen(0, '127.0.0.1', resolve));
+    const port = classicalServer.address().port;
+    await assert.rejects(
+      requestWithOutboundTls(port),
+      err => Boolean(err && typeof err.message === 'string' && err.message.length > 0),
+    );
+  } finally {
+    classicalServer.closeAllConnections?.();
+    await new Promise(resolve => classicalServer.close(resolve));
+  }
 });
