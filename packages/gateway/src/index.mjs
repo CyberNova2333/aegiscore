@@ -46,6 +46,15 @@ export {
 
 export const name = 'gateway';
 
+function readActivePreviousSecret(facade, secretKey, expiresKey) {
+  const prev = facade.getSecret(secretKey);
+  if (typeof prev !== 'string' || !prev) return null;
+  const rawExpires = facade.getSecret(expiresKey);
+  const expiresMs = typeof rawExpires === 'string' && rawExpires.trim() ? Number(rawExpires.trim()) : Number.NaN;
+  if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) return null;
+  return prev;
+}
+
 export async function apply(ctx, config = {}) {
   const slots = {
     contentInspect: ctx.get('content:inspect@1'),
@@ -100,7 +109,17 @@ export async function apply(ctx, config = {}) {
       },
       getUpstreamApiKey: () => config.upstreamApiKey || gatewaySecrets.getSecret('UPSTREAM_API_KEY') || null,
       getGatewayApiKey: () => config.gatewayApiKey || gatewaySecrets.getSecret('GATEWAY_API_KEY') || null,
+      getGatewayApiKeyPrevious: () => readActivePreviousSecret(
+        gatewaySecrets,
+        'GATEWAY_API_KEY_PREVIOUS',
+        'GATEWAY_API_KEY_PREVIOUS_EXPIRES_AT',
+      ),
       getGatewayAdminApiKey: () => config.gatewayAdminApiKey || adminSecrets.getSecret('GATEWAY_ADMIN_API_KEY') || null,
+      getGatewayAdminApiKeyPrevious: () => readActivePreviousSecret(
+        adminSecrets,
+        'GATEWAY_ADMIN_API_KEY_PREVIOUS',
+        'GATEWAY_ADMIN_API_KEY_PREVIOUS_EXPIRES_AT',
+      ),
       allowUnauthenticatedLoopback: config.allowUnauthenticatedLoopback === true,
       maxInFlightRequests: config.maxInFlightRequests,
       isReady: config.isReady,

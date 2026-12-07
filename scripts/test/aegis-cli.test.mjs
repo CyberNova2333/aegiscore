@@ -187,3 +187,46 @@ test('aegis-cli status, metrics (json & prometheus), alerts, and inspect query a
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('aegis-cli secrets rotate supports --grace-seconds dual-key window and validation', () => {
+  const stateDir = makeTempStateDir('aegis-cli-grace-');
+  try {
+    const first = JSON.parse(execFileSync(
+      process.execPath,
+      [CLI_PATH, 'secrets', 'rotate', '--target', 'gateway', '--grace-seconds', '120', '--print-once', '--state-dir', stateDir],
+      { encoding: 'utf8' },
+    ));
+    assert.equal(first.graceSeconds, 120);
+    assert.equal(first.graceActive, false);
+    assert.equal(first.previousExpiresAt, null);
+
+    const second = JSON.parse(execFileSync(
+      process.execPath,
+      [CLI_PATH, 'secrets', 'rotate', '--target', 'gateway', '--grace-seconds', '120', '--print-once', '--state-dir', stateDir],
+      { encoding: 'utf8' },
+    ));
+    assert.equal(second.graceSeconds, 120);
+    assert.equal(second.graceActive, true);
+    assert.ok(Date.parse(second.previousExpiresAt) > Date.now());
+    assert.notEqual(second.secret, first.secret);
+    assert.ok(second.meta.keys.includes('GATEWAY_API_KEY'));
+    assert.ok(second.meta.keys.includes('GATEWAY_API_KEY_PREVIOUS'));
+    assert.ok(second.meta.keys.includes('GATEWAY_API_KEY_PREVIOUS_EXPIRES_AT'));
+
+    const third = JSON.parse(execFileSync(
+      process.execPath,
+      [CLI_PATH, 'secrets', 'rotate', '--target', 'gateway', '--grace-seconds', '0', '--state-dir', stateDir],
+      { encoding: 'utf8' },
+    ));
+    assert.equal(third.graceActive, false);
+    assert.equal(third.previousExpiresAt, null);
+    assert.equal(third.meta.keys.includes('GATEWAY_API_KEY_PREVIOUS'), false);
+    assert.equal(third.meta.keys.includes('GATEWAY_API_KEY_PREVIOUS_EXPIRES_AT'), false);
+
+    const invalid = runCli(['--json', 'secrets', 'rotate', '--target', 'gateway', '--grace-seconds', '90000', '--state-dir', stateDir]);
+    assert.equal(invalid.status, 1);
+    assert.equal(JSON.parse(invalid.stderr).error.code, 'INVALID_GRACE_SECONDS');
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});

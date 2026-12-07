@@ -1498,3 +1498,63 @@ test('outboundTlsOptions completes loopback TLS 1.3 X25519MLKEM768 handshake and
     await new Promise(resolve => classicalServer.close(resolve));
   }
 });
+
+test('live gateway honors dual-key grace window without restart and rejects expired or overlapping keys', { timeout: 25_000 }, async () => {
+  const stateDir = makeTempStateDir('aegis-gw-grace-');
+  const secrets = createPluginSecretsStore({ stateDir, requirePrivateState: true });
+  secrets.adminView.setSecrets('gateway-upstream', { GATEWAY_API_KEY: 'gw-grace-v1-secret' });
+  secrets.adminView.setSecrets('gateway-admin', { GATEWAY_ADMIN_API_KEY: 'adm-grace-v1-secret' });
+
+  const daemon = await startAegisDaemon({
+    rootDir: ROOT_DIR,
+    stateDir,
+    requirePrivateState: true,
+    gatewayHost: '127.0.0.1',
+    gatewayPort: 0,
+    enableRuleFence: true,
+    enableLlmGuard: true,
+    consoleConfig: null,
+    inlineFenceConfig: { enabled: true },
+    inlineModerationConfig: { mode: 'local-only', policyProfile: 'balanced' },
+  });
+
+  const callInspect = token => fetch(`${daemon.gatewayServer.url}/v1/inspect`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ stage: 'input', text: 'grace window check' }),
+  });
+  const callStatus = token => fetch(`${daemon.gatewayServer.url}/v1/status`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+
+  try {
+    assert.equal((await callInspect('gw-grace-v1-secret')).status, 200);
+    assert.equal((await callStatus('adm-grace-v1-secret')).status, 200);
+
+    // Rotate gateway key with active 60s grace window
+    secrets.adminView.setSecrets('gateway-upstream', {
+      GATEWAY_API_KEY: 'gw-grace-v2-secret',
+      GATEWAY_API_KEY_PREVIOUS: 'gw-grace-v1-secret',
+      GATEWAY_API_KEY_PREVIOUS_EXPIRES_AT: String(Date.now() + 60_000),
+    });
+    assert.equal((await callInspect('gw-grace-v1-secret')).status, 200);
+    assert.equal((await callInspect('gw-grace-v2-secret')).status, 200);
+
+    // Expire the previous key window -> v1 rejected, v2 still allowed
+    secrets.adminView.setSecrets('gateway-upstream', {
+      GATEWAY_API_KEY_PREVIOUS_EXPIRES_AT: String(Date.now() - 1000),
+    });
+    assert.equal((await callInspect('gw-grace-v1-secret')).status, 401);
+    assert.equal((await callInspect('gw-grace-v2-secret')).status, 200);
+
+    // Cross-role key overlap (admin previous key matches gateway key) blocks admin auth
+    secrets.adminView.setSecrets('gateway-admin', {
+      GATEWAY_ADMIN_API_KEY_PREVIOUS: 'gw-grace-v2-secret',
+      GATEWAY_ADMIN_API_KEY_PREVIOUS_EXPIRES_AT: String(Date.now() + 60_000),
+    });
+    assert.equal((await callStatus('adm-grace-v1-secret')).status, 401);
+  } finally {
+    await daemon.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});

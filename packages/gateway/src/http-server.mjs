@@ -421,7 +421,9 @@ export async function createAegisHttpServer({
   getModerationConfig,
   getUpstreamApiKey = () => null,
   getGatewayApiKey = () => null,
+  getGatewayApiKeyPrevious = () => null,
   getGatewayAdminApiKey = () => null,
+  getGatewayAdminApiKeyPrevious = () => null,
   allowUnauthenticatedLoopback = false,
   maxInFlightRequests = 32,
   isReady = () => true,
@@ -439,14 +441,33 @@ export async function createAegisHttpServer({
   if (allowUnauthenticatedLoopback && !isLoopbackHost(host)) throw new Error("Unauthenticated preview is restricted to loopback.");
 
   function authorizeApiKey(req, admin = false) {
-    const requiredKey = admin ? getGatewayAdminApiKey() : getGatewayApiKey();
-    if (admin && requiredKey && timingSafeEqualText(requiredKey, getGatewayApiKey())) return false;
+    const gatewayKeys = [getGatewayApiKey(), getGatewayApiKeyPrevious()]
+      .filter(k => typeof k === 'string' && k.length > 0);
+    const adminKeys = [getGatewayAdminApiKey(), getGatewayAdminApiKeyPrevious()]
+      .filter(k => typeof k === 'string' && k.length > 0);
+    if (admin && adminKeys.length > 0 && gatewayKeys.length > 0) {
+      let crossRoleOverlap = false;
+      for (const ak of adminKeys) {
+        for (const gk of gatewayKeys) {
+          if (timingSafeEqualText(ak, gk)) crossRoleOverlap = true;
+        }
+      }
+      if (crossRoleOverlap) return false;
+    }
+    const activeKeys = admin ? adminKeys : gatewayKeys;
     const remote = String(req.socket.remoteAddress || '').replace(/^::ffff:/i, '');
-    if (!requiredKey) return allowUnauthenticatedLoopback && isLoopbackHost(remote) && (!admin || !getGatewayApiKey());
+    if (activeKeys.length === 0) {
+      return allowUnauthenticatedLoopback && isLoopbackHost(remote) && (!admin || gatewayKeys.length === 0);
+    }
     const authHeader = String(req.headers.authorization || '');
     const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
     const altKey = String(req.headers['x-aegis-api-key'] || '').trim();
-    return timingSafeEqualText(bearer || altKey, requiredKey);
+    const presented = bearer || altKey;
+    let matched = false;
+    for (const candidate of activeKeys) {
+      if (timingSafeEqualText(presented, candidate)) matched = true;
+    }
+    return matched;
   }
 
   const server = http.createServer(async (req, res) => {

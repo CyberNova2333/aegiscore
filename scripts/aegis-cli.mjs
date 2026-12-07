@@ -122,7 +122,7 @@ function redactText(raw, extraSecrets = []) {
 }
 
 function resolveToken(stateDir, { envKey, unitId, secretKey }) {
-  const fromEnv = process.env[envKey]?.trim();
+  const fromEnv = envKey ? process.env[envKey]?.trim() : '';
   if (fromEnv) return { token: fromEnv, source: 'env' };
   try {
     if (stateDir && fs.existsSync(stateDir)) {
@@ -206,7 +206,7 @@ function printHelp() {
     list   [--unit <id>] [--state-dir <path>]
     set    --unit <id> --key <KEY> (--value-stdin | --from-env <VAR> | --value <VAL>) [--dry-run]
     delete --unit <id> --key <KEY> [--dry-run]
-    rotate --target <gateway|admin> [--dry-run] [--print-once]
+    rotate --target <gateway|admin> [--grace-seconds <0..86400>] [--dry-run] [--print-once]
 
   aegis-core config <show|validate> [--kind all|fence|moderation|alert] [--state-dir <path>]
                                    查看（脱敏）或校验已持久化策略配置
@@ -656,34 +656,97 @@ function cmdSecrets(args, extraSecretsToRedact) {
   if (sub === 'rotate') {
     const target = getFlag(rest, '--target', null);
     const printOnce = hasFlag(rest, '--print-once');
+    const graceRaw = getFlag(rest, '--grace-seconds', '0');
+    const graceSeconds = Number(graceRaw);
     if (target !== 'gateway' && target !== 'admin') {
-      throw makeCliError('INVALID_TARGET', 'Usage: aegis-core secrets rotate --target <gateway|admin> [--dry-run] [--print-once]');
+      throw makeCliError('INVALID_TARGET', 'Usage: aegis-core secrets rotate --target <gateway|admin> [--grace-seconds <0..86400>] [--dry-run] [--print-once]');
+    }
+    if (!Number.isInteger(graceSeconds) || graceSeconds < 0 || graceSeconds > 86400) {
+      throw makeCliError('INVALID_GRACE_SECONDS', '--grace-seconds must be an integer between 0 and 86400.');
     }
     const spec = target === 'gateway'
-      ? { unitId: 'gateway-upstream', key: 'GATEWAY_API_KEY', peerUnit: 'gateway-admin', peerKey: 'GATEWAY_ADMIN_API_KEY', peerEnv: 'AEGIS_GATEWAY_ADMIN_API_KEY' }
-      : { unitId: 'gateway-admin', key: 'GATEWAY_ADMIN_API_KEY', peerUnit: 'gateway-upstream', peerKey: 'GATEWAY_API_KEY', peerEnv: 'AEGIS_GATEWAY_API_KEY' };
+      ? {
+          unitId: 'gateway-upstream',
+          key: 'GATEWAY_API_KEY',
+          prevKey: 'GATEWAY_API_KEY_PREVIOUS',
+          prevExpiresKey: 'GATEWAY_API_KEY_PREVIOUS_EXPIRES_AT',
+          peerUnit: 'gateway-admin',
+          peerKey: 'GATEWAY_ADMIN_API_KEY',
+          peerPrevKey: 'GATEWAY_ADMIN_API_KEY_PREVIOUS',
+          peerEnv: 'AEGIS_GATEWAY_ADMIN_API_KEY',
+        }
+      : {
+          unitId: 'gateway-admin',
+          key: 'GATEWAY_ADMIN_API_KEY',
+          prevKey: 'GATEWAY_ADMIN_API_KEY_PREVIOUS',
+          prevExpiresKey: 'GATEWAY_ADMIN_API_KEY_PREVIOUS_EXPIRES_AT',
+          peerUnit: 'gateway-upstream',
+          peerKey: 'GATEWAY_API_KEY',
+          peerPrevKey: 'GATEWAY_API_KEY_PREVIOUS',
+          peerEnv: 'AEGIS_GATEWAY_API_KEY',
+        };
     const peerTok = resolveToken(fs.existsSync(stateDir) ? stateDir : null, {
       envKey: spec.peerEnv,
       unitId: spec.peerUnit,
       secretKey: spec.peerKey,
     });
+    const peerPrevTok = resolveToken(fs.existsSync(stateDir) ? stateDir : null, {
+      envKey: null,
+      unitId: spec.peerUnit,
+      secretKey: spec.peerPrevKey,
+    });
+    const existingTok = resolveToken(fs.existsSync(stateDir) ? stateDir : null, {
+      envKey: null,
+      unitId: spec.unitId,
+      secretKey: spec.key,
+    });
+    const existingPrimary = existingTok.token || null;
+    if (existingPrimary) extraSecretsToRedact.push(existingPrimary);
+
     let generated = crypto.randomBytes(32).toString('base64url');
-    while (peerTok.token && generated === peerTok.token) {
+    while (
+      (peerTok.token && generated === peerTok.token)
+      || (peerPrevTok.token && generated === peerPrevTok.token)
+      || (existingPrimary && generated === existingPrimary)
+    ) {
       generated = crypto.randomBytes(32).toString('base64url');
     }
     if (!printOnce) extraSecretsToRedact.push(generated);
+
+    const graceActive = graceSeconds > 0 && Boolean(existingPrimary);
+    const expiresAtMs = graceActive ? Date.now() + graceSeconds * 1000 : null;
+    const previousExpiresAt = expiresAtMs ? new Date(expiresAtMs).toISOString() : null;
+
     if (dryRun) {
-      console.log(JSON.stringify({ ok: true, dryRun: true, target, unitId: spec.unitId, key: spec.key, stateDir, secretRedacted: true }, null, 2));
+      console.log(JSON.stringify({
+        ok: true,
+        dryRun: true,
+        target,
+        unitId: spec.unitId,
+        key: spec.key,
+        stateDir,
+        graceSeconds,
+        graceActive,
+        previousExpiresAt,
+        secretRedacted: true,
+      }, null, 2));
       return;
     }
     ensurePrivateDir(stateDir);
     const store = createPluginSecretsStore({ stateDir, requirePrivateState: true });
-    const meta = store.adminView.setSecrets(spec.unitId, { [spec.key]: generated });
+    const meta = store.adminView.setSecrets(spec.unitId, {
+      [spec.key]: generated,
+      [spec.prevKey]: graceActive ? existingPrimary : null,
+      [spec.prevExpiresKey]: graceActive ? String(expiresAtMs) : null,
+    });
     console.log(JSON.stringify({
       ok: true,
       dryRun: false,
       target,
       stateDir,
+      graceSeconds,
+      graceActive,
+      previousExpiresAt,
       meta,
       ...(printOnce ? { secret: generated } : { secretRedacted: true }),
     }, null, 2));
