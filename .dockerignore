@@ -1,0 +1,44 @@
+# Git and VCS metadata
+.git
+.gitignore
+.gitattributes
+.github
+.cnb.yml
+
+# Dependencies and stores (rebuilt cleanly in container)
+node_modules
+**/node_modules
+.pnpm-store
+
+# Python caches and build artifacts
+**/__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+
+# Secrets and local environment files (never bake into image layers)
+**/.npmrc
+**/.env
+**/.env.*
+!.env.example
+
+# Generated local state, database, and integrity manifest
+rpm.json
+.aegis-state
+.aegis-core
+.aegis-preview-*
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# Logs, coverage, and docs noise
+*.log
+.DS_Store
+tmp
+coverage
+DESIGN.md
+README.md
+README.en.md
+packages/*/README.md
+plugins/*/README.md

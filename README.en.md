@@ -86,13 +86,45 @@ pnpm run preview
 
 Raster inspection requires Pillow even before cloud dispatch: MIME/magic, complete decoding and single-frame checks are mandatory. Custom regex requests run in isolated short-lived processes (up to four concurrent, three-second wall deadline) and fail closed on resource exhaustion. Console policy drafts stay in page memory across tab/theme/status refreshes, with separate pattern/replacement/rule-ID fields and route holdback controls.
 
-For persistent production-style local operation:
+For persistent production-style local operation, use the one-click Linux provisioner, the unified `aegis-core` management CLI, or Docker Compose:
 
 ```bash
+# One-click local Linux setup (0700 state dir, distinct vault keys, console bundle, rpm.json, optional CLI & systemd unit)
+./scripts/deploy.sh --dry-run --state-dir ~/.aegis-core --install-cli --install-systemd
+./scripts/deploy.sh --state-dir ~/.aegis-core --install-cli --install-systemd
+
+# Or manual setup
 pnpm run generate:rpm
 pnpm run cli -- auth init --state-dir ~/.aegis-core
 pnpm run start -- --state-dir ~/.aegis-core --require-frozen-rpm
 ```
+
+### Management CLI (`aegis-core`)
+
+`pnpm run cli -- <command>` (or `~/.local/bin/aegis-core` when installed with `--install-cli`) supports global `--json` redacted output alongside all runtime and operational subcommands:
+
+```bash
+aegis-core doctor --state-dir ~/.aegis-core                   # Node/Python PQC TLS, ML-DSA-65, RPM & vault readiness
+aegis-core secrets rotate --target gateway --state-dir ~/.aegis-core
+aegis-core secrets rotate --target admin --state-dir ~/.aegis-core
+aegis-core config validate --state-dir ~/.aegis-core
+aegis-core status --state-dir ~/.aegis-core
+aegis-core metrics --format prometheus --state-dir ~/.aegis-core
+aegis-core alerts --state-dir ~/.aegis-core
+aegis-core inspect --state-dir ~/.aegis-core --stage input --text "hello world"
+aegis-core auth list --state-dir ~/.aegis-core
+aegis-core auth revoke --id <credentialId> --state-dir ~/.aegis-core
+```
+
+### Containerized Deployment (`compose.yaml`)
+
+```bash
+cp .env.example .env
+# Populate distinct AEGIS_GATEWAY_API_KEY and AEGIS_GATEWAY_ADMIN_API_KEY in .env
+docker compose up -d --build
+```
+
+`compose.yaml` binds strictly to `127.0.0.1:18800` by default and runs with a non-root user, `read_only: true`, `/tmp` tmpfs, and `cap_drop: [ALL]`. Mount and set `AEGIS_PYTHON_PATH` to an OpenSSL 3.5+ Python runtime when enabling outbound cloud moderation backends inside a container.
 
 ---
 

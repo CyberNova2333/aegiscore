@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+services:
+  aegis-core:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      # Bind only to host loopback by default; place behind a TLS reverse proxy for remote access.
+      - "127.0.0.1:${AEGIS_GATEWAY_PORT:-18800}:18800"
+    volumes:
+      - aegis-state:/var/lib/aegis-core
+    environment:
+      NODE_ENV: production
+      PYTHONDONTWRITEBYTECODE: "1"
+      AEGIS_STATE_DIR: /var/lib/aegis-core
+      AEGIS_GATEWAY_API_KEY: "${AEGIS_GATEWAY_API_KEY:-}"
+      AEGIS_GATEWAY_ADMIN_API_KEY: "${AEGIS_GATEWAY_ADMIN_API_KEY:-}"
+      AEGIS_UPSTREAM_API_KEY: "${AEGIS_UPSTREAM_API_KEY:-}"
+      AEGIS_PYTHON_PATH: "${AEGIS_PYTHON_PATH:-python3}"
+      AEGIS_WORKER_MAX_RSS_MB: "${AEGIS_WORKER_MAX_RSS_MB:-512}"
+      AEGIS_FENCE_USE_RE2: "${AEGIS_FENCE_USE_RE2:-0}"
+      AEGIS_SANDBOX_PDF_EXTRACT: "${AEGIS_SANDBOX_PDF_EXTRACT:-0}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:18800/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  aegis-state:
