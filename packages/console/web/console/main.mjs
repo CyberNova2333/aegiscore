@@ -2061,11 +2061,15 @@ function renderAlertsAndSecurity() {
         ),
   );
 
+  const enrolledPasskeys = Array.isArray(auth.passkeys) ? auth.passkeys : [];
+  const legacyPasskeys = enrolledPasskeys.filter(pk => pk.alg !== -49);
+  const canRevokeSingle = Boolean(auth.hasPassword) || enrolledPasskeys.length > 1;
+
   const authCard = el('div', { className: 'ag-card ag-form' },
     el('div', { className: 'ag-card-head' },
       el('div', {},
         el('h2', { className: 'ag-card-title' }, '控制台访问安全与会话策略'),
-        el('p', { className: 'ag-card-desc' }, '管理单源环回会话持久化策略、PassKey 密钥绑定与当前会话锁定。'),
+        el('p', { className: 'ag-card-desc' }, '管理单源环回会话持久化策略、ML-DSA-65 PassKey 迁移与凭据安全吊销。'),
       ),
       badge(auth.previewMode ? 'PREVIEW 模式' : `已鉴权 (${auth.authMethod || 'session'})`, auth.previewMode ? 'is-warn' : 'is-ok'),
     ),
@@ -2076,13 +2080,48 @@ function renderAlertsAndSecurity() {
       ),
       el('div', { className: 'ag-kv-item' },
         el('div', { className: 'ag-kv-k' }, '已绑定 PassKey 数量'),
-        el('div', { className: 'ag-kv-v' }, String(auth.passkeyCount ?? 0)),
+        el('div', { className: 'ag-kv-v' }, String(auth.passkeyCount ?? enrolledPasskeys.length)),
       ),
       el('div', { className: 'ag-kv-item' },
         el('div', { className: 'ag-kv-k' }, '会话持久化策略'),
         el('div', { className: 'ag-kv-v' }, auth.sessionPersistence === 'browser' ? 'browser（同浏览器保持）' : 'tab（仅当前标签页）'),
       ),
     ),
+    !auth.previewMode && legacyPasskeys.length > 0
+      ? el('div', { className: 'ag-banner is-warn' },
+          `检测到 ${legacyPasskeys.length} 枚旧算法通行密钥。新注册 PassKey 强制使用 ML-DSA-65（PQC）；请先绑定并测试新凭据，再吊销旧凭据以防止锁死控制台。`,
+        )
+      : null,
+    !auth.previewMode && enrolledPasskeys.length > 0
+      ? el('div', { className: 'ag-table-wrap' },
+          el('table', { className: 'ag-table' },
+            el('thead', {}, el('tr', {}, el('th', {}, '名称 / ID'), el('th', {}, '算法'), el('th', {}, '绑定 / 最近使用'), el('th', {}, '操作'))),
+            el('tbody', {},
+              ...enrolledPasskeys.map(pk => el('tr', {},
+                el('td', { className: 'ag-mono' }, `${pk.label || 'PassKey'} (${pk.idShort || String(pk.id || '').slice(0, 12)})`),
+                el('td', {}, pk.alg === -49 ? badge('ML-DSA-65 (PQC)', 'is-ok') : badge(`旧算法 (alg ${pk.alg ?? 'unknown'})`, 'is-warn')),
+                el('td', { className: 'ag-mono' }, `${formatIsoTime(pk.createdAt)} / ${formatIsoTime(pk.lastUsedAt)}`),
+                el('td', {},
+                  el('button', {
+                    type: 'button',
+                    className: 'ag-btn ag-btn-danger ag-btn-sm',
+                    disabled: !canRevokeSingle,
+                    title: canRevokeSingle ? '安全吊销此 PassKey 凭据' : '无强口令兜底时禁止吊销最后一把 PassKey',
+                    onClick: async () => {
+                      try {
+                        const res = await client.post('/api/auth/passkey/revoke', { credentialId: pk.id });
+                        state.auth = res.authState;
+                        startLiveStream();
+                        setBanner('ok', `已吊销 PassKey（${pk.label || pk.idShort}），剩余 ${res.remainingPasskeys} 枚凭据。`);
+                      } catch (err) { setBanner('danger', err.message); }
+                    },
+                  }, '吊销'),
+                ),
+              )),
+            ),
+          ),
+        )
+      : null,
     !auth.previewMode
       ? el('div', { className: 'ag-btn-row' },
           el('button', {
@@ -2106,10 +2145,11 @@ function renderAlertsAndSecurity() {
                   try {
                     const res = await handlePasskeyRegister({ label: `PassKey ${new Date().toLocaleDateString('zh-CN')}` });
                     state.auth = res.authState;
-                    setBanner('ok', '新 PassKey 密钥已成功绑定。');
+                    startLiveStream();
+                    setBanner('ok', '新 ML-DSA-65 PassKey 密钥已成功绑定。');
                   } catch (err) { setBanner('danger', err.message); }
                 },
-              }, '绑定新的 PassKey')
+              }, '绑定新的 ML-DSA-65 PassKey')
             : null,
         )
       : el('div', { className: 'ag-hint' }, '预览模式不会持久化鉴权变更；生产环境请通过 CLI (auth init) 初始化强口令或 PassKey。'),

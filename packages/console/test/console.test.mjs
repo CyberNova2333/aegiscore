@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import crypto, { generateKeyPairSync } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -1038,6 +1038,166 @@ test('revokePasskeySync blocks last-credential lockout unless force/replacement 
     assert.equal(after2.requirePasskey, false);
     assert.equal(after2.passkeys.length, 0);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/auth/passkey/revoke guards last credential, revokes secondary key, and rotates session', async () => {
+  const dir = makeTempStateDir('aegis-console-pk-revoke-');
+  const pk1 = generateKeyPairSync('ml-dsa-65');
+  const pk2 = generateKeyPairSync('ml-dsa-65');
+  enrollPasskeySync(dir, {
+    credential: {
+      credentialId: 'pk-ui-1',
+      alg: -49,
+      publicKeyPem: pk1.publicKey.export({ type: 'spki', format: 'pem' }),
+      signCount: 0,
+    },
+    label: 'Primary PQC',
+  });
+
+  const consoleSvc = await startUnifiedConsole({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir: dir,
+    requirePrivateState: true,
+  });
+
+  try {
+    const base = `http://localhost:${consoleSvc.port}`;
+    const jar = new Map();
+    const stateRes = await fetch(`${base}/api/auth/state`);
+    let cookieHeader = mergeCookies(jar, stateRes.headers);
+    let csrfToken = (await stateRes.json()).csrfToken;
+
+    const optsRes = await fetch(`${base}/api/auth/passkey/login/options`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: base, Cookie: cookieHeader, 'X-Aegis-CSRF': csrfToken },
+      body: JSON.stringify({}),
+    });
+    assert.equal(optsRes.status, 200);
+    const opts = await optsRes.json();
+
+    const clientDataJSON = Buffer.from(JSON.stringify({
+      type: 'webauthn.get',
+      challenge: opts.publicKey.challenge,
+      origin: base,
+    }), 'utf8').toString('base64url');
+    const rpIdHash = crypto.createHash('sha256').update('localhost').digest();
+    const counter = Buffer.alloc(4);
+    counter.writeUInt32BE(1, 0);
+    const authData = Buffer.concat([rpIdHash, Buffer.from([0x05]), counter]);
+    const sigPayload = Buffer.concat([
+      authData,
+      crypto.createHash('sha256').update(Buffer.from(clientDataJSON, 'base64url')).digest(),
+    ]);
+    const signature = crypto.sign(null, sigPayload, pk1.privateKey).toString('base64url');
+
+    const verifyRes = await fetch(`${base}/api/auth/passkey/login/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: base, Cookie: cookieHeader, 'X-Aegis-CSRF': csrfToken },
+      body: JSON.stringify({
+        challengeId: opts.challengeId,
+        credential: {
+          id: 'pk-ui-1',
+          response: {
+            clientDataJSON,
+            authenticatorData: authData.toString('base64url'),
+            signature,
+          },
+        },
+      }),
+    });
+    assert.equal(verifyRes.status, 200);
+    cookieHeader = mergeCookies(jar, verifyRes.headers);
+    const loginBody = await verifyRes.json();
+    const oldCookie = cookieHeader;
+    csrfToken = loginBody.csrfToken;
+    let tabToken = loginBody.tabToken;
+
+    // 1. Revoking the last PassKey is blocked (400)
+    const blockedRevoke = await fetch(`${base}/api/auth/passkey/revoke`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: base,
+        Cookie: cookieHeader,
+        'X-Aegis-CSRF': csrfToken,
+        'X-Aegis-Tab-Auth': tabToken,
+      },
+      body: JSON.stringify({ credentialId: 'pk-ui-1' }),
+    });
+    assert.equal(blockedRevoke.status, 400);
+    assert.match((await blockedRevoke.json()).error, /Cannot revoke the last PassKey/);
+
+    // 2. Enroll second PassKey, revoke the first, verify session rotation & old session invalidation
+    enrollPasskeySync(dir, {
+      credential: {
+        credentialId: 'pk-ui-2',
+        alg: -49,
+        publicKeyPem: pk2.publicKey.export({ type: 'spki', format: 'pem' }),
+        signCount: 0,
+      },
+      label: 'Backup PQC',
+    });
+
+    // Re-login after enroll (enrollPasskeySync bumps authVersion)
+    const reOpts = await fetch(`${base}/api/auth/passkey/login/options`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: base, Cookie: cookieHeader, 'X-Aegis-CSRF': csrfToken },
+      body: JSON.stringify({}),
+    }).then(r => r.json());
+    const reClientData = Buffer.from(JSON.stringify({ type: 'webauthn.get', challenge: reOpts.publicKey.challenge, origin: base }), 'utf8').toString('base64url');
+    const c2 = Buffer.alloc(4);
+    c2.writeUInt32BE(2, 0);
+    const ad2 = Buffer.concat([rpIdHash, Buffer.from([0x05]), c2]);
+    const sig2 = crypto.sign(null, Buffer.concat([ad2, crypto.createHash('sha256').update(Buffer.from(reClientData, 'base64url')).digest()]), pk1.privateKey).toString('base64url');
+    const reVerify = await fetch(`${base}/api/auth/passkey/login/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: base, Cookie: cookieHeader, 'X-Aegis-CSRF': csrfToken },
+      body: JSON.stringify({
+        challengeId: reOpts.challengeId,
+        credential: { id: 'pk-ui-1', response: { clientDataJSON: reClientData, authenticatorData: ad2.toString('base64url'), signature: sig2 } },
+      }),
+    });
+    assert.equal(reVerify.status, 200);
+    const staleCookieHeader = mergeCookies(jar, reVerify.headers);
+    const reBody = await reVerify.json();
+    const staleTabToken = reBody.tabToken;
+
+    const okRevoke = await fetch(`${base}/api/auth/passkey/revoke`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: base,
+        Cookie: staleCookieHeader,
+        'X-Aegis-CSRF': reBody.csrfToken,
+        'X-Aegis-Tab-Auth': staleTabToken,
+      },
+      body: JSON.stringify({ credentialId: 'pk-ui-1' }),
+    });
+    assert.equal(okRevoke.status, 200);
+    const nextCookieHeader = mergeCookies(jar, okRevoke.headers);
+    const revJson = await okRevoke.json();
+    assert.equal(revJson.ok, true);
+    assert.equal(revJson.revoked, true);
+    assert.equal(revJson.remainingPasskeys, 1);
+    assert.equal(revJson.authState.passkeyCount, 1);
+    assert.equal(revJson.authState.passkeys[0].id, 'pk-ui-2');
+    assert.notEqual(revJson.tabToken, staleTabToken);
+
+    // Stale session tokens are rejected, rotated session tokens succeed
+    const staleStatus = await fetch(`${base}/api/status`, {
+      headers: { Cookie: oldCookie, 'X-Aegis-Tab-Auth': tabToken },
+    });
+    assert.equal(staleStatus.status, 401);
+
+    const freshStatus = await fetch(`${base}/api/status`, {
+      headers: { Cookie: nextCookieHeader, 'X-Aegis-Tab-Auth': revJson.tabToken },
+    });
+    assert.equal(freshStatus.status, 200);
+  } finally {
+    await consoleSvc.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

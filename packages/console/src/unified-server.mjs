@@ -29,6 +29,7 @@ import { PASSKEY_ALGORITHM, toBase64Url, verifyAuthenticationResponse, verifyReg
 import {
   enrollPasskeySync,
   publicWebUiAuthSummary,
+  revokePasskeySync,
   setSessionPersistenceSync,
   setStrongPasswordAsync,
   updatePasskeySignCountSync,
@@ -914,6 +915,36 @@ export async function createUnifiedConsoleServer({
         appendAuditLog('console_auth', { outcome: 'session_persistence_updated', sessionPersistence: updated.sessionPersistence });
         return sendJson(res, 200, {
           ok: true,
+          csrfToken: newSession.csrfToken,
+          tabToken: newSession.tabToken,
+          authState: formatAuthStatePayload(updated, newSession),
+        }, { 'Set-Cookie': broker.loginCookies(newSession.sid) });
+      }
+
+      if (req.method === 'POST' && reqUrl.pathname === '/api/auth/passkey/revoke') {
+        if (!verifyAuthMutation(req, session)) return sendJson(res, 403, { error: 'CSRF validation failed.' });
+        if (session.authMethod === 'preview') return sendJson(res, 400, { error: 'Preview mode does not manage PassKeys.' });
+        const parsed = await readAuthenticatedJson(req, res, session);
+        if (!parsed) return;
+        let result;
+        try {
+          result = revokePasskeySync(stateDir, {
+            credentialId: parsed.body?.credentialId,
+            allowEmpty: false,
+            requirePrivateState,
+          });
+        } catch (err) {
+          return sendJson(res, 400, { error: redactErrorText(err?.message || 'PassKey revocation failed.') });
+        }
+        const updated = loadCurrentAuthRecord();
+        broker.invalidateAllSessions();
+        const newSession = broker.createSession(session.authMethod, updated.authVersion, updated.sessionPersistence);
+        appendAuditLog('console_auth', { outcome: 'passkey_revoked', remainingPasskeys: result.remainingPasskeys });
+        return sendJson(res, 200, {
+          ok: true,
+          revoked: result.revoked,
+          credentialId: result.credentialId,
+          remainingPasskeys: result.remainingPasskeys,
           csrfToken: newSession.csrfToken,
           tabToken: newSession.tabToken,
           authState: formatAuthStatePayload(updated, newSession),

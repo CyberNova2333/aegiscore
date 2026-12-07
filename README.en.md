@@ -105,8 +105,8 @@ pnpm run start -- --state-dir ~/.aegis-core --require-frozen-rpm
 
 ```bash
 aegis-core doctor --state-dir ~/.aegis-core                   # Node/Python PQC TLS, ML-DSA-65, RPM & vault readiness
-aegis-core secrets rotate --target gateway --state-dir ~/.aegis-core
-aegis-core secrets rotate --target admin --state-dir ~/.aegis-core
+aegis-core secrets rotate --target gateway --grace-seconds 300 --state-dir ~/.aegis-core
+aegis-core secrets rotate --target admin --grace-seconds 300 --state-dir ~/.aegis-core
 aegis-core config validate --state-dir ~/.aegis-core
 aegis-core status --state-dir ~/.aegis-core
 aegis-core metrics --format prometheus --state-dir ~/.aegis-core
@@ -124,7 +124,9 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-`compose.yaml` binds strictly to `127.0.0.1:18800` by default and runs with a non-root user, `read_only: true`, `/tmp` tmpfs, and `cap_drop: [ALL]`. Mount and set `AEGIS_PYTHON_PATH` to an OpenSSL 3.5+ Python runtime when enabling outbound cloud moderation backends inside a container.
+`compose.yaml` binds strictly to `127.0.0.1:18800` by default and runs with a non-root user, `read_only: true`, `/tmp` tmpfs, and `cap_drop: [ALL]`. The container image bundles Node 24 and Python 3.15 on Debian 13 Trixie (OpenSSL 3.5+), enabling native `TLS 1.3 + X25519MLKEM768` out of the box for both the gateway and Python moderation workers (`AEGIS_PYTHON_PATH` remains available for bare-metal overrides).
+
+The Console **Alerts & Security** tab also lists enrolled PassKeys, surfaces migration guidance for legacy non-`ML-DSA-65` keys, and offers lockout-protected credential revocation (`POST /api/auth/passkey/revoke`).
 
 ---
 

@@ -2929,6 +2929,9 @@
         )
       )
     );
+    const enrolledPasskeys = Array.isArray(auth.passkeys) ? auth.passkeys : [];
+    const legacyPasskeys = enrolledPasskeys.filter((pk) => pk.alg !== -49);
+    const canRevokeSingle = Boolean(auth.hasPassword) || enrolledPasskeys.length > 1;
     const authCard = el(
       "div",
       { className: "ag-card ag-form" },
@@ -2939,7 +2942,7 @@
           "div",
           {},
           el("h2", { className: "ag-card-title" }, "\u63A7\u5236\u53F0\u8BBF\u95EE\u5B89\u5168\u4E0E\u4F1A\u8BDD\u7B56\u7565"),
-          el("p", { className: "ag-card-desc" }, "\u7BA1\u7406\u5355\u6E90\u73AF\u56DE\u4F1A\u8BDD\u6301\u4E45\u5316\u7B56\u7565\u3001PassKey \u5BC6\u94A5\u7ED1\u5B9A\u4E0E\u5F53\u524D\u4F1A\u8BDD\u9501\u5B9A\u3002")
+          el("p", { className: "ag-card-desc" }, "\u7BA1\u7406\u5355\u6E90\u73AF\u56DE\u4F1A\u8BDD\u6301\u4E45\u5316\u7B56\u7565\u3001ML-DSA-65 PassKey \u8FC1\u79FB\u4E0E\u51ED\u636E\u5B89\u5168\u540A\u9500\u3002")
         ),
         badge(auth.previewMode ? "PREVIEW \u6A21\u5F0F" : `\u5DF2\u9274\u6743 (${auth.authMethod || "session"})`, auth.previewMode ? "is-warn" : "is-ok")
       ),
@@ -2956,7 +2959,7 @@
           "div",
           { className: "ag-kv-item" },
           el("div", { className: "ag-kv-k" }, "\u5DF2\u7ED1\u5B9A PassKey \u6570\u91CF"),
-          el("div", { className: "ag-kv-v" }, String(auth.passkeyCount ?? 0))
+          el("div", { className: "ag-kv-v" }, String(auth.passkeyCount ?? enrolledPasskeys.length))
         ),
         el(
           "div",
@@ -2965,6 +2968,51 @@
           el("div", { className: "ag-kv-v" }, auth.sessionPersistence === "browser" ? "browser\uFF08\u540C\u6D4F\u89C8\u5668\u4FDD\u6301\uFF09" : "tab\uFF08\u4EC5\u5F53\u524D\u6807\u7B7E\u9875\uFF09")
         )
       ),
+      !auth.previewMode && legacyPasskeys.length > 0 ? el(
+        "div",
+        { className: "ag-banner is-warn" },
+        `\u68C0\u6D4B\u5230 ${legacyPasskeys.length} \u679A\u65E7\u7B97\u6CD5\u901A\u884C\u5BC6\u94A5\u3002\u65B0\u6CE8\u518C PassKey \u5F3A\u5236\u4F7F\u7528 ML-DSA-65\uFF08PQC\uFF09\uFF1B\u8BF7\u5148\u7ED1\u5B9A\u5E76\u6D4B\u8BD5\u65B0\u51ED\u636E\uFF0C\u518D\u540A\u9500\u65E7\u51ED\u636E\u4EE5\u9632\u6B62\u9501\u6B7B\u63A7\u5236\u53F0\u3002`
+      ) : null,
+      !auth.previewMode && enrolledPasskeys.length > 0 ? el(
+        "div",
+        { className: "ag-table-wrap" },
+        el(
+          "table",
+          { className: "ag-table" },
+          el("thead", {}, el("tr", {}, el("th", {}, "\u540D\u79F0 / ID"), el("th", {}, "\u7B97\u6CD5"), el("th", {}, "\u7ED1\u5B9A / \u6700\u8FD1\u4F7F\u7528"), el("th", {}, "\u64CD\u4F5C"))),
+          el(
+            "tbody",
+            {},
+            ...enrolledPasskeys.map((pk) => el(
+              "tr",
+              {},
+              el("td", { className: "ag-mono" }, `${pk.label || "PassKey"} (${pk.idShort || String(pk.id || "").slice(0, 12)})`),
+              el("td", {}, pk.alg === -49 ? badge("ML-DSA-65 (PQC)", "is-ok") : badge(`\u65E7\u7B97\u6CD5 (alg ${pk.alg ?? "unknown"})`, "is-warn")),
+              el("td", { className: "ag-mono" }, `${formatIsoTime(pk.createdAt)} / ${formatIsoTime(pk.lastUsedAt)}`),
+              el(
+                "td",
+                {},
+                el("button", {
+                  type: "button",
+                  className: "ag-btn ag-btn-danger ag-btn-sm",
+                  disabled: !canRevokeSingle,
+                  title: canRevokeSingle ? "\u5B89\u5168\u540A\u9500\u6B64 PassKey \u51ED\u636E" : "\u65E0\u5F3A\u53E3\u4EE4\u515C\u5E95\u65F6\u7981\u6B62\u540A\u9500\u6700\u540E\u4E00\u628A PassKey",
+                  onClick: async () => {
+                    try {
+                      const res = await client.post("/api/auth/passkey/revoke", { credentialId: pk.id });
+                      state.auth = res.authState;
+                      startLiveStream();
+                      setBanner("ok", `\u5DF2\u540A\u9500 PassKey\uFF08${pk.label || pk.idShort}\uFF09\uFF0C\u5269\u4F59 ${res.remainingPasskeys} \u679A\u51ED\u636E\u3002`);
+                    } catch (err) {
+                      setBanner("danger", err.message);
+                    }
+                  }
+                }, "\u540A\u9500")
+              )
+            ))
+          )
+        )
+      ) : null,
       !auth.previewMode ? el(
         "div",
         { className: "ag-btn-row" },
@@ -2990,12 +3038,13 @@
             try {
               const res = await handlePasskeyRegister({ label: `PassKey ${(/* @__PURE__ */ new Date()).toLocaleDateString("zh-CN")}` });
               state.auth = res.authState;
-              setBanner("ok", "\u65B0 PassKey \u5BC6\u94A5\u5DF2\u6210\u529F\u7ED1\u5B9A\u3002");
+              startLiveStream();
+              setBanner("ok", "\u65B0 ML-DSA-65 PassKey \u5BC6\u94A5\u5DF2\u6210\u529F\u7ED1\u5B9A\u3002");
             } catch (err) {
               setBanner("danger", err.message);
             }
           }
-        }, "\u7ED1\u5B9A\u65B0\u7684 PassKey") : null
+        }, "\u7ED1\u5B9A\u65B0\u7684 ML-DSA-65 PassKey") : null
       ) : el("div", { className: "ag-hint" }, "\u9884\u89C8\u6A21\u5F0F\u4E0D\u4F1A\u6301\u4E45\u5316\u9274\u6743\u53D8\u66F4\uFF1B\u751F\u4EA7\u73AF\u5883\u8BF7\u901A\u8FC7 CLI (auth init) \u521D\u59CB\u5316\u5F3A\u53E3\u4EE4\u6216 PassKey\u3002")
     );
     return el("div", { className: "ag-form" }, policyCard, alertCard, deliveryCard, ...panels.map(renderPanelCard), authCard);

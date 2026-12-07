@@ -133,8 +133,8 @@ pnpm run start -- --state-dir ~/.aegis-core --require-frozen-rpm
 
 # 4) 常用管理与运维诊断命令（支持全局 --json 结构化输出）
 pnpm run cli -- doctor --state-dir ~/.aegis-core
-pnpm run cli -- secrets rotate --target gateway --state-dir ~/.aegis-core
-pnpm run cli -- secrets rotate --target admin --state-dir ~/.aegis-core
+pnpm run cli -- secrets rotate --target gateway --grace-seconds 300 --state-dir ~/.aegis-core
+pnpm run cli -- secrets rotate --target admin --grace-seconds 300 --state-dir ~/.aegis-core
 pnpm run cli -- config validate --state-dir ~/.aegis-core
 pnpm run cli -- status --state-dir ~/.aegis-core
 pnpm run cli -- metrics --format prometheus --state-dir ~/.aegis-core
@@ -152,7 +152,9 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-`compose.yaml` 默认仅绑定宿主机环回端口 `127.0.0.1:18800`，以非 root 用户、只读根文件系统（`read_only: true`）、`/tmp` 内存挂载与 `cap_drop: [ALL]` 运行。如需在容器内启用云端 HTTPS 审核后端，请挂载并设置指向 OpenSSL 3.5+ Python 的 `AEGIS_PYTHON_PATH`。
+`compose.yaml` 默认仅绑定宿主机环回端口 `127.0.0.1:18800`，以非 root 用户、只读根文件系统（`read_only: true`）、`/tmp` 内存挂载与 `cap_drop: [ALL]` 运行。镜像基于 Debian 13 Trixie 内置 Node 24 与 Python 3.15（OpenSSL 3.5+），网关与云端审核 Worker 开箱原生支持 `TLS 1.3 + X25519MLKEM768`；宿主机直跑时如需切换解释器，仍可通过 `AEGIS_PYTHON_PATH` 覆盖。
+
+控制台「告警与安全」页面内置通行密钥清单、旧算法密钥迁移告警与安全吊销按钮（`POST /api/auth/passkey/revoke`），可在线绑定 `ML-DSA-65` 新凭据并安全移除旧凭据。
 
 根插件的冻结摘要现在覆盖完整 `src/` 源文件树；从旧版本升级后，须在验证源码和控制台构建后重新生成 `rpm.json`。
 
