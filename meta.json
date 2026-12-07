@@ -1,0 +1,59 @@
+{
+  "$schema": "https://raw.githubusercontent.com/CyberNova2333/cybernova-homepage/main/public/schemas/repo-meta.v1.json",
+  "schemaVersion": 1,
+  "slug": "aegiscore",
+  "name": "AegisCore",
+  "title": {
+    "zh": "AegisCore · LLM 内容审查与安全过滤网关",
+    "en": "AegisCore · LLM Content Moderation Gateway"
+  },
+  "visibility": "public",
+  "status": "active",
+  "category": "ai-agent",
+  "featured": false,
+  "repository": "https://github.com/CyberNova2333/aegiscore",
+  "license": "AGPL-3.0-only",
+  "primaryLanguage": "JavaScript",
+  "techStack": [
+    "Cordis 4",
+    "Node.js",
+    "Python",
+    "SQLite",
+    "SSE"
+  ],
+  "tags": [
+    "llm-gateway",
+    "content-moderation",
+    "cordis",
+    "prompt-injection",
+    "pii-redaction",
+    "sse",
+    "nodejs",
+    "python"
+  ],
+  "summary": {
+    "zh": "基于 Cordis 的 LLM 内容审查网关，提供独立审查 API、OpenAI 兼容文本代理与流式扣留，并通过进程外 Python 规则/模型插件和本机控制台管理策略。",
+    "en": "Cordis-based LLM moderation gateway with inspection APIs, an OpenAI-compatible text proxy and streaming holdback, out-of-process Python rule/model plugins, and a local policy console."
+  },
+  "quickStart": [
+    "pnpm install --frozen-lockfile",
+    "pnpm run build:console",
+    "pnpm run preview"
+  ],
+  "additionalTermsConsent": {
+    "CyberNova": true
+  },
+  "updatedAt": "2026-12-03",
+  "highlights": {
+    "zh": [
+      "Cordis 内核调度规则围栏与模型审查插件，两者通过进程外 Python 工作进程执行",
+      "独立审查 API 与 OpenAI 兼容文本代理分别定义输入契约，流式响应在审查后释放",
+      "本机控制台管理策略和插件密钥，SQLite 保存告警状态"
+    ],
+    "en": [
+      "A Cordis kernel coordinates rule-fence and model-inspection plugins through separate Python workers",
+      "Inspection APIs and the OpenAI-compatible text proxy have distinct input contracts; streaming output is released after inspection",
+      "A local console manages policies and plugin secrets, with SQLite-backed alert state"
+    ]
+  }
+}
