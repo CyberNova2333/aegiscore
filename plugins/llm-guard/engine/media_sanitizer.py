@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from typing import Any, Dict, List, Optional, Tuple
 
-from .doc_sandbox import SandboxExtractionError, extract_pdf_text_sandboxed, is_pdf_document
+from .doc_sandbox import SandboxExtractionError, extract_pdf_content_sandboxed, is_pdf_document
 
 
 class MediaValidationError(ValueError):
@@ -440,7 +440,20 @@ def _sandbox_pdf_extract_enabled() -> bool:
     return os.environ.get("AEGIS_SANDBOX_PDF_EXTRACT", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _extract_document_text(raw: bytes, mime_type: Optional[str], max_doc_bytes: int) -> str:
+def _sandbox_pdf_images_enabled() -> bool:
+    return os.environ.get("AEGIS_SANDBOX_PDF_IMAGES", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _extract_document_content(
+    raw: bytes,
+    mime_type: Optional[str],
+    max_doc_bytes: int,
+    *,
+    caps: Dict[str, bool],
+    remaining_pixels: int,
+    source_index: Optional[int],
+) -> Tuple[str, List[SanitizedPacket]]:
+    """Extract inspectable text (and, under the explicit opt-in, raster images) from documents."""
     mime_lower = (mime_type or "").strip().lower()
     if (is_pdf_document(raw) or mime_lower == "application/pdf") and _sandbox_pdf_extract_enabled():
         if len(raw) > max_doc_bytes:
@@ -450,13 +463,36 @@ def _extract_document_text(raw: bytes, mime_type: Optional[str], max_doc_bytes: 
                 fail_closed=True,
             )
         try:
-            return extract_pdf_text_sandboxed(raw, max_bytes=max_doc_bytes)
+            content = extract_pdf_content_sandboxed(raw, max_bytes=max_doc_bytes, extract_images=_sandbox_pdf_images_enabled())
         except SandboxExtractionError as exc:
             raise MediaValidationError(
                 str(exc),
                 rule_id="MODALITY-DEPENDENCY-MISSING",
                 fail_closed=True,
             ) from exc
+        extracted_images: List[SanitizedPacket] = []
+        for name, data in content.images:
+            # Extracted images pass through the exact same raster pipeline as
+            # top-level image packets (magic, dimensions, single frame, Pillow
+            # verify/load); any failure rejects the whole document.
+            width, height = _verify_raster(data, None, remaining_pixels, caps)
+            extracted_images.append(SanitizedPacket(
+                modality="image",
+                ref_kind="inline",
+                mime_type=_raster_mime(data),
+                raw_bytes=data,
+                extracted_text="",
+                source_index=source_index,
+                image_pixels=width * height,
+                image_width=width,
+                image_height=height,
+            ))
+        return content.text, extracted_images
+    return _extract_plain_document_text(raw, mime_type, max_doc_bytes), []
+
+
+def _extract_plain_document_text(raw: bytes, mime_type: Optional[str], max_doc_bytes: int) -> str:
+    mime_lower = (mime_type or "").strip().lower()
     is_binary_mime = mime_lower in _BINARY_DOC_MIMES or mime_lower.startswith("application/vnd.")
     header = raw.lstrip(b" \t\r\n\x0b\x0c")
     if header.startswith(b"\xef\xbb\xbf"):
@@ -600,11 +636,19 @@ def sanitize_modality_packets(
                 caps = probe_optional_decoders()
             _inspect_audio_or_video_bytes(modality, raw_bytes, caps, allow_remote_cloud)
         elif modality == "document":
-            extracted_text = _extract_document_text(
+            # Only the PDF image-extraction path needs decoder capabilities; plain
+            # text documents must not pay a decoder probe.
+            if not caps and is_pdf_document(raw_bytes) and _sandbox_pdf_extract_enabled() and _sandbox_pdf_images_enabled():
+                caps = probe_optional_decoders()
+            extracted_text, doc_images = _extract_document_content(
                 raw_bytes,
                 mime_type,
                 max_doc_bytes,
+                caps=caps,
+                remaining_pixels=remaining_pixels,
+                source_index=src_idx if isinstance(src_idx, int) else None,
             )
+            embedded_images.extend(doc_images)
 
         remaining_bytes -= sum(len(pkt.raw_bytes or b"") for pkt in embedded_images)
         remaining_pixels -= image_pixels + sum(pkt.image_pixels for pkt in embedded_images)

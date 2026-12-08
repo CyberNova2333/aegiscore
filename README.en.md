@@ -68,7 +68,7 @@ Client / App
 
 - **Node.js** `>= 24` (built-in `node:sqlite` & `node:test`, native TLS 1.3 `X25519MLKEM768` & `ML-DSA-65` AKP support)
 - **pnpm** `12.x`
-- **Python** `>= 3.10` (standard library only for core engines and tests; optional extras in `pyproject.toml`: `pip install -e ".[media]"` for `Pillow` image decoding, `".[regex]"` for optional `google-re2` (also set `AEGIS_FENCE_USE_RE2=1`), `".[pdf]"` for `pypdf`, or `".[all]"`. Set `AEGIS_SANDBOX_PDF_EXTRACT=1` to opt into isolated `-B -I` subprocess text-only PDF extraction; images, attachments, actions and drawing operators remain blocked)
+- **Python** `>= 3.10` (standard library only for core engines and tests; optional extras in `pyproject.toml`: `pip install -e ".[media]"` for `Pillow` image decoding, `".[regex]"` for optional `google-re2` (also set `AEGIS_FENCE_USE_RE2=1`), `".[pdf]"` for `pypdf`, or `".[all]"`. Set `AEGIS_SANDBOX_PDF_EXTRACT=1` to opt into isolated `-B -I` subprocess text-only PDF extraction, and additionally `AEGIS_SANDBOX_PDF_IMAGES=1` to turn sandbox-extracted embedded raster images into packets through the exact same full-decode pipeline as top-level images — inline images, vector drawing, attachments, annotations and actions remain blocked)
 - **Outbound HTTPS (`TLS 1.3 + X25519MLKEM768`)**: Both the Node gateway and Python LLM worker enforce hybrid post-quantum TLS 1.3 without silent downgrade. If system Python links an older OpenSSL lacking `X25519MLKEM768`, point `AEGIS_PYTHON_PATH` to a compatible interpreter (see [Gateway Outbound HTTPS](./packages/gateway/README.md#outbound-https) and [LLM Guard Runtime](./plugins/llm-guard/README.md#outbound-https-runtime)).
 
 ---

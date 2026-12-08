@@ -59,7 +59,7 @@
 - 启动时宿主随机生成 256-bit `AEGIS_*_SERVICE_TOKEN` 通过最小化清洗后的环境变量传入子进程（不继承宿主无关密钥）。
 - 就绪探测使用随机 `X-Aegis-Challenge` + HMAC-SHA256 `token_proof` 防止端口抢占与伪造服务；业务请求必须携带 `X-Aegis-Service-Token`。
 - **Worker 运行时遥测与 RSS 看门狗自愈**：两个 Python Worker 仅向持合法服务 Token 的 `/api/status` 请求返回实时 `metrics`（`pid`、`uptimeSec`、`rssBytes`、`peakRssBytes`、`inFlight`、`requestsTotal`、`errorsTotal`、`p50LatencyMs`、`p95LatencyMs`）；Node 服务管理器按 `AEGIS_WORKER_MAX_RSS_MB`（默认 `512` MiB，`0` 关闭）周期巡检，当 Worker 超过阈值且无在途请求（`inFlightCount === 0`）时平滑回收子进程，下一请求到来时自动拉起新 Worker，兼顾内存上限与零请求中断。未鉴权状态查询只提供最小就绪信息和挑战证明。首次握手记录 RSS，回收/退出清零，异步探测同时核对进程身份与 Token，等待回收可取消。RSS 配置拒绝布尔值、空字符串与正值下取整为零，仅显式数值 `0` 关闭。
-- **孤立 PDF 文本提取沙箱（Opt-In）**：`plugins/llm-guard/engine/doc_sandbox.py` 以 `python3 -B -I` 独立短生命周期子进程解析 `application/pdf`（POSIX 环境设置 `RLIMIT_AS=128MiB`、`RLIMIT_CPU=2s`、`RLIMIT_NOFILE=32`）；默认保持关闭以维持 Fail-Closed，仅在显式设置 `AEGIS_SANDBOX_PDF_EXTRACT=1` 且环境具备可用 `pypdf`（`pip install -e ".[pdf]"`）时启用。PDF 头可位于前 1024 字节；当前仅允许可提取的纯文本 PDF，图像、Form/Type3、附件、注释、主动动作与绘图操作均拒绝。并发最多 4 个，stderr 丢弃，输出使用 ASCII 转义 JSON；此能力不表示完整 PDF 多模态审查。
+- **孤立 PDF 文本提取沙箱（Opt-In）**：`plugins/llm-guard/engine/doc_sandbox.py` 以 `python3 -B -I` 独立短生命周期子进程解析 `application/pdf`（POSIX 环境设置 `RLIMIT_AS=128MiB`、`RLIMIT_CPU=2s`、`RLIMIT_NOFILE=32`）；默认保持关闭以维持 Fail-Closed，仅在显式设置 `AEGIS_SANDBOX_PDF_EXTRACT=1` 且环境具备可用 `pypdf`（`pip install -e ".[pdf]"`）时启用。PDF 头可位于前 1024 字节；开启提取后当前允许「可完整校验的纯文本 PDF」与「显式叠加 `AEGIS_SANDBOX_PDF_IMAGES=1` 后、沙箱逐张枚举出的 XObject 光栅图」——提取图片回到主进程按与顶层图片完全相同的管线校验（魔数、尺寸、单帧、Pillow `verify`/`load`）并转包送审（单张 ≤ 4 MiB、至多 8 张、聚合 ≤ 8 MiB，仅识别 PNG/JPEG/GIF/WebP 魔数）；inline image、矢量绘图、Form/Type3、附件、注释、主动动作与未知图像编码仍一律拒绝。并发最多 2 个，stderr 丢弃，输出使用 ASCII 转义 JSON；此能力不表示完整 PDF 多模态审查。
 
 ---
 

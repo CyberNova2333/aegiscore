@@ -132,7 +132,8 @@ test('handoff: engine client forwards current blocked origins, rejects malformed
 });
 
 test('handoff: a normally spawned worker receives the PDF sandbox opt-in', async t => {
-  const generated = spawnSync('python3', ['-B', '-c', `import io,base64
+  const pythonBin = process.env.AEGIS_PYTHON_PATH?.trim() || 'python3';
+  const generated = spawnSync(pythonBin, ['-B', '-c', `import io,base64
 from pypdf import PdfWriter
 from pypdf.generic import DictionaryObject,NameObject,DecodedStreamObject
 w=PdfWriter();p=w.add_blank_page(100,100)
@@ -142,10 +143,25 @@ s=DecodedStreamObject();s.set_data(b'BT /F1 10 Tf 10 40 Td (OK) Tj ET');p[NameOb
 b=io.BytesIO();w.write(b);print(base64.b64encode(b.getvalue()).decode())`], { encoding: 'utf8', timeout: 10000 });
   if (generated.status !== 0 && /No module named ['"]pypdf/.test(generated.stderr || '')) { t.skip('optional pypdf unavailable'); return; }
   assert.equal(generated.status, 0, generated.stderr);
+  const imagePdf = spawnSync(pythonBin, ['-B', '-c', `import io,base64
+from pypdf import PdfWriter
+from pypdf.generic import DictionaryObject,NameObject,DecodedStreamObject,NumberObject
+w=PdfWriter();p=w.add_blank_page(100,100)
+font=DictionaryObject({NameObject('/Type'):NameObject('/Font'),NameObject('/Subtype'):NameObject('/Type1'),NameObject('/BaseFont'):NameObject('/Helvetica')})
+p[NameObject('/Resources')]=DictionaryObject({NameObject('/Font'):DictionaryObject({NameObject('/F1'):w._add_object(font)})})
+s=DecodedStreamObject();s.set_data(b'BT /F1 10 Tf 10 40 Td (OK) Tj ET');p[NameObject('/Contents')]=w._add_object(s)
+img=DecodedStreamObject();img.set_data(b'\\xff\\x00\\x00')
+img.update({NameObject('/Type'):NameObject('/XObject'),NameObject('/Subtype'):NameObject('/Image'),NameObject('/Width'):NumberObject(1),NameObject('/Height'):NumberObject(1),NameObject('/BitsPerComponent'):NumberObject(8),NameObject('/ColorSpace'):NameObject('/DeviceRGB')})
+p[NameObject('/Resources')][NameObject('/XObject')]=DictionaryObject({NameObject('/Im1'):w._add_object(img)})
+b=io.BytesIO();w.write(b);print(base64.b64encode(b.getvalue()).decode())`], { encoding: 'utf8', timeout: 10000 });
+  if (imagePdf.status !== 0) { t.skip('optional pypdf image fixture unavailable'); return; }
+  assert.equal(imagePdf.status, 0, imagePdf.stderr);
   const old = process.env.AEGIS_SANDBOX_PDF_EXTRACT;
+  const oldImages = process.env.AEGIS_SANDBOX_PDF_IMAGES;
   try {
     for (const enabled of ['0', '1']) {
       process.env.AEGIS_SANDBOX_PDF_EXTRACT = enabled;
+      delete process.env.AEGIS_SANDBOX_PDF_IMAGES;
       const client = createModerationEngineClient({ timeoutMs: 10000 });
       try {
         await client.ensureRunning();
@@ -158,8 +174,29 @@ b=io.BytesIO();w.write(b);print(base64.b64encode(b.getvalue()).decode())`], { en
       assert.equal(client.getMetrics().lastWorkerRssBytes, 0);
       assert.equal(client.getMetrics().pid, null);
     }
+    // Image opt-in: the worker receives the normalized switch and extracts the
+    // embedded image; the strict local profile then fails closed on the image
+    // packet when no image-capable guard exists, and blocks without the opt-in.
+    for (const imagesEnabled of ['0', '1']) {
+      process.env.AEGIS_SANDBOX_PDF_EXTRACT = '1';
+      if (imagesEnabled === '1') process.env.AEGIS_SANDBOX_PDF_IMAGES = 'yes';
+      else delete process.env.AEGIS_SANDBOX_PDF_IMAGES;
+      const client = createModerationEngineClient({ timeoutMs: 10000 });
+      try {
+        await client.ensureRunning();
+        const res = await client.inspect({ protocolVersion: 2, stage: 'input', payload: {}, modalityPackets: [
+          { modality: 'document', refKind: 'inline', mimeType: 'application/pdf', inlineData: imagePdf.stdout.trim() },
+        ] }, { mode: 'local-only', policyProfile: 'strict' });
+        assert.equal(res.verdict.decision, 'block', JSON.stringify(res.verdict));
+        if (imagesEnabled === '1') {
+          assert.equal(res.verdict.ruleId, 'MODALITY-DEPENDENCY-MISSING', JSON.stringify(res.verdict));
+        }
+      } finally { await client.close(); }
+    }
   } finally {
     if (old === undefined) delete process.env.AEGIS_SANDBOX_PDF_EXTRACT;
     else process.env.AEGIS_SANDBOX_PDF_EXTRACT = old;
+    if (oldImages === undefined) delete process.env.AEGIS_SANDBOX_PDF_IMAGES;
+    else process.env.AEGIS_SANDBOX_PDF_IMAGES = oldImages;
   }
 });

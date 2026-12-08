@@ -75,6 +75,10 @@ function sanitizedEngineEnv() {
     const rawSandbox = process.env.AEGIS_SANDBOX_PDF_EXTRACT.trim().toLowerCase();
     env.AEGIS_SANDBOX_PDF_EXTRACT = ['1', 'true', 'yes', 'on'].includes(rawSandbox) ? '1' : '0';
   }
+  if (process.env.AEGIS_SANDBOX_PDF_IMAGES !== undefined) {
+    const rawImages = process.env.AEGIS_SANDBOX_PDF_IMAGES.trim().toLowerCase();
+    env.AEGIS_SANDBOX_PDF_IMAGES = ['1', 'true', 'yes', 'on'].includes(rawImages) ? '1' : '0';
+  }
   return env;
 }
 

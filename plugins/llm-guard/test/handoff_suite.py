@@ -131,10 +131,14 @@ class MediaHandoffTests(unittest.TestCase):
             for raw in samples:
                 with self.subTest(raw=raw[:20]), self.assertRaises(MediaValidationError):
                     sanitize_modality_packets([packet(raw, "text/plain", "document")], media_cfg={}, allow_remote_cloud=False)
-        with patch.dict(os.environ, {"AEGIS_SANDBOX_PDF_EXTRACT": "1"}), patch("engine.media_sanitizer.extract_pdf_text_sandboxed", return_value="checked") as extract:
+        with patch.dict(os.environ, {"AEGIS_SANDBOX_PDF_EXTRACT": "1"}), patch(
+            "engine.media_sanitizer.extract_pdf_content_sandboxed",
+            return_value=doc_sandbox.PdfExtractedContent("checked", []),
+        ) as extract:
             out = sanitize_modality_packets([packet(b" %PDF-1.4\ntext", "text/plain", "document")], media_cfg={}, allow_remote_cloud=False)
             self.assertEqual(out[0].extracted_text, "checked")
             extract.assert_called_once()
+            self.assertEqual(extract.call_args.kwargs.get("extract_images"), False)
 
 
 class PdfSandboxHandoffTests(unittest.TestCase):
@@ -186,6 +190,54 @@ class PdfSandboxHandoffTests(unittest.TestCase):
         for kind in ("image", "inline-image", "vector-image", "attachment", "javascript", "open-action", "annotation", "outline-action", "indirect-action", "indirect-type3"):
             with self.subTest(kind=kind), self.assertRaises(doc_sandbox.SandboxExtractionError):
                 doc_sandbox.extract_pdf_text_sandboxed(self.make_pdf(kind), max_bytes=256 * 1024)
+
+    @unittest.skipUnless(_HAS_PYPDF, "pypdf optional")
+    def test_real_sandbox_extracts_pdf_images_under_optin_and_keeps_reject_surface(self):
+        # Image opt-in: the XObject image is extracted as raster bytes alongside text.
+        content = doc_sandbox.extract_pdf_content_sandboxed(self.make_pdf("image"), max_bytes=256 * 1024, extract_images=True)
+        self.assertEqual(content.text, "OK")
+        self.assertEqual(len(content.images), 1)
+        name, data = content.images[0]
+        self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+        # The rest of the reject surface stays intact under the image opt-in:
+        # inline images, vector drawing, attachments, active content and exotic
+        # font subtypes remain unverifiable and fail closed.
+        for kind in ("inline-image", "vector-image", "attachment", "javascript", "open-action", "annotation", "outline-action", "indirect-action", "indirect-type3"):
+            with self.subTest(kind=kind), self.assertRaises(doc_sandbox.SandboxExtractionError):
+                doc_sandbox.extract_pdf_content_sandboxed(self.make_pdf(kind), max_bytes=256 * 1024, extract_images=True)
+        # Without the image opt-in the image XObject PDF still fails closed.
+        with self.assertRaises(doc_sandbox.SandboxExtractionError):
+            doc_sandbox.extract_pdf_content_sandboxed(self.make_pdf("image"), max_bytes=256 * 1024, extract_images=False)
+
+    @unittest.skipUnless(_HAS_PYPDF, "pypdf optional")
+    def test_media_pipeline_extracts_pdf_images_as_packets_under_both_optins(self):
+        with patch.dict(os.environ, {"AEGIS_SANDBOX_PDF_EXTRACT": "1", "AEGIS_SANDBOX_PDF_IMAGES": "1"}):
+            out = sanitize_modality_packets(
+                [packet(self.make_pdf("image"), "application/pdf", "document")],
+                media_cfg={},
+                allow_remote_cloud=False,
+            )
+            self.assertEqual(len(out), 2)
+            self.assertEqual(out[0].modality, "document")
+            self.assertEqual(out[0].extracted_text, "OK")
+            self.assertEqual(out[1].modality, "image")
+            self.assertEqual(out[1].mime_type, "image/png")
+            self.assertGreater(out[1].image_width, 0)
+        with patch.dict(os.environ, {"AEGIS_SANDBOX_PDF_EXTRACT": "1", "AEGIS_SANDBOX_PDF_IMAGES": "0"}):
+            with self.assertRaises(MediaValidationError):
+                sanitize_modality_packets(
+                    [packet(self.make_pdf("image"), "application/pdf", "document")],
+                    media_cfg={},
+                    allow_remote_cloud=False,
+                )
+        with patch.dict(os.environ, {"AEGIS_SANDBOX_PDF_EXTRACT": "1", "AEGIS_SANDBOX_PDF_IMAGES": "1"}):
+            # Inline images stay unverifiable even with both opt-ins enabled.
+            with self.assertRaises(MediaValidationError):
+                sanitize_modality_packets(
+                    [packet(self.make_pdf("inline-image"), "application/pdf", "document")],
+                    media_cfg={},
+                    allow_remote_cloud=False,
+                )
 
     def test_sandbox_stdout_locale_env_stderr_and_concurrency_contract(self):
         result = subprocess.CompletedProcess([], 0, stdout=b'{"ok":true,"text":"checked"}')
