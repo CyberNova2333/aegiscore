@@ -170,7 +170,7 @@ function terminateChild(proc) {
 
 export function createRuleFenceClient({
   baseUrl = null,
-  pythonPath = process.platform === 'win32' ? 'python' : 'python3',
+  pythonPath = process.env.AEGIS_PYTHON_PATH?.trim() || (process.platform === 'win32' ? 'python' : 'python3'),
   host = '127.0.0.1',
   port = 0,
   spawnService = !baseUrl,

@@ -244,18 +244,22 @@ export class MechanismSlot {
     }
 
     const frozenAfterInput = freezeHookView(currentInput);
+    let outputBlocked = Boolean(output && typeof output === 'object' && !Array.isArray(output) && output.blocked === true);
     for (const item of [...self.#hooks.after]) {
-      const next = await item.handler(output, frozenAfterInput);
-      if (next === undefined) continue;
+      const arg = outputBlocked ? freezeHookView(output) : output;
+      const next = await item.handler(arg, frozenAfterInput);
+      // Once blocked by baseAction or an earlier after hook, downstream hooks still
+      // run cleanup notifications but cannot clear or overwrite the blocked verdict.
+      if (outputBlocked || next === undefined) continue;
       if (next && typeof next === 'object' && !Array.isArray(next)) {
         const spread = { ...next };
-        const nextBlocked = spread.blocked === true;
-        if (nextBlocked) {
+        if (spread.blocked === true) {
           output = {
             ...spread,
             blocked: true,
           };
-          break;
+          outputBlocked = true;
+          continue;
         }
         output = spread;
         continue;

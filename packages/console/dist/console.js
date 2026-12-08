@@ -266,7 +266,7 @@
   }
   function supportsBrowserPasskey() {
     return Boolean(
-      window.PublicKeyCredential && navigator.credentials && typeof navigator.credentials.create === "function" && typeof navigator.credentials.get === "function" && (window.location.hostname === "localhost" || window.isSecureContext)
+      window.PublicKeyCredential && navigator.credentials && typeof navigator.credentials.create === "function" && typeof navigator.credentials.get === "function" && window.location.hostname === "localhost"
     );
   }
 
@@ -394,6 +394,7 @@
     theme: "light",
     loading: true,
     auth: null,
+    authActionBusy: false,
     status: null,
     moderationConfig: null,
     moderationDraft: null,
@@ -2932,6 +2933,18 @@
     const enrolledPasskeys = Array.isArray(auth.passkeys) ? auth.passkeys : [];
     const legacyPasskeys = enrolledPasskeys.filter((pk) => pk.alg !== -49);
     const canRevokeSingle = Boolean(auth.hasPassword) || enrolledPasskeys.length > 1;
+    const authBusy = state.authActionBusy === true;
+    const runAuthAction = async (fn) => {
+      if (state.authActionBusy) return;
+      state.authActionBusy = true;
+      render();
+      try {
+        await fn();
+      } finally {
+        state.authActionBusy = false;
+        render();
+      }
+    };
     const authCard = el(
       "div",
       { className: "ag-card ag-form" },
@@ -2973,6 +2986,7 @@
         { className: "ag-banner is-warn" },
         `\u68C0\u6D4B\u5230 ${legacyPasskeys.length} \u679A\u65E7\u7B97\u6CD5\u901A\u884C\u5BC6\u94A5\u3002\u65B0\u6CE8\u518C PassKey \u5F3A\u5236\u4F7F\u7528 ML-DSA-65\uFF08PQC\uFF09\uFF1B\u8BF7\u5148\u7ED1\u5B9A\u5E76\u6D4B\u8BD5\u65B0\u51ED\u636E\uFF0C\u518D\u540A\u9500\u65E7\u51ED\u636E\u4EE5\u9632\u6B62\u9501\u6B7B\u63A7\u5236\u53F0\u3002`
       ) : null,
+      !auth.previewMode && auth.hasPassword && enrolledPasskeys.length === 0 ? el("div", { className: "ag-hint" }, "\u63D0\u793A\uFF1A\u9996\u6B21\u7ED1\u5B9A PassKey \u540E\u5C06\u5207\u6362\u4E3A PassKey \u5F3A\u9274\u6743\u5E76\u6E05\u9664\u5F53\u524D\u767B\u5F55\u53E3\u4EE4\uFF1B\u5982\u9700\u56DE\u9000\u53EF\u5728 CLI \u901A\u8FC7 aegis-core auth revoke --id <credId> --force \u89E3\u9664\u3002") : null,
       !auth.previewMode && enrolledPasskeys.length > 0 ? el(
         "div",
         { className: "ag-table-wrap" },
@@ -2995,9 +3009,9 @@
                 el("button", {
                   type: "button",
                   className: "ag-btn ag-btn-danger ag-btn-sm",
-                  disabled: !canRevokeSingle,
+                  disabled: authBusy || !canRevokeSingle,
                   title: canRevokeSingle ? "\u5B89\u5168\u540A\u9500\u6B64 PassKey \u51ED\u636E" : "\u65E0\u5F3A\u53E3\u4EE4\u515C\u5E95\u65F6\u7981\u6B62\u540A\u9500\u6700\u540E\u4E00\u628A PassKey",
-                  onClick: async () => {
+                  onClick: () => void runAuthAction(async () => {
                     try {
                       const res = await client.post("/api/auth/passkey/revoke", { credentialId: pk.id });
                       state.auth = res.authState;
@@ -3006,7 +3020,7 @@
                     } catch (err) {
                       setBanner("danger", err.message);
                     }
-                  }
+                  })
                 }, "\u540A\u9500")
               )
             ))
@@ -3019,7 +3033,8 @@
         el("button", {
           type: "button",
           className: "ag-btn ag-btn-sm",
-          onClick: async () => {
+          disabled: authBusy,
+          onClick: () => void runAuthAction(async () => {
             const next = auth.sessionPersistence === "browser" ? "tab" : "browser";
             try {
               const res = await client.post("/api/auth/settings", { sessionPersistence: next });
@@ -3029,12 +3044,13 @@
             } catch (err) {
               setBanner("danger", err.message);
             }
-          }
+          })
         }, `\u5207\u6362\u4E3A ${auth.sessionPersistence === "browser" ? "tab\uFF08\u6807\u7B7E\u9875\u9694\u79BB\uFF09" : "browser\uFF08\u8DE8\u6807\u7B7E\u9875\uFF09"}`),
         supportsBrowserPasskey() ? el("button", {
           type: "button",
           className: "ag-btn ag-btn-sm",
-          onClick: async () => {
+          disabled: authBusy,
+          onClick: () => void runAuthAction(async () => {
             try {
               const res = await handlePasskeyRegister({ label: `PassKey ${(/* @__PURE__ */ new Date()).toLocaleDateString("zh-CN")}` });
               state.auth = res.authState;
@@ -3043,7 +3059,7 @@
             } catch (err) {
               setBanner("danger", err.message);
             }
-          }
+          })
         }, "\u7ED1\u5B9A\u65B0\u7684 ML-DSA-65 PassKey") : null
       ) : el("div", { className: "ag-hint" }, "\u9884\u89C8\u6A21\u5F0F\u4E0D\u4F1A\u6301\u4E45\u5316\u9274\u6743\u53D8\u66F4\uFF1B\u751F\u4EA7\u73AF\u5883\u8BF7\u901A\u8FC7 CLI (auth init) \u521D\u59CB\u5316\u5F3A\u53E3\u4EE4\u6216 PassKey\u3002")
     );

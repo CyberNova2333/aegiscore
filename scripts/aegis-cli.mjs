@@ -3,6 +3,8 @@
 // AegisCore unified management & runtime CLI.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -30,9 +32,11 @@ import {
   revokePasskeySync,
 } from '@aegis-core/console';
 import { buildWorkspaceRpm, verifyWorkspaceRpm } from '@aegis-core/kernel';
-import { isLoopbackHost } from '@aegis-core/shared';
+import { isIpLiteralVersion, isLoopbackHost } from '@aegis-core/shared';
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
+const MAX_CLI_RESPONSE_BYTES = 4 * 1024 * 1024;
+const extraSecretsToRedact = [];
 
 function defaultStateDir() {
   if (process.env.AEGIS_STATE_DIR) return path.resolve(process.env.AEGIS_STATE_DIR);
@@ -41,7 +45,7 @@ function defaultStateDir() {
 
 function getFlag(args, name, fallback = null) {
   const idx = args.indexOf(name);
-  if (idx < 0 || !args[idx + 1]) return fallback;
+  if (idx < 0 || idx + 1 >= args.length) return fallback;
   return args[idx + 1];
 }
 
@@ -74,6 +78,28 @@ function makeCliError(code, message) {
   return err;
 }
 
+function parsePortFlag(raw, label) {
+  const trimmed = String(raw ?? '').trim();
+  const num = Number(trimmed);
+  if (!trimmed || !Number.isInteger(num) || num < 0 || num > 65535) {
+    throw makeCliError('INVALID_PORT', `${label} must be an integer between 0 and 65535.`);
+  }
+  return num;
+}
+
+function redactJsonValues(value) {
+  if (typeof value === 'string') return redactSecretsFromText(value);
+  if (Array.isArray(value)) return value.map(redactJsonValues);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = redactJsonValues(v);
+    }
+    return out;
+  }
+  return value;
+}
+
 function parseGatewayUrl(raw) {
   const candidate = String(raw || `http://127.0.0.1:${DEFAULT_GATEWAY_PORT}`).trim();
   let parsed;
@@ -84,6 +110,9 @@ function parseGatewayUrl(raw) {
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw makeCliError('INVALID_GATEWAY_URL', `Unsupported gateway protocol: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw makeCliError('INVALID_GATEWAY_URL', 'Gateway URL must not include embedded credentials.');
   }
   if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
     throw makeCliError('INSECURE_GATEWAY_URL', 'Plaintext http:// gateway URLs are restricted to loopback hosts; use https:// for remote hosts.');
@@ -139,6 +168,22 @@ function resolveToken(stateDir, { envKey, unitId, secretKey }) {
     }
   } catch {}
   return { token: null, source: 'missing' };
+}
+
+function resolveActivePreviousVaultToken(stateDir, { primarySource, unitId, prevSecretKey, expiresKey }) {
+  if (!stateDir || primarySource !== 'vault' || !fs.existsSync(stateDir)) return null;
+  try {
+    const store = createPluginSecretsStore({ stateDir, requirePrivateState: true });
+    const facade = store.bindUnit(unitId);
+    const prev = facade.getSecret(prevSecretKey);
+    if (typeof prev !== 'string' || !prev.trim()) return null;
+    const rawExpires = facade.getSecret(expiresKey);
+    const expiresMs = typeof rawExpires === 'string' && rawExpires.trim() ? Number(rawExpires.trim()) : Number.NaN;
+    if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) return null;
+    return prev.trim();
+  } catch {
+    return null;
+  }
 }
 
 function inspectPythonCapabilities(pythonBin) {
@@ -257,9 +302,11 @@ async function cmdStart(args) {
   const stateDir = path.resolve(getFlag(args, '--state-dir', defaultStateDir()));
   ensurePrivateDir(stateDir);
   const gatewayHost = getFlag(args, '--gateway-host', '127.0.0.1');
-  const gatewayPort = Number(getFlag(args, '--gateway-port', String(DEFAULT_GATEWAY_PORT)));
-  const consolePort = Number(getFlag(args, '--console-port', String(DEFAULT_CONSOLE_PORT)));
+  const gatewayPort = parsePortFlag(getFlag(args, '--gateway-port', String(DEFAULT_GATEWAY_PORT)), '--gateway-port');
   const noConsole = hasFlag(args, '--no-console');
+  const consolePort = noConsole
+    ? DEFAULT_CONSOLE_PORT
+    : parsePortFlag(getFlag(args, '--console-port', String(DEFAULT_CONSOLE_PORT)), '--console-port');
   const gatewayApiKey = process.env.AEGIS_GATEWAY_API_KEY?.trim() || null;
   const gatewayAdminApiKey = process.env.AEGIS_GATEWAY_ADMIN_API_KEY?.trim() || null;
   const upstreamApiKey = process.env.AEGIS_UPSTREAM_API_KEY?.trim() || null;
@@ -464,13 +511,30 @@ async function cmdDoctor(args) {
     unitId: 'gateway-upstream',
     secretKey: 'UPSTREAM_API_KEY',
   });
-  const distinctOk = !(gwTok.token && admTok.token && gwTok.token === admTok.token);
+  const gwPrevTok = resolveActivePreviousVaultToken(stateDirOk ? stateDir : null, {
+    primarySource: gwTok.source,
+    unitId: 'gateway-upstream',
+    prevSecretKey: 'GATEWAY_API_KEY_PREVIOUS',
+    expiresKey: 'GATEWAY_API_KEY_PREVIOUS_EXPIRES_AT',
+  });
+  const admPrevTok = resolveActivePreviousVaultToken(stateDirOk ? stateDir : null, {
+    primarySource: admTok.source,
+    unitId: 'gateway-admin',
+    prevSecretKey: 'GATEWAY_ADMIN_API_KEY_PREVIOUS',
+    expiresKey: 'GATEWAY_ADMIN_API_KEY_PREVIOUS_EXPIRES_AT',
+  });
+  for (const s of [gwTok.token, admTok.token, upTok.token, gwPrevTok, admPrevTok]) {
+    if (s) extraSecretsToRedact.push(s);
+  }
+  const gwKeys = [gwTok.token, gwPrevTok].filter(Boolean);
+  const admKeys = [admTok.token, admPrevTok].filter(Boolean);
+  const distinctOk = !gwKeys.some(gk => admKeys.includes(gk));
   checks.push({
     id: 'credentials',
     status: !distinctOk ? 'fail' : (gwTok.token && admTok.token ? 'pass' : 'warn'),
     detail: `GATEWAY_API_KEY=${gwTok.source}, GATEWAY_ADMIN_API_KEY=${admTok.source}, UPSTREAM_API_KEY=${upTok.source}`,
     ...(!distinctOk
-      ? { hint: 'GATEWAY_ADMIN_API_KEY must differ from GATEWAY_API_KEY. Rotate one with: aegis-core secrets rotate --target admin' }
+      ? { hint: 'GATEWAY_ADMIN_API_KEY and GATEWAY_API_KEY (including active grace keys) must differ. Rotate one with: aegis-core secrets rotate --target admin' }
       : (!(gwTok.token && admTok.token)
           ? { hint: 'Initialize production keys with: aegis-core secrets rotate --target gateway && aegis-core secrets rotate --target admin' }
           : {})),
@@ -479,8 +543,9 @@ async function cmdDoctor(args) {
   if (gatewayUrlArg) {
     const origin = parseGatewayUrl(gatewayUrlArg);
     try {
-      const resp = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(2500) });
-      const body = await resp.json().catch(() => null);
+      const resp = await requestGateway(origin, '/health', { timeoutMs: 2500 });
+      let body = null;
+      try { body = JSON.parse(resp.text); } catch {}
       checks.push({
         id: 'gateway_live',
         status: resp.ok ? 'pass' : 'fail',
@@ -490,7 +555,7 @@ async function cmdDoctor(args) {
       checks.push({
         id: 'gateway_live',
         status: 'fail',
-        detail: `Unable to reach ${origin}/health: ${err?.message || 'network error'}`,
+        detail: redactText(`Unable to reach ${origin}/health: ${err?.message || 'network error'}`, extraSecretsToRedact),
       });
     }
   }
@@ -500,29 +565,95 @@ async function cmdDoctor(args) {
   console.log(JSON.stringify({ ok: !hasFail, stateDir, checks }, null, 2));
 }
 
-async function fetchGatewayEndpoint(origin, pathname, { method = 'GET', token = null, body = undefined } = {}) {
+async function requestGateway(origin, pathname, { method = 'GET', token = null, body = undefined, timeoutMs = 10000 } = {}) {
+  const parsed = new URL(`${origin}${pathname}`);
+  const isHttps = parsed.protocol === 'https:';
+  const bareHost = parsed.hostname.replace(/^\[(.*)\]$/, '$1');
+  const tlsOpts = isHttps ? outboundTlsOptions(isIpLiteralVersion(bareHost) ? undefined : bareHost) : {};
+  const transport = isHttps ? https : http;
+  const payloadBuf = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : null;
   const headers = { Accept: 'application/json, text/plain;version=0.0.4' };
   if (token) headers.Authorization = `Bearer ${token}`;
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
-  const resp = await fetch(`${origin}${pathname}`, {
-    method,
-    headers,
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(10000),
+  if (payloadBuf) {
+    headers['Content-Type'] = 'application/json';
+    headers['Content-Length'] = String(payloadBuf.length);
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const req = transport.request({
+      hostname: bareHost,
+      port: parsed.port ? Number(parsed.port) : (isHttps ? 443 : 80),
+      path: parsed.pathname + parsed.search,
+      method,
+      ...tlsOpts,
+      headers,
+      timeout: timeoutMs,
+    }, res => {
+      const status = res.statusCode || 0;
+      if (status >= 300 && status < 400) {
+        res.resume();
+        done(makeCliError('HTTP_REDIRECT_REJECTED', `Gateway ${method} ${pathname} attempted redirect HTTP ${status}, which is rejected.`));
+        return;
+      }
+      const chunks = [];
+      let bytes = 0;
+      res.on('data', chunk => {
+        if (settled) return;
+        bytes += chunk.length;
+        if (bytes > MAX_CLI_RESPONSE_BYTES) {
+          req.destroy();
+          done(makeCliError('RESPONSE_TOO_LARGE', `Gateway response exceeded ${MAX_CLI_RESPONSE_BYTES} byte limit.`));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        if (settled) return;
+        done(null, {
+          status,
+          ok: status >= 200 && status < 300,
+          contentType: String(res.headers['content-type'] || ''),
+          text: Buffer.concat(chunks).toString('utf8'),
+        });
+      });
+      res.on('error', err => done(err));
+    });
+
+    timer = setTimeout(() => {
+      req.destroy();
+      done(makeCliError('GATEWAY_TIMEOUT', `Gateway request timed out after ${timeoutMs}ms.`));
+    }, timeoutMs);
+    timer.unref?.();
+    req.on('error', err => done(err));
+    if (payloadBuf) req.write(payloadBuf);
+    req.end();
   });
-  const text = await resp.text();
+}
+
+async function fetchGatewayEndpoint(origin, pathname, { method = 'GET', token = null, body = undefined } = {}) {
+  const resp = await requestGateway(origin, pathname, { method, token, body, timeoutMs: 10000 });
   if (!resp.ok) {
-    let parsedErr = text;
+    let parsedErr = resp.text;
     try {
-      const j = JSON.parse(text);
-      parsedErr = j?.error?.message || j?.error || text;
+      const j = JSON.parse(resp.text);
+      parsedErr = j?.error?.message || j?.error || resp.text;
     } catch {}
     throw makeCliError(`HTTP_${resp.status}`, `Gateway ${method} ${pathname} returned HTTP ${resp.status}: ${parsedErr}`);
   }
   return {
     status: resp.status,
-    contentType: resp.headers.get('content-type') || '',
-    text,
+    contentType: resp.contentType,
+    text: resp.text,
   };
 }
 
@@ -534,6 +665,7 @@ async function cmdStatus(args) {
     unitId: 'gateway-admin',
     secretKey: 'GATEWAY_ADMIN_API_KEY',
   });
+  if (token) extraSecretsToRedact.push(token);
   const healthRes = await fetchGatewayEndpoint(origin, '/health');
   const statusRes = await fetchGatewayEndpoint(origin, '/v1/status', { token });
   console.log(JSON.stringify({
@@ -557,6 +689,7 @@ async function cmdMetrics(args, { jsonOutput }) {
     unitId: 'gateway-admin',
     secretKey: 'GATEWAY_ADMIN_API_KEY',
   });
+  if (token) extraSecretsToRedact.push(token);
   const suffix = format === 'prometheus' ? '?format=prometheus' : '';
   const res = await fetchGatewayEndpoint(origin, `/v1/metrics${suffix}`, { token });
   if (format === 'prometheus') {
@@ -578,6 +711,7 @@ async function cmdAlerts(args) {
     unitId: 'gateway-admin',
     secretKey: 'GATEWAY_ADMIN_API_KEY',
   });
+  if (token) extraSecretsToRedact.push(token);
   const res = await fetchGatewayEndpoint(origin, '/v1/alerts', { token });
   console.log(JSON.stringify({ ok: true, gatewayUrl: origin, authSource: source, ...JSON.parse(res.text) }, null, 2));
 }
@@ -600,6 +734,7 @@ async function cmdInspect(args) {
     unitId: 'gateway-upstream',
     secretKey: 'GATEWAY_API_KEY',
   });
+  if (token) extraSecretsToRedact.push(token);
   const res = await fetchGatewayEndpoint(origin, '/v1/inspect', {
     method: 'POST',
     token,
@@ -654,7 +789,9 @@ function cmdSecrets(args, extraSecretsToRedact) {
     const key = getFlag(rest, '--key', null);
     if (!unitId || !key) throw makeCliError('MISSING_ARGS', 'Usage: aegis-core secrets delete --unit <id> --key <KEY>');
     if (dryRun) {
-      console.log(JSON.stringify({ ok: true, dryRun: true, stateDir, unitId, key }, null, 2));
+      const memStore = createPluginSecretsStore({ stateDir: null, requirePrivateState: false });
+      const dryOut = memStore.adminView.deleteSecret(unitId, key);
+      console.log(JSON.stringify({ ok: true, dryRun: true, stateDir, unitId: dryOut.meta.unitId, key }, null, 2));
       return;
     }
     const store = createPluginSecretsStore({ stateDir, requirePrivateState: true });
@@ -671,7 +808,7 @@ function cmdSecrets(args, extraSecretsToRedact) {
     if (target !== 'gateway' && target !== 'admin') {
       throw makeCliError('INVALID_TARGET', 'Usage: aegis-core secrets rotate --target <gateway|admin> [--grace-seconds <0..86400>] [--dry-run] [--print-once]');
     }
-    if (!Number.isInteger(graceSeconds) || graceSeconds < 0 || graceSeconds > 86400) {
+    if (String(graceRaw).trim() === '' || !Number.isInteger(graceSeconds) || graceSeconds < 0 || graceSeconds > 86400) {
       throw makeCliError('INVALID_GRACE_SECONDS', '--grace-seconds must be an integer between 0 and 86400.');
     }
     const spec = target === 'gateway'
@@ -723,9 +860,19 @@ function cmdSecrets(args, extraSecretsToRedact) {
     }
     if (!printOnce) extraSecretsToRedact.push(generated);
 
-    const graceActive = graceSeconds > 0 && Boolean(existingPrimary);
+    const existingCollidesPeer = Boolean(
+      existingPrimary
+      && (
+        (peerTok.token && existingPrimary === peerTok.token)
+        || (peerPrevTok.token && existingPrimary === peerPrevTok.token)
+      ),
+    );
+    const graceActive = graceSeconds > 0 && Boolean(existingPrimary) && !existingCollidesPeer;
     const expiresAtMs = graceActive ? Date.now() + graceSeconds * 1000 : null;
     const previousExpiresAt = expiresAtMs ? new Date(expiresAtMs).toISOString() : null;
+    const graceSkippedMeta = existingCollidesPeer && graceSeconds > 0
+      ? { graceSkippedReason: 'existing_key_collides_with_peer' }
+      : {};
 
     if (dryRun) {
       console.log(JSON.stringify({
@@ -738,6 +885,7 @@ function cmdSecrets(args, extraSecretsToRedact) {
         graceSeconds,
         graceActive,
         previousExpiresAt,
+        ...graceSkippedMeta,
         secretRedacted: true,
       }, null, 2));
       return;
@@ -757,6 +905,7 @@ function cmdSecrets(args, extraSecretsToRedact) {
       graceSeconds,
       graceActive,
       previousExpiresAt,
+      ...graceSkippedMeta,
       meta,
       ...(printOnce ? { secret: generated } : { secretRedacted: true }),
     }, null, 2));
@@ -766,9 +915,8 @@ function cmdSecrets(args, extraSecretsToRedact) {
   throw makeCliError('UNKNOWN_SUBCOMMAND', 'Unknown secrets subcommand. Use: aegis-core secrets <list|set|delete|rotate>');
 }
 
-function summarizeStoredConfig(kind, rawConfig) {
-  const text = JSON.stringify(rawConfig);
-  return JSON.parse(redactSecretsFromText(text));
+function summarizeStoredConfig(_kind, rawConfig) {
+  return redactJsonValues(rawConfig);
 }
 
 function cmdConfig(args) {
@@ -893,7 +1041,7 @@ function cmdLogs(args) {
   const stateDir = path.resolve(getFlag(args, '--state-dir', defaultStateDir()));
   const limitRaw = getFlag(args, '--limit', '50');
   const limit = Number(limitRaw);
-  if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+  if (String(limitRaw).trim() === '' || !Number.isInteger(limit) || limit < 1 || limit > 500) {
     throw makeCliError('INVALID_LIMIT', '--limit must be an integer between 1 and 500.');
   }
   const eventFilter = getFlag(args, '--event', null);
@@ -930,7 +1078,7 @@ function cmdLogs(args) {
     return true;
   });
   const sliced = matched.slice(0, limit);
-  const items = JSON.parse(redactSecretsFromText(JSON.stringify(sliced)));
+  const items = redactJsonValues(sliced);
   console.log(JSON.stringify({
     ok: true,
     stateDir,
@@ -1036,7 +1184,6 @@ async function cmdEval(args) {
   process.exitCode = exitCode;
 }
 
-const extraSecretsToRedact = [];
 const rawArgv = process.argv.slice(2);
 const jsonOutput = hasFlag(rawArgv, '--json');
 

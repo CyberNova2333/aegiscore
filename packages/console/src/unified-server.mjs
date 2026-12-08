@@ -797,6 +797,7 @@ export async function createUnifiedConsoleServer({
         try {
           const out = admin.deleteSecret(parsed.body?.unitId, parsed.body?.key);
           appendAuditLog('plugin_secret_deleted', { unitId: out.meta.unitId });
+          controlChannel?.publish({ type: 'plugin.secrets_updated', unitId: out.meta.unitId });
           return sendJson(res, 200, { ok: true, ...out });
         } catch (err) {
           return sendJson(res, 400, { error: redactErrorText(err?.message || 'Invalid plugin secret deletion.') });

@@ -2045,6 +2045,87 @@ class EngineTransportRegressionSuite(unittest.TestCase):
         self.assertIn("X25519MLKEM768", str(err.exception))
         self.assertIn("AEGIS_PYTHON_PATH", str(err.exception))
 
+    def test_svg_deep_nesting_and_server_error_boundary_and_tool_calls(self):
+        # Deeply nested SVG (<g> x 1500) must reject deterministically without RecursionError.
+        deep_svg = ("<svg>" + ("<g>" * 1500) + "<text>hi</text>" + ("</g>" * 1500) + "</svg>").encode("utf-8")
+        res_deep = evaluate_inspection(
+            inspect_request={
+                "protocolVersion": 2,
+                "stage": "input",
+                "requestId": "svg-depth-1",
+                "route": "/v1/inspect",
+                "payload": {"text": ""},
+                "modalityPackets": [{
+                    "modality": "image",
+                    "refKind": "inline",
+                    "mimeType": "image/svg+xml",
+                    "inlineData": base64.b64encode(deep_svg).decode("ascii"),
+                }],
+            },
+            config={"mode": "local-only", "policyProfile": "balanced"},
+        )
+        self.assertEqual(res_deep["verdict"]["decision"], "block")
+        self.assertEqual(res_deep["verdict"]["ruleId"], "MODERATION-SVG-DEPTH")
+        self.assertTrue(res_deep["verdict"]["failClosed"])
+
+        # Tool calls inside chat messages are extracted for local guard inspection.
+        res_tc = evaluate_inspection(
+            inspect_request={
+                "protocolVersion": 2,
+                "stage": "output",
+                "requestId": "tool-call-1",
+                "route": "/v1/chat/completions",
+                "payload": {
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Calling tool now.",
+                            "tool_calls": [{
+                                "function": {
+                                    "name": "exec_cmd",
+                                    "arguments": "{\"cmd\":\"AEGIS_MOD_PROHIBITED_PAYLOAD\"}",
+                                }
+                            }],
+                        },
+                    }],
+                },
+            },
+            config={"mode": "local-only", "policyProfile": "strict"},
+        )
+        self.assertEqual(res_tc["verdict"]["decision"], "block")
+        self.assertEqual(res_tc["verdict"]["ruleId"], "MOD-RULE-PROHIBITED-KEYWORD")
+
+        # Unexpected exception in evaluate_inspection over HTTP returns structured fail-closed block verdict.
+        import http.client
+        import engine.server as server_mod
+        httpd = ModerationHTTPServer(("127.0.0.1", 0), _make_handler())
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with mock.patch.object(server_mod, "SERVICE_TOKEN", "err-boundary-token"), mock.patch.object(server_mod, "evaluate_inspection", side_effect=RuntimeError("synthetic boom")):
+                conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=3)
+                try:
+                    body = json.dumps({
+                        "request": {"protocolVersion": 2, "stage": "input", "requestId": "err-bound-1", "route": "/v1/inspect", "payload": {"text": "hi"}},
+                        "config": {"mode": "local-only"},
+                    })
+                    conn.request("POST", "/api/inspect", body=body, headers={
+                        "Content-Type": "application/json",
+                        "X-Aegis-Service-Token": "err-boundary-token",
+                    })
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    parsed = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(parsed["verdict"]["decision"], "block")
+                    self.assertEqual(parsed["verdict"]["ruleId"], "MODERATION-INTERNAL-ERROR")
+                    self.assertTrue(parsed["verdict"]["failClosed"])
+                finally:
+                    conn.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

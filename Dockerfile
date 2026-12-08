@@ -47,11 +47,11 @@ RUN if [ "$INSTALL_PYTHON_EXTRAS" = "1" ]; then \
     && useradd -u 10001 -g 10001 -r -m -s /usr/sbin/nologin aegis \
     && install -d -m 0700 -o 10001 -g 10001 /var/lib/aegis-core
 
-COPY --from=builder --chown=10001:10001 /app/package.json /app/pnpm-workspace.yaml /app/rpm.json ./
-COPY --from=builder --chown=10001:10001 /app/node_modules ./node_modules
-COPY --from=builder --chown=10001:10001 /app/packages ./packages
-COPY --from=builder --chown=10001:10001 /app/plugins ./plugins
-COPY --from=builder --chown=10001:10001 /app/scripts ./scripts
+COPY --from=builder /app/package.json /app/pnpm-workspace.yaml /app/rpm.json ./
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/packages ./packages
+COPY --from=builder /app/plugins ./plugins
+COPY --from=builder /app/scripts ./scripts
 
 USER aegis
 

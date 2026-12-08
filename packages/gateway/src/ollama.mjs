@@ -301,7 +301,12 @@ async function detectLocalOllamaBinary() {
   }
 }
 
-export function createOllamaController({ getBlockedOrigins = () => [], dnsLookup } = {}) {
+export function createOllamaController({
+  getBlockedOrigins = () => [],
+  dnsLookup,
+  spawnFn = spawn,
+  detectBinaryFn = detectLocalOllamaBinary,
+} = {}) {
   const pullJobs = new Map();
   const pullPromises = new Map();
 
@@ -309,7 +314,7 @@ export function createOllamaController({ getBlockedOrigins = () => [], dnsLookup
     const origin = normalizeOllamaEndpoint(endpoint, { allowPrivateNetwork, blockedOrigins: getBlockedOrigins() });
     const parsed = new URL(origin);
     const localTarget = isLoopbackHost(parsed.hostname);
-    const binary = localTarget ? await detectLocalOllamaBinary() : { installed: false, version: null };
+    const binary = localTarget ? await detectBinaryFn() : { installed: false, version: null };
 
     let reachable = false;
     let version = binary.version;
@@ -368,18 +373,32 @@ export function createOllamaController({ getBlockedOrigins = () => [], dnsLookup
     if (before.reachable) return { ok: true, alreadyRunning: true, endpoint: origin };
     if (!before.installed) throw new Error('Ollama CLI is not installed on this host.');
 
-    const child = spawn('ollama', ['serve'], {
+    const targetPort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+    let spawnError = null;
+    const child = spawnFn('ollama', ['serve'], {
       detached: true,
       stdio: 'ignore',
-      env: { ...sanitizedOllamaEnv(), OLLAMA_HOST: `${parsed.hostname}:${parsed.port || 11434}` },
+      env: { ...sanitizedOllamaEnv(), OLLAMA_HOST: `${parsed.hostname}:${targetPort}` },
     });
-    child.unref();
+    child.once?.('error', err => {
+      spawnError = err;
+    });
+    child.unref?.();
 
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline) {
+      if (spawnError) {
+        throw new Error(`Failed to spawn Ollama daemon: ${spawnError.message}`);
+      }
       await new Promise(r => setTimeout(r, 300));
+      if (spawnError) {
+        throw new Error(`Failed to spawn Ollama daemon: ${spawnError.message}`);
+      }
       const check = await status({ endpoint: origin });
       if (check.reachable) return { ok: true, alreadyRunning: false, endpoint: origin };
+    }
+    if (spawnError) {
+      throw new Error(`Failed to spawn Ollama daemon: ${spawnError.message}`);
     }
     throw new Error('Ollama daemon did not become reachable within 8 seconds.');
   }

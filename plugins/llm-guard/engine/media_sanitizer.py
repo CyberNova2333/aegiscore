@@ -12,7 +12,7 @@ import threading
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from io import BytesIO
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .doc_sandbox import SandboxExtractionError, extract_pdf_text_sandboxed, is_pdf_document
 
@@ -123,6 +123,7 @@ _BINARY_DOC_MIMES = frozenset({
 _SVG_SCRIPT_PROTOCOLS = ("javascript:", "vbscript:")
 _SAFE_SVG_DATA_URI_RE = re.compile(r"data:image/(png|jpeg|gif|webp);base64,([a-z0-9+/=]+)", re.IGNORECASE)
 _MAX_SVG_EMBEDDED_IMAGES = 32
+_MAX_SVG_XML_DEPTH = 128
 _MAX_SANITIZED_PACKETS = 64
 _JPEG_SOF_MARKERS = frozenset({
     0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
@@ -130,21 +131,45 @@ _JPEG_SOF_MARKERS = frozenset({
 })
 
 
-def _extract_svg_text_blocks(elem: ET.Element, blocks: List[str]) -> None:
-    tag = elem.tag.split("}")[-1].lower()
-    if tag in _SVG_TEXT_CONTAINER_TAGS:
-        joined = "".join(elem.itertext()).strip()
-        if joined:
-            blocks.append(joined)
-        if elem.tail and elem.tail.strip():
-            blocks.append(elem.tail.strip())
-        return
-    if elem.text and elem.text.strip():
-        blocks.append(elem.text.strip())
-    for child in elem:
-        _extract_svg_text_blocks(child, blocks)
-    if elem.tail and elem.tail.strip():
-        blocks.append(elem.tail.strip())
+def _itertext_iterative(root: ET.Element) -> str:
+    parts: List[str] = []
+    stack: List[Tuple[ET.Element, int]] = [(root, 0)]
+    while stack:
+        elem, phase = stack.pop()
+        if phase == 1:
+            if elem.tail:
+                parts.append(elem.tail)
+            continue
+        if elem.text:
+            parts.append(elem.text)
+        if elem is not root:
+            stack.append((elem, 1))
+        for child in reversed(list(elem)):
+            stack.append((child, 0))
+    return "".join(parts)
+
+
+def _extract_svg_text_blocks(root: ET.Element, blocks: List[str]) -> None:
+    stack: List[Tuple[ET.Element, int]] = [(root, 0)]
+    while stack:
+        elem, phase = stack.pop()
+        if phase == 1:
+            if elem.tail and elem.tail.strip():
+                blocks.append(elem.tail.strip())
+            continue
+        tag = elem.tag.split("}")[-1].lower()
+        if tag in _SVG_TEXT_CONTAINER_TAGS:
+            joined = _itertext_iterative(elem).strip()
+            if joined:
+                blocks.append(joined)
+            if elem.tail and elem.tail.strip():
+                blocks.append(elem.tail.strip())
+            continue
+        if elem.text and elem.text.strip():
+            blocks.append(elem.text.strip())
+        stack.append((elem, 1))
+        for child in reversed(list(elem)):
+            stack.append((child, 0))
 
 
 def _check_svg_safe(
@@ -167,6 +192,8 @@ def _check_svg_safe(
         raise MediaValidationError("SVG contains active script or event handler payload.", rule_id="MODERATION-SVG-ACTIVE")
     try:
         root = ET.fromstring(text)
+    except RecursionError as exc:
+        raise MediaValidationError("SVG XML nesting depth exceeds safe limit.", rule_id="MODERATION-SVG-DEPTH") from exc
     except ET.ParseError as exc:
         raise MediaValidationError("Malformed SVG XML payload.", rule_id="MODERATION-SVG-MALFORMED") from exc
     if root.tag.split("}")[-1].lower() != "svg":
@@ -174,7 +201,13 @@ def _check_svg_safe(
     embedded_images: List[SanitizedPacket] = []
     remaining_bytes = max_image_bytes
     remaining_pixels = max_image_pixels
-    for elem in root.iter():
+    traversal_stack: List[Tuple[ET.Element, int]] = [(root, 1)]
+    while traversal_stack:
+        elem, depth = traversal_stack.pop()
+        if depth > _MAX_SVG_XML_DEPTH:
+            raise MediaValidationError("SVG XML nesting depth exceeds safe limit.", rule_id="MODERATION-SVG-DEPTH")
+        for child in reversed(list(elem)):
+            traversal_stack.append((child, depth + 1))
         tag = elem.tag.split("}")[-1].lower()
         if tag == "script":
             raise MediaValidationError("Forbidden SVG tag <script> detected.", rule_id="MODERATION-SVG-ACTIVE")

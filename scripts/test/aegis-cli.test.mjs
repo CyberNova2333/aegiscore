@@ -3,14 +3,21 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
-import { generateKeyPairSync } from 'node:crypto';
+import crypto, { generateKeyPairSync } from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { setStrongPasswordSync } from '@aegis-core/console';
 import { enrollPasskeySync } from '@aegis-core/console/webui-auth';
-import { appendSanitizedAuditLog, startAegisDaemon, writeFenceConfigSync } from '@aegis-core/gateway';
+import {
+  appendSanitizedAuditLog,
+  createPluginSecretsStore,
+  startAegisDaemon,
+  writeFenceConfigSync,
+} from '@aegis-core/gateway';
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '../..');
 const CLI_PATH = path.join(ROOT_DIR, 'scripts', 'aegis-cli.mjs');
@@ -278,6 +285,209 @@ test('aegis-cli logs filters sanitized audit entries by event, decision, rule, s
     const badSince = runCli(['--json', 'logs', '--since', 'not-a-duration', '--state-dir', stateDir]);
     assert.equal(badSince.status, 1);
     assert.equal(JSON.parse(badSince.stderr).error.code, 'INVALID_SINCE');
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+function createCliTestMlDsa65Cert() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ml-dsa-65');
+  const spki = publicKey.export({ type: 'spki', format: 'der' });
+  const keyPem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const derLen = n => {
+    if (n < 128) return Buffer.from([n]);
+    const bytes = [];
+    for (let x = n; x > 0; x >>= 8) bytes.unshift(x & 0xff);
+    return Buffer.from([0x80 | bytes.length, ...bytes]);
+  };
+  const derTlv = (tag, ...parts) => {
+    const body = Buffer.concat(parts);
+    return Buffer.concat([Buffer.from([tag]), derLen(body.length), body]);
+  };
+  const utcTime = date => {
+    const p = n => String(n).padStart(2, '0');
+    return Buffer.from(
+      `${p(date.getUTCFullYear() % 100)}${p(date.getUTCMonth() + 1)}${p(date.getUTCDate())}`
+      + `${p(date.getUTCHours())}${p(date.getUTCMinutes())}${p(date.getUTCSeconds())}Z`,
+    );
+  };
+  const algId = derTlv(0x30, Buffer.from('0609608648016503040312', 'hex'));
+  const name = derTlv(0x30, derTlv(0x31, derTlv(0x30, Buffer.from('0603550403', 'hex'), derTlv(0x0c, Buffer.from('localhost')))));
+  const now = Date.now();
+  const validity = derTlv(0x30, derTlv(0x17, utcTime(new Date(now - 60_000))), derTlv(0x17, utcTime(new Date(now + 86_400_000))));
+  const sanVal = derTlv(0x30, derTlv(0x82, Buffer.from('localhost')), derTlv(0x87, Buffer.from([127, 0, 0, 1])));
+  const sanExt = derTlv(0x30, Buffer.from('0603551d11', 'hex'), derTlv(0x04, sanVal));
+  const bcExt = derTlv(0x30, Buffer.from('0603551d13', 'hex'), Buffer.from('0101ff', 'hex'), derTlv(0x04, derTlv(0x30, Buffer.from('0101ff', 'hex'))));
+  const tbs = derTlv(0x30, derTlv(0xa0, derTlv(0x02, Buffer.from([2]))), derTlv(0x02, Buffer.from([1])), algId, name, validity, name, spki, derTlv(0xa3, derTlv(0x30, bcExt, sanExt)));
+  const sig = crypto.sign(null, tbs, privateKey);
+  const der = derTlv(0x30, tbs, algId, derTlv(0x03, Buffer.concat([Buffer.from([0]), sig])));
+  return {
+    certPem: `-----BEGIN CERTIFICATE-----\n${der.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`,
+    keyPem,
+  };
+}
+
+test('aegis-cli enforces PQC HTTPS, rejects embedded credentials & redirects, cleans grace artifacts on delete, checks doctor overlap, and preserves empty --text', async () => {
+  const stateDir = makeTempStateDir('aegis-cli-hardening-');
+  const cliAsync = (args, env = process.env) => execFileAsync(process.execPath, [CLI_PATH, ...args], { encoding: 'utf8', env });
+  const { certPem, keyPem } = createCliTestMlDsa65Cert();
+  const caFile = path.join(stateDir, 'pqc-ca.pem');
+  fs.writeFileSync(caFile, certPem, { mode: 0o600 });
+
+  // 1. Embedded credentials rejected
+  const credUrl = runCli(['--json', 'status', '--gateway-url', 'https://user:pass@localhost:18800']);
+  assert.equal(credUrl.status, 1);
+  assert.equal(JSON.parse(credUrl.stderr).error.code, 'INVALID_GATEWAY_URL');
+
+  // 2. delete GATEWAY_API_KEY cleans up *_PREVIOUS & *_EXPIRES_AT, and doctor detects grace overlap
+  execFileSync(process.execPath, [CLI_PATH, 'secrets', 'rotate', '--target', 'gateway', '--grace-seconds', '120', '--state-dir', stateDir]);
+  execFileSync(process.execPath, [CLI_PATH, 'secrets', 'rotate', '--target', 'gateway', '--grace-seconds', '120', '--state-dir', stateDir]);
+  const delOut = JSON.parse(execFileSync(process.execPath, [CLI_PATH, 'secrets', 'delete', '--unit', 'gateway-upstream', '--key', 'GATEWAY_API_KEY', '--state-dir', stateDir], { encoding: 'utf8' }));
+  assert.equal(delOut.deleted, true);
+  assert.equal(delOut.meta.keys.includes('GATEWAY_API_KEY_PREVIOUS'), false);
+  assert.equal(delOut.meta.keys.includes('GATEWAY_API_KEY_PREVIOUS_EXPIRES_AT'), false);
+
+  const store = createPluginSecretsStore({ stateDir, requirePrivateState: true });
+  store.adminView.setSecrets('gateway-upstream', {
+    GATEWAY_API_KEY: 'gw-primary-unique',
+    GATEWAY_API_KEY_PREVIOUS: 'shared-overlap-secret',
+    GATEWAY_API_KEY_PREVIOUS_EXPIRES_AT: String(Date.now() + 60_000),
+  });
+  store.adminView.setSecrets('gateway-admin', {
+    GATEWAY_ADMIN_API_KEY: 'shared-overlap-secret',
+  });
+  const docOverlap = runCli(['--json', 'doctor', '--state-dir', stateDir]);
+  assert.equal(docOverlap.status, 1);
+  const docJson = JSON.parse(docOverlap.stdout);
+  assert.equal(docJson.checks.find(c => c.id === 'credentials').status, 'fail');
+
+  // 3. HTTP redirect rejected & empty --text preserved
+  let capturedInspectBody = null;
+  const redirServer = http.createServer(async (req, res) => {
+    if (req.url === '/v1/status') {
+      res.writeHead(302, { Location: 'http://127.0.0.1:1/steal' });
+      res.end();
+      return;
+    }
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok' }));
+      return;
+    }
+    if (req.url === '/v1/inspect') {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      capturedInspectBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ decision: 'allow' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  // 4. HTTPS PQC (X25519MLKEM768 succeeds, classical X25519 fails)
+  const pqcHttps = https.createServer({
+    key: keyPem,
+    cert: certPem,
+    minVersion: 'TLSv1.3',
+    maxVersion: 'TLSv1.3',
+    ecdhCurve: 'X25519MLKEM768',
+  }, (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok' }));
+  });
+  const classicalHttps = https.createServer({
+    key: keyPem,
+    cert: certPem,
+    minVersion: 'TLSv1.3',
+    maxVersion: 'TLSv1.3',
+    ecdhCurve: 'X25519',
+  }, (_req, res) => {
+    res.writeHead(200);
+    res.end('{}');
+  });
+
+  try {
+    await Promise.all([
+      new Promise(r => redirServer.listen(0, '127.0.0.1', r)),
+      new Promise(r => pqcHttps.listen(0, '127.0.0.1', r)),
+      new Promise(r => classicalHttps.listen(0, '127.0.0.1', r)),
+    ]);
+
+    const redirUrl = `http://127.0.0.1:${redirServer.address().port}`;
+    const redirErr = await cliAsync(['--json', 'status', '--gateway-url', redirUrl, '--state-dir', stateDir])
+      .then(() => null, e => JSON.parse(e.stderr));
+    assert.equal(redirErr.error.code, 'HTTP_REDIRECT_REJECTED');
+
+    const emptyInspect = JSON.parse((await cliAsync(['inspect', '--gateway-url', redirUrl, '--state-dir', stateDir, '--stage', 'input', '--text', ''])).stdout);
+    assert.equal(emptyInspect.decision, 'allow');
+    assert.equal(capturedInspectBody.text, '');
+
+    const extraCaEnv = { ...process.env, NODE_EXTRA_CA_CERTS: caFile };
+    const pqcRes = await cliAsync(['--json', 'alerts', '--gateway-url', `https://127.0.0.1:${pqcHttps.address().port}`, '--state-dir', stateDir], extraCaEnv);
+    assert.equal(JSON.parse(pqcRes.stdout).ok, true);
+
+    const classicalFail = await cliAsync(['--json', 'alerts', '--gateway-url', `https://127.0.0.1:${classicalHttps.address().port}`, '--state-dir', stateDir], extraCaEnv)
+      .then(() => false, () => true);
+    assert.equal(classicalFail, true);
+  } finally {
+    redirServer.closeAllConnections?.();
+    pqcHttps.closeAllConnections?.();
+    classicalHttps.closeAllConnections?.();
+    await Promise.all([
+      new Promise(r => redirServer.close(r)),
+      new Promise(r => pqcHttps.close(r)),
+      new Promise(r => classicalHttps.close(r)),
+    ]);
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('aegis-cli validates ports, dry-run deletes, skips grace on peer collision, and redacts JSON leaves without corrupting syntax', () => {
+  const stateDir = makeTempStateDir('aegis-cli-r2-');
+  try {
+    // 1. Invalid port rejected before startup
+    const badPort = runCli(['--json', 'start', '--state-dir', stateDir, '--gateway-port', 'abc']);
+    assert.notEqual(badPort.status, 0);
+    assert.equal(JSON.parse(badPort.stderr).error.code, 'INVALID_PORT');
+
+    // 2. secrets delete --dry-run validates unitId and key
+    const badDryDel = runCli(['--json', 'secrets', 'delete', '--state-dir', stateDir, '--unit', '../bad', '--key', 'GATEWAY_API_KEY', '--dry-run']);
+    assert.notEqual(badDryDel.status, 0);
+
+    // 3. secrets rotate skips grace window if existing key collides with peer role
+    const colliding = 'shared-colliding-secret-123456';
+    const secrets = createPluginSecretsStore({ stateDir, requirePrivateState: true });
+    secrets.adminView.setSecrets('gateway-upstream', { GATEWAY_API_KEY: colliding });
+    secrets.adminView.setSecrets('gateway-admin', { GATEWAY_ADMIN_API_KEY: colliding });
+    const rotOut = runCli(['--json', 'secrets', 'rotate', '--target', 'admin', '--grace-seconds', '300', '--state-dir', stateDir]);
+    assert.equal(rotOut.status, 0, rotOut.stderr);
+    const rotParsed = JSON.parse(rotOut.stdout);
+    assert.equal(rotParsed.graceActive, false);
+    assert.equal(rotParsed.graceSkippedReason, 'existing_key_collides_with_peer');
+    assert.equal(secrets.bindUnit('gateway-admin').getSecret('GATEWAY_ADMIN_API_KEY_PREVIOUS'), null);
+
+    // 4. config show and logs handle embedded quotes near URL query secret patterns without JSON.parse failures
+    writeFenceConfigSync(stateDir, {
+      enabled: true,
+      forbiddenPatterns: ['https://example\\.com\\?key=([^"&]+)"quoted'],
+    });
+    appendSanitizedAuditLog(stateDir, 'blocked', {
+      decision: 'block',
+      ruleId: 'R-QUOTE',
+      detail: 'url=https://example.com?key=topsecret"after',
+    });
+    const cfgOut = runCli(['--json', 'config', 'show', '--kind', 'fence', '--state-dir', stateDir]);
+    assert.equal(cfgOut.status, 0, cfgOut.stderr);
+    const cfgParsed = JSON.parse(cfgOut.stdout);
+    assert.equal(cfgParsed.ok, true);
+    assert.match(cfgParsed.configs.fence.config.forbiddenPatterns[0], /\[REDACTED\]/);
+    const logsOut = runCli(['--json', 'logs', '--state-dir', stateDir]);
+    assert.equal(logsOut.status, 0, logsOut.stderr);
+    const logsParsed = JSON.parse(logsOut.stdout);
+    assert.equal(logsParsed.count, 1);
+    assert.doesNotMatch(logsParsed.items[0].detail, /topsecret/);
   } finally {
     fs.rmSync(stateDir, { recursive: true, force: true });
   }

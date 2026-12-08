@@ -469,6 +469,18 @@ console.log(JSON.stringify({
             finally:
                 _compile_safe_regex_cached.cache_clear()
 
+    def test_db_uri_rule_has_linear_worst_case_runtime(self):
+        hit = evaluate_fence("connect redis://user:secret_pass@127.0.0.1:6379/0", stage="output", config={})
+        self.assertEqual(hit["verdict"]["decision"], "redact")
+        self.assertEqual(hit["verdict"]["ruleId"], "FENCE-SECRET-DBURL")
+
+        adversarial = "redis://a:" * 26000
+        started = time.perf_counter()
+        miss = evaluate_fence(adversarial, stage="input", config={"maxPayloadChars": 500000})
+        elapsed = time.perf_counter() - started
+        self.assertEqual(miss["verdict"]["decision"], "allow")
+        self.assertLess(elapsed, 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

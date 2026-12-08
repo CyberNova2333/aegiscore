@@ -219,25 +219,61 @@ function extractTextFromInput(input) {
   return parts.join('\n');
 }
 
+function extractToolCallStrings(obj) {
+  if (!obj || typeof obj !== 'object') return [];
+  const out = [];
+  if (Array.isArray(obj.tool_calls)) {
+    for (const tc of obj.tool_calls) {
+      const fn = tc?.function;
+      if (!fn || typeof fn !== 'object') continue;
+      if (typeof fn.name === 'string' && fn.name.length) out.push(fn.name);
+      if (typeof fn.arguments === 'string' && fn.arguments.length) {
+        out.push(fn.arguments);
+      } else if (fn.arguments && typeof fn.arguments === 'object') {
+        try { out.push(JSON.stringify(fn.arguments)); } catch {}
+      }
+    }
+  }
+  if (obj.function_call && typeof obj.function_call === 'object') {
+    const fc = obj.function_call;
+    if (typeof fc.name === 'string' && fc.name.length) out.push(fc.name);
+    if (typeof fc.arguments === 'string' && fc.arguments.length) {
+      out.push(fc.arguments);
+    } else if (fc.arguments && typeof fc.arguments === 'object') {
+      try { out.push(JSON.stringify(fc.arguments)); } catch {}
+    }
+  }
+  return out;
+}
+
 function extractExplicitText(value) {
   if (typeof value === 'string') return value;
   if (!value || typeof value !== 'object') return '';
-  if (typeof value.text === 'string') return value.text;
+  const parts = [];
+  if (typeof value.text === 'string' && value.text.length) parts.push(value.text);
   if (Array.isArray(value.choices)) {
-    return value.choices
-      .map(c => typeof c?.message?.content === 'string'
-        ? c.message.content
-        : extractExplicitText(c?.message))
-      .filter(Boolean)
-      .join('\n');
+    for (const c of value.choices) {
+      const msg = c?.message;
+      if (msg && typeof msg === 'object') {
+        if (typeof msg.content === 'string' && msg.content.length) {
+          parts.push(msg.content);
+          parts.push(...extractToolCallStrings(msg));
+        } else {
+          const inner = extractExplicitText(msg);
+          if (inner) parts.push(inner);
+        }
+      }
+    }
   }
   if (Array.isArray(value.content)) {
-    return value.content
-      .filter(p => p && typeof p === 'object' && p.type === 'text' && typeof p.text === 'string')
-      .map(p => p.text)
-      .join('\n');
+    for (const p of value.content) {
+      if (p && typeof p === 'object' && (p.type === 'text' || p.type === 'input_text' || p.type === 'output_text') && typeof p.text === 'string' && p.text.length) {
+        parts.push(p.text);
+      }
+    }
   }
-  return '';
+  parts.push(...extractToolCallStrings(value));
+  return parts.filter(Boolean).join('\n');
 }
 
 function extractTextFromOutputAndPackets(output) {
@@ -390,6 +426,7 @@ export async function apply(ctx, cfg = {}) {
       anyRedacted: false,
       uninspectedChars: 0,
       lastNonAllowVerdict: null,
+      aborted: false,
       startedDisabled: Boolean(startedDisabled),
       signal: signal || null,
       onAbort: onAbort || null,
@@ -427,7 +464,10 @@ export async function apply(ctx, cfg = {}) {
       const oldestKey = activeStreams.keys().next().value;
       cleanupStream(oldestKey);
     }
-    const onAbort = () => cleanupStream(streamId);
+    const onAbort = () => {
+      const removed = cleanupStream(streamId);
+      if (removed) removed.aborted = true;
+    };
     entry = createEmptyStreamState(signal, onAbort, { startedDisabled });
     activeStreams.set(streamId, entry);
     if (signal) {
@@ -568,6 +608,9 @@ export async function apply(ctx, cfg = {}) {
       modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: windowText }],
     });
     const { verdict } = await client.inspect(req, config, { signal: meta.signal });
+    if (meta.signal?.aborted || state.aborted || (stage !== 'stream_end' && activeStreams.get(streamId) !== state)) {
+      return failStream(meta, 'FENCE-STREAM-STATE', 'Stream is not active.');
+    }
     recordVerdict(stage, req.route, verdict);
     maybeRecordInjection(verdict, stage, req, meta.alertContext);
     state.uninspectedChars = 0;
@@ -823,6 +866,9 @@ export async function apply(ctx, cfg = {}) {
         if (state.pendingText.length > 0) {
           const flushGate = await inspectPendingBuffer(state, 'stream_end', meta, config, streamId);
           if (flushGate.blocked) return flushGate;
+          if (meta.signal?.aborted || state.aborted) {
+            return failStream(meta, 'FENCE-STREAM-STATE', 'Stream is not active.');
+          }
           flushVerdict = flushGate.verdict;
           flushedText = state.pendingText;
           flushedRedacted = consumeAllRedacted(state);
@@ -847,6 +893,9 @@ export async function apply(ctx, cfg = {}) {
               modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: resultText }],
             });
             const { verdict } = await client.inspect(req, config, { signal: meta.signal });
+            if (meta.signal?.aborted || state.aborted) {
+              return failStream(meta, 'FENCE-STREAM-STATE', 'Stream is not active.');
+            }
             recordVerdict('stream_end', req.route, verdict);
             maybeRecordInjection(verdict, 'stream_end', req, meta.alertContext);
             resultVerdict = verdict;
@@ -1060,6 +1109,9 @@ export async function apply(ctx, cfg = {}) {
 
       const gate = await inspectPendingBuffer(state, 'stream_chunk', meta, config, streamId);
       if (gate.blocked) return gate;
+      if (meta.signal?.aborted || state.aborted || activeStreams.get(streamId) !== state) {
+        return failStream(meta, 'FENCE-STREAM-STATE', 'Stream is not active.');
+      }
 
       const stepVerdict = gate.verdict;
       if (holdbackChars > 0 && state.pendingText.length <= holdbackChars) {

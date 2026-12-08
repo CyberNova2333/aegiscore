@@ -90,6 +90,28 @@ def _extract_packet_text(raw_payload: Any, packets: List[SanitizedPacket]) -> st
                 for part in content:
                     if isinstance(part, dict) and part.get("type") in ("text", "input_text", "output_text") and isinstance(part.get("text"), str):
                         candidates.append(part["text"])
+            tool_calls = value.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    fn = tc.get("function") if isinstance(tc, dict) else None
+                    if not isinstance(fn, dict):
+                        continue
+                    if isinstance(fn.get("name"), str) and fn["name"]:
+                        candidates.append(fn["name"])
+                    args = fn.get("arguments")
+                    if isinstance(args, str) and args:
+                        candidates.append(args)
+                    elif isinstance(args, dict):
+                        candidates.append(json.dumps(args, ensure_ascii=False))
+            func_call = value.get("function_call")
+            if isinstance(func_call, dict):
+                if isinstance(func_call.get("name"), str) and func_call["name"]:
+                    candidates.append(func_call["name"])
+                fc_args = func_call.get("arguments")
+                if isinstance(fc_args, str) and fc_args:
+                    candidates.append(fc_args)
+                elif isinstance(fc_args, dict):
+                    candidates.append(json.dumps(fc_args, ensure_ascii=False))
             for candidate in candidates:
                 if candidate and not _text_already_present(candidate, parts):
                     parts.append(candidate)
@@ -727,7 +749,7 @@ def _evaluate_inspection_scoped(
             if not _canary_has_target(canary_cfg):
                 return handle_canary_unavailable("Canary endpoint is not configured")
 
-            if stage in ("output", "stream_chunk", "stream_end") and shadow_mode and not in_gray_zone:
+            if stage in ("output", "combined", "stream_chunk", "stream_end") and shadow_mode and not in_gray_zone:
                 should_sync_canary = False
                 _schedule_shadow_canary(combined_text, canary_cfg=canary_cfg, auth=auth_map, guard_cfg=guard_cfg, http_requester=http_requester)
 

@@ -980,3 +980,80 @@ test('rule-fence: external worker health requires authenticated evidence and cle
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('rule-fence: inspects input_text/output_text and tool_calls and fails closed on mid-flight stream abort', async () => {
+  const { inspectSlot, streamSlot, apply } = await import('../src/index.mjs').then(async mod => {
+    const { MechanismSlot } = await import('@aegis/shared');
+    const inspect = new MechanismSlot({ name: 'content:inspect@1', policy: 'trusted', allowReplace: false });
+    const stream = new MechanismSlot({ name: 'content:stream@1', policy: 'trusted', allowReplace: false });
+    return { inspectSlot: inspect, streamSlot: stream, apply: mod.apply };
+  });
+
+  const cleanups = [];
+  let releaseInspect;
+  const ctx = {
+    get(name) {
+      if (name === 'content:inspect@1') return Object.assign(Object.create(inspectSlot), { ctx, [Symbol.for('cordis.original')]: inspectSlot });
+      if (name === 'content:stream@1') return Object.assign(Object.create(streamSlot), { ctx, [Symbol.for('cordis.original')]: streamSlot });
+      return null;
+    },
+    effect(fn) { cleanups.push(fn()); },
+  };
+  await apply(ctx, {
+    inlineConfig: { enabled: true, outputSecretAction: 'block', streaming: { holdbackChars: 4 } },
+    client: {
+      async ensureRunning() {},
+      async close() {},
+      getMetrics() { return { running: true }; },
+      async inspect(req) {
+        const raw = req.modalityPackets?.[0]?.inlineData || '';
+        if (req.stage === 'stream_chunk' && raw.includes('HOLD_ABORT')) {
+          return new Promise(resolve => {
+            releaseInspect = () => resolve({ verdict: { protocolVersion: 2, decision: 'allow', categories: [] } });
+          });
+        }
+        if (raw.includes('AKIAIOSFODNN7EXAMPLE')) {
+          return { verdict: { protocolVersion: 2, decision: 'block', categories: ['secret.aws_key'], ruleId: 'FENCE-SECRET-AWS' } };
+        }
+        return { verdict: { protocolVersion: 2, decision: 'allow', categories: [] } };
+      },
+    },
+  });
+
+  try {
+    const outInputText = await inspectSlot.run({
+      route: '/v1/chat/completions',
+      payload: { messages: [{ role: 'user', content: [{ type: 'input_text', text: 'AKIAIOSFODNN7EXAMPLE' }] }] },
+    }, cur => cur);
+    assert.equal(outInputText.blocked, true);
+
+    const outToolCall = await inspectSlot.run({
+      route: '/v1/chat/completions',
+      skipInput: true,
+    }, () => ({
+      response: {
+        choices: [{
+          index: 0,
+          message: {
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'ok' }],
+            tool_calls: [{ function: { name: 'dump', arguments: '{"k":"AKIAIOSFODNN7EXAMPLE"}' } }],
+          },
+        }],
+      },
+    }));
+    assert.equal(outToolCall.blocked, true);
+
+    const ac = new AbortController();
+    await streamSlot.run({ phase: 'stream_start', streamId: 's-mid-abort', requestId: 'r-mid-abort', route: '/v1/chat/completions', signal: ac.signal }, () => ({ ok: true }));
+    const pendingChunk = streamSlot.run({ phase: 'stream_chunk', streamId: 's-mid-abort', requestId: 'r-mid-abort', seq: 0, route: '/v1/chat/completions', signal: ac.signal }, () => ({ type: 'text', text: `HOLD_ABORT_${'x'.repeat(40)}` }));
+    while (!releaseInspect) await new Promise(r => setTimeout(r, 5));
+    ac.abort();
+    releaseInspect();
+    const abortedOut = await pendingChunk;
+    assert.equal(abortedOut.blocked, true);
+    assert.equal(abortedOut.rule, 'FENCE-STREAM-STATE');
+  } finally {
+    for (const fn of cleanups.reverse()) await fn?.();
+  }
+});

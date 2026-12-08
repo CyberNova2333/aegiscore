@@ -263,6 +263,6 @@ export function supportsBrowserPasskey() {
     && navigator.credentials
     && typeof navigator.credentials.create === 'function'
     && typeof navigator.credentials.get === 'function'
-    && (window.location.hostname === 'localhost' || window.isSecureContext),
+    && window.location.hostname === 'localhost',
   );
 }

@@ -28,7 +28,7 @@ from .backends.cloud_aliyun import aliyun_cloud_capabilities
 from .media_sanitizer import probe_optional_decoders
 from .router import evaluate_inspection, get_shadow_stats
 
-MAX_BODY_BYTES = 24 * 1024 * 1024
+MAX_BODY_BYTES = 48 * 1024 * 1024
 MAX_CONCURRENT_REQUESTS = 64
 REQUEST_SOCKET_TIMEOUT_SEC = 15.0
 SERVICE_TOKEN = os.environ.pop("AEGIS_MODERATION_SERVICE_TOKEN", "") or ""
@@ -250,6 +250,36 @@ def _make_handler():
                         auth=body.get("auth") if isinstance(body.get("auth"), dict) else None,
                         network_policy=body.get("networkPolicy"),
                     )
+                except Exception:
+                    had_error = True
+                    req_obj = body["request"]
+                    raw_stage = req_obj.get("stage")
+                    safe_stage = raw_stage if raw_stage in (
+                        "input", "output", "combined", "stream_start", "stream_chunk", "stream_end"
+                    ) else "input"
+                    raw_req_id = req_obj.get("requestId")
+                    verdict: Dict[str, Any] = {
+                        "protocolVersion": 2,
+                        "decision": "block",
+                        "categories": ["moderation.fail_closed"],
+                        "ruleId": "MODERATION-INTERNAL-ERROR",
+                        "reason": "Moderation engine encountered an internal error (fail-closed).",
+                        "failClosed": True,
+                        "score": 0.99,
+                    }
+                    if isinstance(raw_req_id, str) and raw_req_id:
+                        verdict["requestId"] = raw_req_id[:128]
+                    self._send_json(200, {
+                        "verdict": verdict,
+                        "telemetry": {
+                            "stage": safe_stage,
+                            "engineUsed": "fail-closed",
+                            "fallbackUsed": False,
+                            "canaryUsed": False,
+                            "provider": "none",
+                        },
+                    })
+                    return
                 finally:
                     if isinstance(body.get("auth"), dict):
                         body["auth"].clear()

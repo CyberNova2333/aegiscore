@@ -72,7 +72,8 @@ function sanitizedEngineEnv() {
     if (typeof process.env[key] === 'string') env[key] = process.env[key];
   }
   if (process.env.AEGIS_SANDBOX_PDF_EXTRACT !== undefined) {
-    env.AEGIS_SANDBOX_PDF_EXTRACT = process.env.AEGIS_SANDBOX_PDF_EXTRACT.trim() === '1' ? '1' : '0';
+    const rawSandbox = process.env.AEGIS_SANDBOX_PDF_EXTRACT.trim().toLowerCase();
+    env.AEGIS_SANDBOX_PDF_EXTRACT = ['1', 'true', 'yes', 'on'].includes(rawSandbox) ? '1' : '0';
   }
   return env;
 }
@@ -217,7 +218,7 @@ export function buildFailClosedModerationVerdict(stage, reason, { ruleId = 'MODE
 
 export function createModerationEngineClient({
   baseUrl = null,
-  pythonPath = process.env.AEGIS_PYTHON_PATH || (process.platform === 'win32' ? 'python' : 'python3'),
+  pythonPath = process.env.AEGIS_PYTHON_PATH?.trim() || (process.platform === 'win32' ? 'python' : 'python3'),
   host = '127.0.0.1',
   port = 0,
   spawnService = !baseUrl,
@@ -408,6 +409,20 @@ export function createModerationEngineClient({
         signal,
         token: activeToken,
       });
+      if (res.status === 413) {
+        return {
+          verdict: buildFailClosedModerationVerdict(
+            stage,
+            'Moderation request exceeded engine IPC payload size limit.',
+            {
+              ruleId: 'MODERATION-PAYLOAD-TOO-LARGE',
+              requestId: inspectRequest?.requestId || '',
+              decision: 'block',
+            },
+          ),
+          telemetry: { engineUsed: 'fail-closed', fallbackUsed: false },
+        };
+      }
       if (res.status !== 200 || !res.data?.verdict) {
         if (!spawnService) externalHealthy = false;
         throw new Error(`Moderation engine returned HTTP ${res.status}`);

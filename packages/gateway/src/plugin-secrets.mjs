@@ -181,6 +181,19 @@ export function createPluginSecretsStore({
     try { onSecretsChanged(unitId); } catch {}
   }
 
+  const GATEWAY_GRACE_KEY_GROUPS = Object.freeze({
+    'gateway-upstream': Object.freeze({
+      primary: 'GATEWAY_API_KEY',
+      previous: 'GATEWAY_API_KEY_PREVIOUS',
+      expiresAt: 'GATEWAY_API_KEY_PREVIOUS_EXPIRES_AT',
+    }),
+    'gateway-admin': Object.freeze({
+      primary: 'GATEWAY_ADMIN_API_KEY',
+      previous: 'GATEWAY_ADMIN_API_KEY_PREVIOUS',
+      expiresAt: 'GATEWAY_ADMIN_API_KEY_PREVIOUS_EXPIRES_AT',
+    }),
+  });
+
   const adminView = Object.freeze({
     listUnitsMeta() {
       const units = [];
@@ -221,6 +234,13 @@ export function createPluginSecretsStore({
         }
         nextSecrets[key] = assertValidPluginSecretValue(rawVal);
       }
+      const group = GATEWAY_GRACE_KEY_GROUPS[unitId];
+      if (group && Object.hasOwn(entries, group.primary) && !Object.hasOwn(entries, group.previous)) {
+        // Direct primary overwrites/clears via Console/CLI invalidate any prior grace key
+        // so it cannot resurrect later; explicit dual-key rotation supplies *_PREVIOUS.
+        delete nextSecrets[group.previous];
+        delete nextSecrets[group.expiresAt];
+      }
       if (Object.keys(nextSecrets).length > MAX_PLUGIN_SECRET_KEYS) {
         throw new RangeError(`Extension unit ${unitId} cannot store more than ${MAX_PLUGIN_SECRET_KEYS} secret keys.`);
       }
@@ -242,6 +262,11 @@ export function createPluginSecretsStore({
       const nextSecrets = { ...rec.secrets };
       const existed = Object.hasOwn(nextSecrets, cleanKey);
       delete nextSecrets[cleanKey];
+      const group = GATEWAY_GRACE_KEY_GROUPS[unitId];
+      if (group && group.primary === cleanKey) {
+        delete nextSecrets[group.previous];
+        delete nextSecrets[group.expiresAt];
+      }
       const nextRecord = {
         version: 1,
         unitId,

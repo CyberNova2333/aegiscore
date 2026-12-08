@@ -32,9 +32,12 @@
 1. **Stage 1 (`order: 10`) · `rule-fence`**：毫秒级确定性规则过滤。负责密钥、PII、高置信越狱模式、破坏性命令与自定义正则规则。若 Stage 1 返回 `block`，流水线立即短路阻断，不再送往外部模型。
 2. **Stage 2 (`order: 50`) · `llm-guard`**：多模态语义审查与金丝雀防诱导探针。在输入脱敏文本或多模态安全净化包上运行本地护栏、Canary 探针及显式 Opt-In 的云端内容安全 API。
 
+两阶段文本提取覆盖消息与最终结果中的 `tool_calls` / `function_call`（函数名与参数，含对象形式参数的 JSON 序列化）以及 `input_text` / `output_text` 分片文本，JS 与 Python 侧保持同一语义；这些字段不会因非纯文本结构而绕过审查。
+
 ### 2.2 故障闭环（Fail-Closed）
 
 - 进程外子进程崩溃、握手挑战验签失败、超时或返回非法 JSON 协议结构时，一律转为阻断或策略受控升级（`strict` 档位全部硬阻断，`balanced` 档位输出端硬阻断）。
+- 审查引擎进程内未捕获异常同样以结构化 fail-closed 裁决（`MODERATION-INTERNAL-ERROR`）返回，不以连接中断或非法响应呈现；审查 IPC 请求体超过 48 MiB 时按 `MODERATION-PAYLOAD-TOO-LARGE` 硬阻断，`escalate` 策略不降级放行。
 - 正则引擎内置 JS/Python 同步校验与 ReDoS 复杂度预检（`packages/shared` 与 `plugins/rule-fence` 共用 Unicode 17.0.0 等价类表，可通过 `pnpm run check:regex-tables` 校验一致性），拒绝危险嵌套量词与已识别的非锚定重复组；含自定义正则的请求额外进入 `-B -I` 短生命周期进程（最多 4 个并发、3 秒墙钟、POSIX 2 秒 CPU / 256 MiB 地址空间），超时、超额或异常均阻断，避免 Python `re` 持有 GIL 卡住整个 HTTP Worker。纯内置规则保持原快速路径。可选安装 `google-re2`（`pip install -e ".[regex]"`，并设 `AEGIS_FENCE_USE_RE2=1`）加速语义兼容的 ASCII 模式；不兼容模式与非 ASCII 文本回退 Python `re`，仍受进程隔离限制。
 
 ### 2.3 流式 SSE 扣留窗口（Holdback + Overlap）
@@ -45,6 +48,7 @@
 - **双阶段独立扣留**：`rule-fence` 未释放的尾部对 `llm-guard` 不可见，不能当作第二阶段已经审查的前瞻。`streaming.deduplicateUpstreamHoldback` 保留为兼容配置，但当前不减少第二阶段窗口；每次 `stream_chunk` 按当前配置重算扣留量。入口与控制台试验台剥离 `streamHoldbackAppliedChars` 等内部控制字段。真正的共享前瞻协调器仍属于后续协议演进。
 - 仅当文本安全滑出扣留边界后才向下游输出 SSE `delta`。
 - 扣留和重叠窗口用于识别窗口内的跨分片风险；有限窗口不能保证发现所有任意长度的跨段语义关联。路由显式设为 `0` 会关闭该路由 LLM 阶段的前瞻保护，仍保持 UTF-16 完整性。命中阻断时网关调用 `AbortController` 中止上游并发送 `finish_reason: "content_filter"`，不会释放未通过当前审查的尾部。
+- **流式中止一致性**：上游中止信号触发后，两个阶段在最近的审查检查点以 fail-closed 收束（rule-fence 返回 `FENCE-STREAM-STATE`），中止后的分片不再进入审查或释放，关联输入缓存即时清理；llm-guard 在每次分片推进后核对流身份与中止状态，防止迟到结果写入已回收的流。
 - 禁用期间开始的流保留占位身份，热启用适用于下一条流；热禁用已开始流时按显式新策略排空并保留该身份至结束。活跃流及输入关联缓存均支持 1024 项，结束阶段的上游文本尾部并入缓冲后执行一次最终尾部审查。组合审查仍传递完整的受限输入摘要，避免性能优化丢失语义上下文。
 
 ---
@@ -65,15 +69,16 @@
 
 1. **URL 静态策略（`@aegis-core/shared/network-policy`）**：阻止云元数据网段（`169.254.169.254`、`fd00::/8` 等）、RFC 8215 本地 NAT64（`64:ff9b:1::/48`，同时对 `64:ff9b::/96` 解封内嵌 IPv4 校验）、非授权环回地址与明文公网 `http://`；当网关或控制台监听通配地址（`0.0.0.0` / `::`）时，`startAegisDaemon` 自动将环回与本机网卡 IP 动态展开写入 `blockedOrigins`，阻断自代理 SSRF。
 2. **DNS 固定连接（DNS Rebinding Guard）与出站混合 PQC TLS**：发起连接前解析目标 IP 并逐条分类校验，将每次请求的动态 `blockedOrigins` 同步给 Python Worker，在解析后再次比对（统一解封 IPv4 映射、NAT64 和 6to4），随后将 socket 直连至已校验 IP 并显式传入 `Host` 与 TLS `servername`，同时禁止自动跟随 HTTP 3xx 重定向。网关侧（[packages/gateway/src/outbound-tls.mjs](packages/gateway/src/outbound-tls.mjs)）与 Python Worker 侧（`plugins/llm-guard/engine/net_guard.py:create_outbound_tls_context()`）所有出站 HTTPS 强制锁定 **TLS 1.3 + `X25519MLKEM768`**；底层 TLS 库不支持时直接报错阻断，严禁静默降级至传统椭圆曲线或 RSA；Python Worker 可通过 `AEGIS_PYTHON_PATH` 指定链接支持该组的 OpenSSL 解释器。
-3. **文本/多模态代理白名单契约（`packages/gateway/src/proxy-contract.mjs`）**：默认 `/v1/chat/completions` 使用严格文本白名单 `normalizeTextChatRequest`；SDK/调用方如需在严格审计下透传有限内联栅格图片（`data:image/(png|jpeg|gif|webp);base64,...`），可通过 `normalizeChatCompletionRequest(raw, { allowMultimodalInputs: true })` 显式开启并受 `maxDataUrlBytes` 与 `maxImageParts` 约束，同时校验解码后的魔数。顶层与 SVG 内嵌光栅图统一要求声明 MIME 与格式相符、Pillow `verify`/`load` 成功且仅一帧；未安装 Pillow 时拒绝光栅图，云端模式也不例外。SVG 展开后的总包数不超过 64，并受总字节与总像素预算约束。HTTP 代理目前仍保持默认文本白名单，SDK 归一化开关不等于已经开放 HTTP 多模态代理。
+3. **文本/多模态代理白名单契约（`packages/gateway/src/proxy-contract.mjs`）**：默认 `/v1/chat/completions` 使用严格文本白名单 `normalizeTextChatRequest`；SDK/调用方如需在严格审计下透传有限内联栅格图片（`data:image/(png|jpeg|gif|webp);base64,...`），可通过 `normalizeChatCompletionRequest(raw, { allowMultimodalInputs: true })` 显式开启并受 `maxDataUrlBytes` 与 `maxImageParts` 约束，同时校验解码后的魔数。顶层与 SVG 内嵌光栅图统一要求声明 MIME 与格式相符、Pillow `verify`/`load` 成功且仅一帧；未安装 Pillow 时拒绝光栅图，云端模式也不例外。SVG 展开后的总包数不超过 64，并受总字节与总像素预算约束；SVG 遍历采用迭代方式且嵌套深度上限 128，深度超限按 `MODERATION-SVG-DEPTH` 拒绝。HTTP 代理目前仍保持默认文本白名单，SDK 归一化开关不等于已经开放 HTTP 多模态代理。
 
 ---
 
 ## 5. 单源环回控制台与只写密钥库
 
 - **单源边界**：严格校验 `Host`、`Origin`、`Sec-Fetch-Site`、`Content-Type: application/json`，CSP 锁定 `default-src 'none'; script-src 'self'; style-src 'self'`，零外部 CDN。
-- **双态认证与防 CSRF**：支持本机 WebAuthn PassKey（优先；**新注册通行密钥强制要求 `ML-DSA-65` / RFC 9964 COSE `-49` AKP 公钥，存量已登记凭据仍保持验签兼容**）与 scrypt (`N=16384, r=8, p=1`) 强口令（最少 14 位且校验字符类别），首次设置需在终端签发 10 分钟一次性配置码；变更操作强制校验 `X-Aegis-CSRF`，默认 `tab` 持久化模式要求 `X-Aegis-Tab-Auth`（存储于浏览器 `sessionStorage`）。
-- **只写插件密钥库**：隔离存放于 `<stateDir>/plugin-secrets/<unitId>.secrets.json`（目录 `0700`、文件 `0600`、禁止符号链接与硬链接），管理 API 仅返回键名列表与时间戳，永不向前端回显密钥明文。
+- **双态认证与防 CSRF**：支持本机 WebAuthn PassKey（优先；**新注册通行密钥强制要求 `ML-DSA-65` / RFC 9964 COSE `-49` AKP 公钥，存量已登记凭据仍保持验签兼容**；浏览器端注册入口仅在 `localhost` 主机名下提供，与服务端 WebAuthn RP ID 一致）与 scrypt (`N=16384, r=8, p=1`) 强口令（最少 14 位且校验字符类别），首次设置需在终端签发 10 分钟一次性配置码；变更操作强制校验 `X-Aegis-CSRF`，默认 `tab` 持久化模式要求 `X-Aegis-Tab-Auth`（存储于浏览器 `sessionStorage`）。鉴权页变更操作执行防重入互斥，避免并发吊销或注册产生中间态。
+- **只写插件密钥库**：隔离存放于 `<stateDir>/plugin-secrets/<unitId>.secrets.json`（目录 `0700`、文件 `0600`、禁止符号链接与硬链接），管理 API 仅返回键名列表与时间戳，永不向前端回显密钥明文。网关逐请求读取密钥库，写入与删除均即时生效；密钥写入与删除都会在内核控制通道发布脱敏元数据事件（`plugin.secrets_updated`），供外部观测端消费。
+- **宽限密钥边界**：`secrets rotate --grace-seconds` 写入的 `*_PREVIOUS` 宽限 Key 仅在其主 Key 仍存在于密钥库时生效；显式配置注入的密钥完全接管鉴权并停用密钥库宽限 Key；直接覆盖或删除主 Key 会同步清除对应宽限与过期标记，防止已移除主 Key 的宽限 Key 复活。CLI `doctor` 校验业务与管理密钥（含各自活跃宽限 Key）互不重叠，`secrets rotate` 检测到现网密钥与对端重叠时跳过宽限期并给出 `graceSkippedReason`。
 - **零明文审计与自动阈值告警**：`injection-alerts.sqlite` 与 JSONL 审计日志仅记录哈希会话引用、规则 ID、裁决动作与时间窗口统计，绝不持久化用户原始对话正文。告警引擎按全局 / 指定渠道 / 指定会话的独立时间窗、阈值与冷却期自动触发出站通知（Webhook HMAC / 飞书 / 钉钉 / 企业微信 / Slack），控制台策略草稿仅保存在当前页面内存，切换页签、主题与刷新状态不会丢失，保存成功后更新；脱敏规则的正则、替换文本与 `ruleId` 独立编辑并保真。所有告警出口同样受 DNS 固定 SSRF 校验、TLS 1.3 (X25519MLKEM768) 与禁重定向约束，签名密钥隔离于 `alert-notifier` 只写密钥命名空间。
 
 ---

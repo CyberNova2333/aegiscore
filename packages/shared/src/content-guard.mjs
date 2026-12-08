@@ -333,7 +333,7 @@ export function extractOpenAiModalityPackets(inputOrMessages) {
       return;
     }
     if (!part || typeof part !== 'object') return;
-    if (part.type === 'text' && typeof part.text === 'string') {
+    if ((part.type === 'text' || part.type === 'input_text' || part.type === 'output_text') && typeof part.text === 'string') {
       if (part.text.length) textParts.push(part.text);
       return;
     }
@@ -364,6 +364,31 @@ export function extractOpenAiModalityPackets(inputOrMessages) {
     }
   };
 
+  const pushToolCallText = item => {
+    if (!item || typeof item !== 'object') return;
+    if (Array.isArray(item.tool_calls)) {
+      for (const tc of item.tool_calls) {
+        const fn = tc?.function;
+        if (!fn || typeof fn !== 'object') continue;
+        if (typeof fn.name === 'string' && fn.name.length) textParts.push(fn.name);
+        if (typeof fn.arguments === 'string' && fn.arguments.length) {
+          textParts.push(fn.arguments);
+        } else if (fn.arguments && typeof fn.arguments === 'object') {
+          try { textParts.push(JSON.stringify(fn.arguments)); } catch {}
+        }
+      }
+    }
+    if (item.function_call && typeof item.function_call === 'object') {
+      const fc = item.function_call;
+      if (typeof fc.name === 'string' && fc.name.length) textParts.push(fc.name);
+      if (typeof fc.arguments === 'string' && fc.arguments.length) {
+        textParts.push(fc.arguments);
+      } else if (fc.arguments && typeof fc.arguments === 'object') {
+        try { textParts.push(JSON.stringify(fc.arguments)); } catch {}
+      }
+    }
+  };
+
   if (typeof inputOrMessages === 'string') {
     if (inputOrMessages.length) textParts.push(inputOrMessages);
   } else if (Array.isArray(inputOrMessages)) {
@@ -378,6 +403,7 @@ export function extractOpenAiModalityPackets(inputOrMessages) {
         } else {
           inspectPart(item);
         }
+        pushToolCallText(item);
       }
     }
   } else if (inputOrMessages && typeof inputOrMessages === 'object') {

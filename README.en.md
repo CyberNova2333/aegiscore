@@ -28,7 +28,7 @@
 - **Single-Origin Loopback Control Console (`@aegis-core/console`)**
   - Strictly loopback-bound (default `127.0.0.1:18897`) with `Host`, `Origin`, `Sec-Fetch-Site`, dual-phase CSRF, and per-tab auth header (`X-Aegis-Tab-Auth`) enforcement.
   - Supports **PassKey (WebAuthn)**, **scrypt strong passwords**, and zero-init local **Preview** mode (`pnpm run preview`).
-  - New passkeys require ML-DSA-65 support in both the browser and authenticator. Previously enrolled credentials continue to authenticate. Enroll and test a replacement before removing an old credential.
+  - New passkeys require ML-DSA-65 support in both the browser and authenticator. Enroll them via `http://localhost:18897` — the browser-side registration entry point is offered only on the `localhost` hostname, matching the WebAuthn RP ID. Previously enrolled credentials continue to authenticate. Enroll and test a replacement before removing an old credential.
   - Includes a live moderation playground, policy & proxy editor, rule-fence editor, Ollama manager, write-only 0600 secrets vault, and 10-minute sliding-window prompt-injection alerts.
 
 ---
@@ -117,6 +117,8 @@ aegis-core auth list --state-dir ~/.aegis-core
 aegis-core auth revoke --id <credentialId> --state-dir ~/.aegis-core
 ```
 
+The CLI reaches the gateway through a dedicated constrained HTTP client: remote gateways must use `https://` (TLS 1.3 + `X25519MLKEM768`), embedded credentials and 3xx redirects are rejected, and response bodies are size-capped. All JSON output is recursively redacted before printing, including active grace keys. `doctor` verifies that business and admin keys (together with their active grace keys) never overlap, and `secrets rotate` skips the grace window with an explicit `graceSkippedReason` when the current key would collide with a peer key.
+
 ### Containerized Deployment (`compose.yaml`)
 
 ```bash
@@ -125,14 +127,14 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-`compose.yaml` binds strictly to `127.0.0.1:18800` by default and runs with a non-root user, `read_only: true`, `/tmp` tmpfs, and `cap_drop: [ALL]`. The container image bundles Node 24 and Python 3.15 on Debian 13 Trixie (OpenSSL 3.5+), enabling native `TLS 1.3 + X25519MLKEM768` out of the box for both the gateway and Python moderation workers (`AEGIS_PYTHON_PATH` remains available for bare-metal overrides).
+`compose.yaml` binds strictly to `127.0.0.1:18800` by default and runs with a non-root user, `read_only: true`, `/tmp` tmpfs, and `cap_drop: [ALL]`; application files inside the image stay root-owned and read-only to the runtime account. The container image bundles Node 24 and Python 3.15 on Debian 13 Trixie (OpenSSL 3.5+), enabling native `TLS 1.3 + X25519MLKEM768` out of the box for both the gateway and Python moderation workers (`AEGIS_PYTHON_PATH` remains available for bare-metal overrides).
 
 The Console **Alerts & Security** tab also lists enrolled PassKeys, surfaces migration guidance for legacy non-`ML-DSA-65` keys, and offers lockout-protected credential revocation (`POST /api/auth/passkey/revoke`).
 
 ### Inbound PQC Reverse Proxy & Monitoring (`deploy/`)
 
 - **Reverse Proxy**: Ready-to-use `TLS 1.3 + X25519MLKEM768` templates for Caddy (`deploy/reverse-proxy/Caddyfile.aegis-core`) and Nginx (`deploy/reverse-proxy/nginx.aegis-core.conf`), exposing only `:18800` (never `:18897`); see `deploy/reverse-proxy/README.md` for positive and anti-downgrade verification.
-- **Monitoring**: Prometheus alerting rules (`deploy/monitoring/prometheus-alerts.yaml`) and Grafana dashboard (`deploy/monitoring/grafana-dashboard.json`).
+- **Monitoring**: Prometheus alerting rules (`deploy/monitoring/prometheus-alerts.yaml`) and Grafana dashboard (`deploy/monitoring/grafana-dashboard.json`); worker-down alerts fire only while moderation traffic is active, so idle lazy-started workers never trigger false pages.
 
 ---
 

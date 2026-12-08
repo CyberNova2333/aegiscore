@@ -31,9 +31,12 @@ def _limit_resources() -> None:
         key = getattr(resource, name, None)
         if key is None:
             continue
-        soft, hard = resource.getrlimit(key)
-        limit = maximum if hard == resource.RLIM_INFINITY else min(maximum, hard)
-        resource.setrlimit(key, (min(limit, soft) if soft != resource.RLIM_INFINITY else limit, hard))
+        try:
+            soft, hard = resource.getrlimit(key)
+            limit = maximum if hard == resource.RLIM_INFINITY else min(maximum, hard)
+            resource.setrlimit(key, (min(limit, soft) if soft != resource.RLIM_INFINITY else limit, hard))
+        except (OSError, ValueError):
+            continue
 
 
 def _child_main() -> int:

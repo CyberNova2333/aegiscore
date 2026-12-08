@@ -778,3 +778,50 @@ test('llm-guard: worker /api/status exposes metrics and RSS watchdog recycles id
     await client.close();
   }
 });
+
+test('llm-guard: 413 payload limit blocks hard even under escalate fallback and mid-await stream abort drops no chunks', async () => {
+  const { createServer } = await import('node:http');
+  const server = createServer((req, res) => {
+    if (req.url === '/api/status') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', metrics: { rssBytes: 128, pid: 77 } }));
+      return;
+    }
+    res.writeHead(413, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'payload_too_large' }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const client = createModerationEngineClient({
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
+    spawnService: false,
+    serviceToken: 'tok-413',
+  });
+  try {
+    await client.getHealth();
+    assert.equal(client.getMetrics().running, true);
+    const out413 = await client.inspect(
+      { protocolVersion: 2, stage: 'input', requestId: 'lg-413', route: '/v1/inspect', payload: { text: 'big' } },
+      { mode: 'local-only', policyProfile: 'balanced', fallback: { onAllFailedInput: 'escalate' } },
+    );
+    assert.equal(out413.verdict.decision, 'block');
+    assert.equal(out413.verdict.ruleId, 'MODERATION-PAYLOAD-TOO-LARGE');
+    assert.equal(client.getMetrics().running, true, 'HTTP 413 must not mark worker unhealthy');
+  } finally {
+    await client.close();
+    server.closeAllConnections?.();
+    await new Promise(resolve => server.close(resolve));
+  }
+
+  const session = new StreamInspectSession({ holdbackChars: 4, inspectStepChars: 1 });
+  let resolveInspect;
+  const pendingPromise = session.pushChunk({ type: 'text', text: '1234567890' }, () => new Promise(resolve => {
+    resolveInspect = resolve;
+  }));
+  session.abort('Cancelled mid-flight');
+  resolveInspect({ protocolVersion: 2, decision: 'allow', categories: [] });
+  const abortedResult = await pendingPromise;
+  assert.equal(abortedResult.blocked, true);
+  assert.equal(abortedResult.code, 'MODERATION_STREAM_BLOCKED');
+  assert.equal(abortedResult.rule, 'MODERATION-STREAM-ABORTED');
+  assert.equal(abortedResult.releaseChunks?.length ?? 0, 0);
+});

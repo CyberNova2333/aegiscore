@@ -229,6 +229,7 @@ export class StreamInspectSession {
       payload: { text: windowText, pendingLength: inspectable.length, overlapLength: this.#overlapTail.length },
       modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: windowText }],
     });
+    if (this.#aborted) return this.#abortResult;
     if (verdict.decision === 'block') return this.#latchBlock(toBlockResult(verdict));
     if (verdict.decision === 'redact') {
       if (this.#redactPolicy === 'strict-block') {
@@ -294,6 +295,7 @@ export class StreamInspectSession {
         stage: 'stream_chunk', streamId: this.#streamId, requestId: this.#requestId,
         route: this.#route, model: this.#model, seq, payload: obj, modalityPackets: packets.length > 0 ? packets : null,
       });
+      if (this.#aborted) return this.#abortResult;
       if (chunkVerdict.decision === 'block') return this.#latchBlock(toBlockResult(chunkVerdict));
       if (chunkVerdict.decision === 'redact') {
         if (this.#redactPolicy === 'strict-block') return this.#latchBlock(toBlockResult({ ...chunkVerdict, decision: 'block' }, 'MODERATION-STREAM-STRICT-REDACT'));
@@ -352,6 +354,7 @@ export class StreamInspectSession {
     this.#finalized = true;
 
     const tailGate = await this.#inspectTextBuffer('stream_end', inspectFn);
+    if (this.#aborted) return this.#abortResult;
     if (tailGate.blocked) return tailGate;
 
     const finalPackets = extractAllFinalResultPackets(rawFinalResult);
@@ -368,6 +371,7 @@ export class StreamInspectSession {
         payload: rawFinalResult,
         modalityPackets: finalPackets,
       });
+      if (this.#aborted) return this.#abortResult;
       if (packetVerdict.decision === 'block') return this.#latchBlock(toBlockResult(packetVerdict));
       if (packetVerdict.decision === 'redact') {
         if (this.#redactPolicy === 'strict-block') {

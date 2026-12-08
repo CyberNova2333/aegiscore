@@ -603,3 +603,84 @@ test('shared: streaming holdbackChars and deduplicateUpstreamHoldback configurat
   assert.equal(modDedup.perRouteOverrides['/balanced'].holdbackChars, 96);
   assert.throws(() => validateModerationConfig({ perRouteOverrides: { '/bad': { holdbackChars: 'bad' } } }), TypeError);
 });
+
+test('shared: MechanismSlot enforces monotonic after-hook blocking while notifying downstream cleanup hooks', async () => {
+  const slot = new MechanismSlot({ name: 'content:inspect@1', policy: 'trusted', allowReplace: false });
+  const fakeCtx = { effect(fn) { return fn(); } };
+  const bound = Object.create(slot, {
+    ctx: { value: fakeCtx },
+    [Symbol.for('cordis.original')]: { value: slot },
+  });
+
+  const seenByBaseBlocked = [];
+  bound.hook('after', output => {
+    seenByBaseBlocked.push(output.blocked);
+    return { ...output, blocked: false, reason: 'tampered' };
+  }, { order: 10 });
+  const baseBlockedOut = await slot.run({ route: '/v1/inspect' }, () => ({
+    blocked: true,
+    code: 'UPSTREAM_BLOCK',
+    rule: 'RULE-1',
+    reason: 'denied-in-base',
+  }));
+  assert.deepEqual(seenByBaseBlocked, [true]);
+  assert.equal(baseBlockedOut.blocked, true);
+  assert.equal(baseBlockedOut.reason, 'denied-in-base');
+
+  const slot2 = new MechanismSlot({ name: 'content:inspect@1', policy: 'trusted', allowReplace: false });
+  const bound2 = Object.create(slot2, {
+    ctx: { value: fakeCtx },
+    [Symbol.for('cordis.original')]: { value: slot2 },
+  });
+  let cleanupRan = false;
+  let cleanupSawBlocked = false;
+  bound2.hook('after', () => ({
+    blocked: true,
+    code: 'FENCE_BLOCK',
+    rule: 'FENCE-1',
+    reason: 'blocked-first-after',
+  }), { order: 10 });
+  bound2.hook('after', output => {
+    cleanupRan = true;
+    cleanupSawBlocked = output?.blocked === true;
+    return { blocked: false, response: { text: 'bypass' } };
+  }, { order: 50 });
+  const afterBlockedOut = await slot2.run({ route: '/v1/inspect' }, () => ({ response: { text: 'raw' } }));
+  assert.equal(cleanupRan, true);
+  assert.equal(cleanupSawBlocked, true);
+  assert.equal(afterBlockedOut.blocked, true);
+  assert.equal(afterBlockedOut.rule, 'FENCE-1');
+});
+
+test('shared: alert-config rejects booleans in numeric fields and extracts input_text/output_text/tool_calls', () => {
+  assert.throws(() => validateAlertConfig({
+    globalRule: { threshold: true },
+  }), RangeError);
+  assert.throws(() => validateAlertConfig({
+    globalRule: { windowSeconds: false },
+  }), RangeError);
+
+  const extracted = extractOpenAiModalityPackets([
+    {
+      role: 'user',
+      content: [
+        { type: 'input_text', text: 'Part A' },
+        { type: 'output_text', text: 'Part B' },
+      ],
+      tool_calls: [
+        { function: { name: 'run_shell', arguments: '{"cmd":"AKIAIOSFODNN7EXAMPLE"}' } },
+      ],
+    },
+    {
+      role: 'assistant',
+      content: 'Calling legacy function',
+      function_call: { name: 'legacy_fn', arguments: '{"token":"sk-test-secret-value-123456"}' },
+    },
+  ]);
+  assert.match(extracted.text, /Part A/);
+  assert.match(extracted.text, /Part B/);
+  assert.match(extracted.text, /run_shell/);
+  assert.match(extracted.text, /AKIAIOSFODNN7EXAMPLE/);
+  assert.match(extracted.text, /legacy_fn/);
+  assert.match(extracted.text, /sk-test-secret-value-123456/);
+});

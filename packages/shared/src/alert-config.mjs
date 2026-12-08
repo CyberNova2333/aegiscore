@@ -58,6 +58,9 @@ export const DEFAULT_ALERT_CONFIG = Object.freeze({
 
 function requireIntRange(raw, fallback, min, max, label) {
   if (raw === undefined || raw === null || raw === '') return fallback;
+  if (typeof raw === 'boolean') {
+    throw new RangeError(`${label} must be an integer between ${min} and ${max}.`);
+  }
   const num = Number(raw);
   if (!Number.isInteger(num) || num < min || num > max) {
     throw new RangeError(`${label} must be an integer between ${min} and ${max}.`);

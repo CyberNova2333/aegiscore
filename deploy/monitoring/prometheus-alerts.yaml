@@ -4,13 +4,13 @@ groups:
   - name: aegis-core
     rules:
       - alert: AegisWorkerDown
-        expr: aegis_worker_running == 0
+        expr: aegis_worker_running == 0 and on() (rate(aegis_moderation_requests_total[5m]) > 0)
         for: 1m
         labels:
           severity: critical
         annotations:
           summary: "AegisCore moderation worker {{ $labels.worker }} is down"
-          description: "Out-of-process worker {{ $labels.worker }} has been down for > 1m; fail-closed moderation will reject traffic."
+          description: "Out-of-process worker {{ $labels.worker }} stayed down for > 1m while moderation traffic is active (lazy-started workers remain down when idle); fail-closed moderation will reject traffic."
 
       - alert: AegisHighModerationLatencyP99
         expr: aegis_moderation_latency_ms{quantile="0.99"} > 1500

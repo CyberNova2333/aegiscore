@@ -46,7 +46,9 @@ export {
 
 export const name = 'gateway';
 
-function readActivePreviousSecret(facade, secretKey, expiresKey) {
+function readActivePreviousSecret(facade, primaryKey, secretKey, expiresKey) {
+  const primary = facade.getSecret(primaryKey);
+  if (typeof primary !== 'string' || !primary.trim()) return null;
   const prev = facade.getSecret(secretKey);
   if (typeof prev !== 'string' || !prev) return null;
   const rawExpires = facade.getSecret(expiresKey);
@@ -109,16 +111,26 @@ export async function apply(ctx, config = {}) {
       },
       getUpstreamApiKey: () => config.upstreamApiKey || gatewaySecrets.getSecret('UPSTREAM_API_KEY') || null,
       getGatewayApiKey: () => config.gatewayApiKey || gatewaySecrets.getSecret('GATEWAY_API_KEY') || null,
-      getGatewayApiKeyPrevious: () => readActivePreviousSecret(
-        gatewaySecrets,
-        'GATEWAY_API_KEY_PREVIOUS',
-        'GATEWAY_API_KEY_PREVIOUS_EXPIRES_AT',
+      getGatewayApiKeyPrevious: () => (
+        config.gatewayApiKey
+          ? null
+          : readActivePreviousSecret(
+              gatewaySecrets,
+              'GATEWAY_API_KEY',
+              'GATEWAY_API_KEY_PREVIOUS',
+              'GATEWAY_API_KEY_PREVIOUS_EXPIRES_AT',
+            )
       ),
       getGatewayAdminApiKey: () => config.gatewayAdminApiKey || adminSecrets.getSecret('GATEWAY_ADMIN_API_KEY') || null,
-      getGatewayAdminApiKeyPrevious: () => readActivePreviousSecret(
-        adminSecrets,
-        'GATEWAY_ADMIN_API_KEY_PREVIOUS',
-        'GATEWAY_ADMIN_API_KEY_PREVIOUS_EXPIRES_AT',
+      getGatewayAdminApiKeyPrevious: () => (
+        config.gatewayAdminApiKey
+          ? null
+          : readActivePreviousSecret(
+              adminSecrets,
+              'GATEWAY_ADMIN_API_KEY',
+              'GATEWAY_ADMIN_API_KEY_PREVIOUS',
+              'GATEWAY_ADMIN_API_KEY_PREVIOUS_EXPIRES_AT',
+            )
       ),
       allowUnauthenticatedLoopback: config.allowUnauthenticatedLoopback === true,
       maxInFlightRequests: config.maxInFlightRequests,

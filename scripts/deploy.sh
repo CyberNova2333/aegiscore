@@ -197,8 +197,11 @@ if [[ "$INSTALL_CLI" -eq 1 ]]; then
   node -e '
     const fs = require("node:fs");
     const [wrapperPath, nodeBin, cliJs] = process.argv.slice(1);
-    const esc = s => s.replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
-    const body = `#!/usr/bin/env bash\nset -euo pipefail\nexec "${esc(nodeBin)}" "${esc(cliJs)}" "$@"\n`;
+    for (const val of [nodeBin, cliJs]) {
+      if (/[\r\n]/.test(val)) throw new Error("Newlines are not allowed in CLI wrapper paths");
+    }
+    const shSingle = s => `\x27${s.replace(/\x27/g, "\x27\\\x27\x27")}\x27`;
+    const body = `#!/usr/bin/env bash\nset -euo pipefail\nexec ${shSingle(nodeBin)} ${shSingle(cliJs)} "$@"\n`;
     fs.writeFileSync(wrapperPath, body, { mode: 0o755 });
     fs.chmodSync(wrapperPath, 0o755);
   ' "$CLI_WRAPPER_PATH" "$NODE_BIN" "$CLI_JS"
@@ -216,18 +219,20 @@ if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then
     for (const val of [repoDir, nodeBin, cliJs, stateDir, pyBin]) {
       if (/[\r\n]/.test(val)) throw new Error("Newlines are not allowed in unit template paths");
     }
-    const q = s => `"${s.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`;
-    const systemdPath = s => s.replace(/ /g, "\\x20");
+    const pctEsc = s => s.replace(/%/g, () => "%%");
+    const execQ = s => `"${pctEsc(s).replace(/\\/g, () => "\\\\").replace(/"/g, () => "\\\"").replace(/\$/g, () => "$$")}"`;
+    const envQ = s => `"${pctEsc(s).replace(/\\/g, () => "\\\\").replace(/"/g, () => "\\\"")}"`;
+    const systemdPath = s => pctEsc(s).replace(/\\/g, () => "\\\\").replace(/ /g, () => "\\x20");
     const pyLine = pyBin
-      ? `Environment=${q(`AEGIS_PYTHON_PATH=${pyBin}`)}`
+      ? `Environment=${envQ(`AEGIS_PYTHON_PATH=${pyBin}`)}`
       : "# AEGIS_PYTHON_PATH defaults to system python3";
     let text = fs.readFileSync(tplPath, "utf8");
     text = text
-      .replaceAll("__REPO_DIR__", systemdPath(repoDir))
-      .replaceAll("__NODE_BIN__", q(nodeBin))
-      .replaceAll("__CLI_JS__", q(cliJs))
-      .replaceAll("__STATE_DIR__", q(stateDir))
-      .replaceAll("__PYTHON_ENV_LINE__", pyLine);
+      .replaceAll("__REPO_DIR__", () => systemdPath(repoDir))
+      .replaceAll("__NODE_BIN__", () => execQ(nodeBin))
+      .replaceAll("__CLI_JS__", () => execQ(cliJs))
+      .replaceAll("__STATE_DIR__", () => execQ(stateDir))
+      .replaceAll("__PYTHON_ENV_LINE__", () => pyLine);
     fs.writeFileSync(outPath, text, { mode: 0o644 });
   ' "$SERVICE_TPL" "$SYSTEMD_UNIT_PATH" "$REPO_DIR" "$NODE_BIN" "$CLI_JS" "$STATE_DIR" "$PYTHON_BIN"
   echo "[deploy] Rendered systemd user unit: $SYSTEMD_UNIT_PATH"

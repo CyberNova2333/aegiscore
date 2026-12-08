@@ -39,8 +39,21 @@ const VERDICT_SEVERITY = { allow: 0, escalate: 1, redact: 2, block: 3 };
 
 function matchesAliyunRequest(proof, request, config, exactText = false) {
   const packets = request.modalityPackets || [];
-  const options = { apiFamily: config.aliyunApiFamily, stage: request.stage,
-    imageCount: packets.filter(packet => packet.modality === 'image' && packet.mimeType !== 'image/svg+xml').length };
+  const rasterMimes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+  const explicitRasterCount = packets.filter(
+    packet => packet.modality === 'image' && rasterMimes.includes(packet.mimeType),
+  ).length;
+  const hasDynamicImagePacket = packets.some(
+    packet => packet.modality === 'image' && !rasterMimes.includes(packet.mimeType),
+  );
+  const options = {
+    apiFamily: config.aliyunApiFamily,
+    stage: request.stage,
+    ...(hasDynamicImagePacket ? {} : { imageCount: explicitRasterCount }),
+  };
+  if (hasDynamicImagePacket && (!Number.isInteger(proof?.imageCount) || proof.imageCount < explicitRasterCount)) {
+    return false;
+  }
   const texts = packets.filter(packet => packet.modality === 'text' && typeof packet.inlineData === 'string'
     && packet.inlineData.length > 0).map(packet => packet.inlineData);
   const payload = request.payload;
@@ -171,6 +184,53 @@ function collectOutputPackets(output) {
     throw Object.assign(new RangeError('Output exceeds 64 modality packets.'), { status: 400 });
   }
   return merged;
+}
+
+function stripRedundantMediaDataFromPayload(payload, packets) {
+  if (!payload || typeof payload !== 'object') return payload;
+  if (!Array.isArray(packets) || !packets.some(p => p && p.modality !== 'text')) return payload;
+  const seen = new WeakSet();
+  const clone = (val, depth = 0) => {
+    if (!val || typeof val !== 'object' || depth >= 16) return val;
+    if (seen.has(val)) return val;
+    seen.add(val);
+    if (Array.isArray(val)) {
+      let changed = false;
+      const out = val.map(item => {
+        const next = clone(item, depth + 1);
+        if (next !== item) changed = true;
+        return next;
+      });
+      return changed ? out : val;
+    }
+    const objType = val.type;
+    if (objType === 'image_url') {
+      if (typeof val.image_url === 'string' && val.image_url.length > 1024 && /^\s*data:/i.test(val.image_url)) {
+        return { ...val, image_url: '[media-in-packets]' };
+      }
+      if (val.image_url && typeof val.image_url === 'object' && typeof val.image_url.url === 'string'
+        && val.image_url.url.length > 1024 && /^\s*data:/i.test(val.image_url.url)) {
+        return { ...val, image_url: { ...val.image_url, url: '[media-in-packets]' } };
+      }
+    }
+    if (objType === 'input_audio' && val.input_audio && typeof val.input_audio === 'object'
+      && typeof val.input_audio.data === 'string' && val.input_audio.data.length > 1024) {
+      return { ...val, input_audio: { ...val.input_audio, data: '[media-in-packets]' } };
+    }
+    if ((objType === 'image' || objType === 'audio' || objType === 'video' || objType === 'document')
+      && typeof val.data === 'string' && val.data.length > 1024) {
+      return { ...val, data: '[media-in-packets]' };
+    }
+    let changed = false;
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      const next = clone(v, depth + 1);
+      if (next !== v) changed = true;
+      out[k] = next;
+    }
+    return changed ? out : val;
+  };
+  return clone(payload, 0);
 }
 
 export async function apply(ctx, cfg = {}) {
@@ -389,7 +449,7 @@ export async function apply(ctx, cfg = {}) {
         requestId: input.requestId,
         route: input.route || 'default',
         model: input.model || null,
-        payload: input.payload ?? { text: digestText },
+        payload: stripRedundantMediaDataFromPayload(input.payload ?? { text: digestText }, packets),
         modalityPackets: packets,
         metadata: { mode: policy.mode, policyProfile: policy.policyProfile, scope: policy.scope },
       });
@@ -447,6 +507,7 @@ export async function apply(ctx, cfg = {}) {
       const stage = input.forceStage === 'combined' || (policy.scope === 'combined' && correlatedInput) ? 'combined' : 'output';
       const packets = collectOutputPackets(output);
       const rawResponse = output?.response ?? output;
+      const cleanRawResponse = stripRedundantMediaDataFromPayload(rawResponse, packets);
       const req = buildContentInspectRequest({
         protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
         stage,
@@ -454,8 +515,8 @@ export async function apply(ctx, cfg = {}) {
         route: input.route || 'default',
         model: input.model || null,
         payload: stage === 'combined' && correlatedInput
-          ? { inputDigest: correlatedInput.textDigest, result: rawResponse }
-          : rawResponse,
+          ? { inputDigest: correlatedInput.textDigest, result: cleanRawResponse }
+          : cleanRawResponse,
         modalityPackets: packets,
         metadata: { mode: policy.mode, policyProfile: policy.policyProfile, scope: policy.scope },
       });
@@ -683,6 +744,13 @@ export async function apply(ctx, cfg = {}) {
           let bestVerdict = upstreamVerdict;
           for (const rawItem of output.releaseChunks) {
             const res = await entry.session.pushChunk(normalizeStreamChunkItem(rawItem), runStreamInspect);
+            if (meta.signal?.aborted || activeStreams.get(meta.streamId) !== entry) {
+              removeActiveStream(meta.streamId)?.abort('Content stream aborted before completion.');
+              correlation.markStreamHandled(meta.requestId);
+              detachCorrelationAbort(meta.requestId);
+              correlation.clearInput(meta.requestId);
+              return inactiveStreamResult();
+            }
             if (res.blocked) {
               removeActiveStream(meta.streamId);
               correlation.markStreamHandled(meta.requestId);
@@ -710,6 +778,13 @@ export async function apply(ctx, cfg = {}) {
 
         const chunkToPush = normalizeStreamChunkItem(output);
         const res = await entry.session.pushChunk(chunkToPush, runStreamInspect);
+        if (meta.signal?.aborted || activeStreams.get(meta.streamId) !== entry) {
+          removeActiveStream(meta.streamId)?.abort('Content stream aborted before completion.');
+          correlation.markStreamHandled(meta.requestId);
+          detachCorrelationAbort(meta.requestId);
+          correlation.clearInput(meta.requestId);
+          return inactiveStreamResult();
+        }
         if (res.blocked) {
           removeActiveStream(meta.streamId);
           correlation.markStreamHandled(meta.requestId);

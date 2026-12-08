@@ -145,6 +145,8 @@ pnpm run cli -- auth list --state-dir ~/.aegis-core
 pnpm run cli -- auth revoke --id <credentialId> --state-dir ~/.aegis-core
 ```
 
+管理 CLI 访问网关使用独立的受限 HTTP 客户端：远端网关强制 `https://`（TLS 1.3 + `X25519MLKEM768`），拒绝 URL 内嵌凭据与 3xx 重定向，并限制响应体大小；所有 JSON 输出先递归脱敏密钥（包括活跃宽限 Key）。`doctor` 会校验业务与管理密钥（含各自活跃宽限 Key）互不重叠；`secrets rotate` 检测到现网密钥与对端重叠时自动跳过宽限期并给出 `graceSkippedReason`。
+
 #### 方式 C：Docker / Compose 容器化部署
 
 ```bash
@@ -153,18 +155,18 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-`compose.yaml` 默认仅绑定宿主机环回端口 `127.0.0.1:18800`，以非 root 用户、只读根文件系统（`read_only: true`）、`/tmp` 内存挂载与 `cap_drop: [ALL]` 运行。镜像基于 Debian 13 Trixie 内置 Node 24 与 Python 3.15（OpenSSL 3.5+），网关与云端审核 Worker 开箱原生支持 `TLS 1.3 + X25519MLKEM768`；宿主机直跑时如需切换解释器，仍可通过 `AEGIS_PYTHON_PATH` 覆盖。
+`compose.yaml` 默认仅绑定宿主机环回端口 `127.0.0.1:18800`，以非 root 用户、只读根文件系统（`read_only: true`）、`/tmp` 内存挂载与 `cap_drop: [ALL]` 运行；镜像内应用文件保持 root 所有，运行账户仅具只读权限。镜像基于 Debian 13 Trixie 内置 Node 24 与 Python 3.15（OpenSSL 3.5+），网关与云端审核 Worker 开箱原生支持 `TLS 1.3 + X25519MLKEM768`；宿主机直跑时如需切换解释器，仍可通过 `AEGIS_PYTHON_PATH` 覆盖。
 
 控制台「告警与安全」页面内置通行密钥清单、旧算法密钥迁移告警与安全吊销按钮（`POST /api/auth/passkey/revoke`），可在线绑定 `ML-DSA-65` 新凭据并安全移除旧凭据。
 
 #### 方式 D：入站 PQC 反代与监控模板（`deploy/`）
 
 - **入站 PQC 反向代理**（[deploy/reverse-proxy/](./deploy/reverse-proxy/README.md)）：提供强制 `TLS 1.3 + X25519MLKEM768` 的 Caddy（`Caddyfile.aegis-core`）与 Nginx（`nginx.aegis-core.conf`）配置模板（仅代理网关 `:18800`，不暴露控制台 `:18897`）。
-- **监控告警模板**：提供 Prometheus 告警规则（`deploy/monitoring/prometheus-alerts.yaml`）与 Grafana 大盘（`deploy/monitoring/grafana-dashboard.json`）。
+- **监控告警模板**：提供 Prometheus 告警规则（`deploy/monitoring/prometheus-alerts.yaml`）与 Grafana 大盘（`deploy/monitoring/grafana-dashboard.json`）；Worker 存活告警仅在存在活跃审查流量时触发，空闲期懒启动 Worker 的停机不会误报告警。
 
 根插件的冻结摘要现在覆盖完整 `src/` 源文件树；从旧版本升级后，须在验证源码和控制台构建后重新生成 `rpm.json`。
 
-访问 `http://127.0.0.1:18897`，在「首次初始化 / 绑定」页粘贴配置码，设置管理员强口令（或通过 `http://localhost:18897` 绑定本机 PassKey）。
+访问 `http://127.0.0.1:18897`，在「首次初始化 / 绑定」页粘贴配置码，设置管理员强口令；绑定本机 PassKey 须通过 `http://localhost:18897` 访问（浏览器端注册入口仅在 `localhost` 主机名下提供，与服务端 WebAuthn RP ID 一致）。
 
 新通行密钥注册要求浏览器和认证器都支持 ML-DSA-65。已登记的旧凭据可继续登录；先登记并测试新凭据，再移除旧凭据。
 

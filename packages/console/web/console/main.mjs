@@ -103,6 +103,7 @@ const state = {
   theme: 'light',
   loading: true,
   auth: null,
+  authActionBusy: false,
   status: null,
   moderationConfig: null,
   moderationDraft: null,
@@ -2064,6 +2065,18 @@ function renderAlertsAndSecurity() {
   const enrolledPasskeys = Array.isArray(auth.passkeys) ? auth.passkeys : [];
   const legacyPasskeys = enrolledPasskeys.filter(pk => pk.alg !== -49);
   const canRevokeSingle = Boolean(auth.hasPassword) || enrolledPasskeys.length > 1;
+  const authBusy = state.authActionBusy === true;
+  const runAuthAction = async fn => {
+    if (state.authActionBusy) return;
+    state.authActionBusy = true;
+    render();
+    try {
+      await fn();
+    } finally {
+      state.authActionBusy = false;
+      render();
+    }
+  };
 
   const authCard = el('div', { className: 'ag-card ag-form' },
     el('div', { className: 'ag-card-head' },
@@ -2092,6 +2105,9 @@ function renderAlertsAndSecurity() {
           `检测到 ${legacyPasskeys.length} 枚旧算法通行密钥。新注册 PassKey 强制使用 ML-DSA-65（PQC）；请先绑定并测试新凭据，再吊销旧凭据以防止锁死控制台。`,
         )
       : null,
+    !auth.previewMode && auth.hasPassword && enrolledPasskeys.length === 0
+      ? el('div', { className: 'ag-hint' }, '提示：首次绑定 PassKey 后将切换为 PassKey 强鉴权并清除当前登录口令；如需回退可在 CLI 通过 aegis-core auth revoke --id <credId> --force 解除。')
+      : null,
     !auth.previewMode && enrolledPasskeys.length > 0
       ? el('div', { className: 'ag-table-wrap' },
           el('table', { className: 'ag-table' },
@@ -2105,16 +2121,16 @@ function renderAlertsAndSecurity() {
                   el('button', {
                     type: 'button',
                     className: 'ag-btn ag-btn-danger ag-btn-sm',
-                    disabled: !canRevokeSingle,
+                    disabled: authBusy || !canRevokeSingle,
                     title: canRevokeSingle ? '安全吊销此 PassKey 凭据' : '无强口令兜底时禁止吊销最后一把 PassKey',
-                    onClick: async () => {
+                    onClick: () => void runAuthAction(async () => {
                       try {
                         const res = await client.post('/api/auth/passkey/revoke', { credentialId: pk.id });
                         state.auth = res.authState;
                         startLiveStream();
                         setBanner('ok', `已吊销 PassKey（${pk.label || pk.idShort}），剩余 ${res.remainingPasskeys} 枚凭据。`);
                       } catch (err) { setBanner('danger', err.message); }
-                    },
+                    }),
                   }, '吊销'),
                 ),
               )),
@@ -2127,7 +2143,8 @@ function renderAlertsAndSecurity() {
           el('button', {
             type: 'button',
             className: 'ag-btn ag-btn-sm',
-            onClick: async () => {
+            disabled: authBusy,
+            onClick: () => void runAuthAction(async () => {
               const next = auth.sessionPersistence === 'browser' ? 'tab' : 'browser';
               try {
                 const res = await client.post('/api/auth/settings', { sessionPersistence: next });
@@ -2135,20 +2152,21 @@ function renderAlertsAndSecurity() {
                 startLiveStream();
                 setBanner('ok', `会话持久化模式已切换为 ${next}。`);
               } catch (err) { setBanner('danger', err.message); }
-            },
+            }),
           }, `切换为 ${auth.sessionPersistence === 'browser' ? 'tab（标签页隔离）' : 'browser（跨标签页）'}`),
           supportsBrowserPasskey()
             ? el('button', {
                 type: 'button',
                 className: 'ag-btn ag-btn-sm',
-                onClick: async () => {
+                disabled: authBusy,
+                onClick: () => void runAuthAction(async () => {
                   try {
                     const res = await handlePasskeyRegister({ label: `PassKey ${new Date().toLocaleDateString('zh-CN')}` });
                     state.auth = res.authState;
                     startLiveStream();
                     setBanner('ok', '新 ML-DSA-65 PassKey 密钥已成功绑定。');
                   } catch (err) { setBanner('danger', err.message); }
-                },
+                }),
               }, '绑定新的 ML-DSA-65 PassKey')
             : null,
         )

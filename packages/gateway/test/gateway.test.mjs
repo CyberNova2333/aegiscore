@@ -1553,8 +1553,111 @@ test('live gateway honors dual-key grace window without restart and rejects expi
       GATEWAY_ADMIN_API_KEY_PREVIOUS_EXPIRES_AT: String(Date.now() + 60_000),
     });
     assert.equal((await callStatus('adm-grace-v1-secret')).status, 401);
+
+    // Deleting primary vault key immediately invalidates an unexpired orphaned PREVIOUS key
+    secrets.adminView.setSecrets('gateway-upstream', {
+      GATEWAY_API_KEY_PREVIOUS: 'gw-grace-v1-secret',
+      GATEWAY_API_KEY_PREVIOUS_EXPIRES_AT: String(Date.now() + 60_000),
+    });
+    secrets.adminView.deleteSecret('gateway-upstream', 'GATEWAY_API_KEY');
+    assert.equal((await callInspect('gw-grace-v1-secret')).status, 401);
   } finally {
     await daemon.stop();
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
+});
+
+test('explicit inline gatewayApiKey ignores vault previous grace keys', { timeout: 25_000 }, async () => {
+  const stateDir = makeTempStateDir('aegis-gw-envpin-');
+  const secrets = createPluginSecretsStore({ stateDir, requirePrivateState: true });
+  secrets.adminView.setSecrets('gateway-upstream', {
+    GATEWAY_API_KEY: 'vault-ignored-primary',
+    GATEWAY_API_KEY_PREVIOUS: 'vault-ignored-previous',
+    GATEWAY_API_KEY_PREVIOUS_EXPIRES_AT: String(Date.now() + 60_000),
+  });
+
+  const daemon = await startAegisDaemon({
+    rootDir: ROOT_DIR,
+    stateDir,
+    requirePrivateState: true,
+    gatewayHost: '127.0.0.1',
+    gatewayPort: 0,
+    gatewayApiKey: 'env-pinned-gateway-key',
+    gatewayAdminApiKey: 'env-pinned-admin-key',
+    enableRuleFence: true,
+    enableLlmGuard: true,
+    consoleConfig: null,
+    inlineFenceConfig: { enabled: true },
+    inlineModerationConfig: { mode: 'local-only', policyProfile: 'balanced' },
+  });
+  try {
+    const inspectWith = tok => fetch(`${daemon.gatewayServer.url}/v1/inspect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
+      body: JSON.stringify({ stage: 'input', text: 'env pinned check' }),
+    });
+    assert.equal((await inspectWith('env-pinned-gateway-key')).status, 200);
+    assert.equal((await inspectWith('vault-ignored-previous')).status, 401);
+    assert.equal((await inspectWith('vault-ignored-primary')).status, 401);
+  } finally {
+    await daemon.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('plugin-secrets prevents grace key resurrection on deleteSecret or primary overwrite and ollama start handles spawn errors & default port 80', async () => {
+  const stateDir = makeTempStateDir('aegis-grace-clear-');
+  try {
+    const secrets = createPluginSecretsStore({ stateDir, requirePrivateState: true });
+    secrets.adminView.setSecrets('gateway-upstream', {
+      GATEWAY_API_KEY: 'v2-key',
+      GATEWAY_API_KEY_PREVIOUS: 'v1-key',
+      GATEWAY_API_KEY_PREVIOUS_EXPIRES_AT: String(Date.now() + 60_000),
+    });
+    // Deleting primary must purge PREVIOUS and EXPIRES_AT so setting a new primary cannot resurrect v1-key.
+    secrets.adminView.deleteSecret('gateway-upstream', 'GATEWAY_API_KEY');
+    const afterDel = secrets.adminView.getUnitSecretMeta('gateway-upstream');
+    assert.deepEqual(afterDel.keys, []);
+
+    secrets.adminView.setSecrets('gateway-upstream', { GATEWAY_API_KEY: 'v3-key' });
+    assert.equal(secrets.bindUnit('gateway-upstream').getSecret('GATEWAY_API_KEY_PREVIOUS'), null);
+
+    // Direct overwrite of primary without *_PREVIOUS must also purge an active grace key.
+    secrets.adminView.setSecrets('gateway-admin', {
+      GATEWAY_ADMIN_API_KEY: 'adm-v2',
+      GATEWAY_ADMIN_API_KEY_PREVIOUS: 'adm-v1',
+      GATEWAY_ADMIN_API_KEY_PREVIOUS_EXPIRES_AT: String(Date.now() + 60_000),
+    });
+    secrets.adminView.setSecrets('gateway-admin', { GATEWAY_ADMIN_API_KEY: 'adm-v3' });
+    assert.equal(secrets.bindUnit('gateway-admin').getSecret('GATEWAY_ADMIN_API_KEY_PREVIOUS'), null);
+    assert.equal(secrets.bindUnit('gateway-admin').getSecret('GATEWAY_ADMIN_API_KEY_PREVIOUS_EXPIRES_AT'), null);
+
+    // Explicit dual-key rotation retains *_PREVIOUS.
+    secrets.adminView.setSecrets('gateway-admin', {
+      GATEWAY_ADMIN_API_KEY: 'adm-v4',
+      GATEWAY_ADMIN_API_KEY_PREVIOUS: 'adm-v3',
+      GATEWAY_ADMIN_API_KEY_PREVIOUS_EXPIRES_AT: String(Date.now() + 60_000),
+    });
+    assert.equal(secrets.bindUnit('gateway-admin').getSecret('GATEWAY_ADMIN_API_KEY_PREVIOUS'), 'adm-v3');
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+
+  const { EventEmitter } = await import('node:events');
+  let capturedHostEnv = null;
+  const ctrl = createOllamaController({
+    detectBinaryFn: async () => ({ installed: true, version: '0.5.0' }),
+    spawnFn: (_bin, _args, opts) => {
+      capturedHostEnv = opts.env.OLLAMA_HOST;
+      const emitter = new EventEmitter();
+      emitter.unref = () => {};
+      process.nextTick(() => emitter.emit('error', new Error('spawn ENOENT')));
+      return emitter;
+    },
+  });
+  await assert.rejects(
+    () => ctrl.start({ endpoint: 'http://127.0.0.1' }),
+    /Failed to spawn Ollama daemon: spawn ENOENT/,
+  );
+  assert.equal(capturedHostEnv, '127.0.0.1:80');
 });

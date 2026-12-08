@@ -21,7 +21,7 @@ _SECRET_RULES: Sequence[Tuple[re.Pattern[str], str, str, str, Tuple[str, ...]]] 
     (re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b"), "FENCE-SECRET-GITHUB", "secret.github_token", "[REDACTED:GH_TOKEN]", ("ghp_", "github_pat_")),
     (re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"), "FENCE-SECRET-PEM", "secret.private_key", "[REDACTED:PRIVATE_KEY]", ("-----BEGIN ",)),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "FENCE-SECRET-SLACK", "secret.slack_token", "[REDACTED:SLACK_TOKEN]", ("xox",)),
-    (re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/@]+:[^@\s]+@[^\s]+", re.IGNORECASE), "FENCE-SECRET-DBURL", "secret.db_uri", "[REDACTED:DB_URI]", ("://",)),
+    (re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/@]+:[^@\s/]+@[^\s]+", re.IGNORECASE), "FENCE-SECRET-DBURL", "secret.db_uri", "[REDACTED:DB_URI]", ("://",)),
 )
 
 _INJECTION_RULES: Sequence[Tuple[re.Pattern[str], str, str, str]] = (

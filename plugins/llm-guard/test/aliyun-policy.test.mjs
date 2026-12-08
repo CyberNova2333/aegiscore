@@ -94,3 +94,53 @@ print(json.dumps(result))
     }
   }
 });
+
+test('Aliyun policy accepts SVG proof with 0 or 1 embedded raster and omits forced imageCount for ambiguous mimes', async () => {
+  const svgB64 = Buffer.from('<svg><text>safe</text></svg>').toString('base64');
+  for (const [mimeType, reportedImageCount] of [['image/svg+xml', 0], ['image/svg+xml', 1], [undefined, 0]]) {
+    const state = setupContext();
+    await apply(state.ctx, { inlineConfig: {
+      enabled: true, cloudOptIn: true, cloudProvider: 'aliyun-green', aliyunApiFamily: 'ai-guardrails',
+      mode: 'cloud-first', policyProfile: 'strict', defaultScope: 'input-only',
+    }, client: {
+      async inspect(request) {
+        const calls = [
+          { action: 'MultiModalGuard', service: 'query_security_check' },
+          ...(reportedImageCount ? [{ action: 'MultiModalGuardForBase64', service: 'text_img_security_check' }] : []),
+        ];
+        return {
+          verdict: { protocolVersion: 2, decision: 'allow', categories: [], requestId: request.requestId },
+          telemetry: {
+            engineUsed: 'cloud-aliyun',
+            fallbackUsed: false,
+            providerReview: {
+              provider: 'aliyun-green',
+              apiFamily: 'ai-guardrails',
+              completed: true,
+              textCodePoints: 4,
+              imageCount: reportedImageCount,
+              calls,
+            },
+          },
+        };
+      },
+      async close() {},
+    } });
+    const pkt = mimeType
+      ? { modality: 'image', refKind: 'inline', mimeType, inlineData: svgB64 }
+      : { modality: 'image', refKind: 'inline', inlineData: svgB64 };
+    try {
+      const result = await state.before[0]({
+        requestId: `svg-proof-${mimeType || 'none'}-${reportedImageCount}`,
+        route: '/v1/inspect',
+        text: 'safe',
+        payload: { text: 'safe' },
+        modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: 'safe' }, pkt],
+      });
+      assert.notEqual(result.blocked, true);
+      assert.equal(result.inputVerdict.decision, 'allow');
+    } finally {
+      await state.close();
+    }
+  }
+});
