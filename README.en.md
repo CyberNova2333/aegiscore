@@ -159,7 +159,7 @@ Frozen manifests now hash each root plugin’s complete `src/` tree, including i
 pnpm run check      # Node.js syntax check, Unicode regex table sync & Python py_compile
 pnpm run layering   # Mechanical static architecture layering guard
 pnpm test           # Full Node.js integration & Python unit test suites (incl. Cloud Golden Fixtures)
-pnpm run eval       # 60-sample offline JSONL policy evaluator
+pnpm run eval       # 104-sample offline JSONL policy evaluator (multilingual, hard negatives, redaction semantics)
 pnpm run bench -- --requests 120 --concurrency 16 --stream-requests 30 --json  # Concurrent & SSE streaming latency benchmark
 pnpm run test:ci && pnpm run build:console  # CI-equivalent suite + deterministic console bundle
 python3 -B scripts/smoke-cloud-providers.py --dry-run  # Cloud provider live smoke script (safe skip without secrets)

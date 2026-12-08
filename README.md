@@ -227,7 +227,7 @@ pnpm test
 pnpm run test:ci
 pnpm run build:console && git diff --exit-code packages/console/dist/
 
-# 运行 60 样本离线基准评测器（Local Guard / Canary 回归对比）
+# 运行 104 样本离线基准评测器（Local Guard / Canary 回归对比，含多语言、边界硬负例与脱敏语义样本）
 pnpm run eval
 
 # 运行并发与流式 SSE 基准压测（自动启停隔离临时守护进程）
