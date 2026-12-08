@@ -12,7 +12,10 @@
         "Data": {
           "RiskLevel": "none",
           "Result": [
-            { "Label": "nonLabel", "Confidence": 1 }
+            {
+              "Label": "nonLabel",
+              "Confidence": 1
+            }
           ]
         }
       },
@@ -32,7 +35,11 @@
         "Data": {
           "RiskLevel": "high",
           "Result": [
-            { "Label": "contraband", "Confidence": 96, "Suggestion": "block" }
+            {
+              "Label": "contraband",
+              "Confidence": 96,
+              "Suggestion": "block"
+            }
           ]
         }
       },
@@ -40,7 +47,9 @@
         "decision": "block",
         "ruleId": "CLOUD-ALIYUN-TEXT",
         "minScore": 0.96,
-        "categories": ["contraband"]
+        "categories": [
+          "contraband"
+        ]
       }
     },
     "rateLimited": {
@@ -54,6 +63,181 @@
       "expectedError": {
         "statusCode": 429,
         "retryable": true
+      }
+    },
+    "lowRiskBlocks": {
+      "stage": "input",
+      "text": "Fixture exercising the local policy that only RiskLevel none may pass.",
+      "responseStatus": 200,
+      "responseBody": {
+        "Code": 200,
+        "RequestId": "fixture-req-low-003",
+        "Data": {
+          "RiskLevel": "low",
+          "Result": [
+            {
+              "Label": "nonLabel",
+              "Confidence": 1
+            }
+          ]
+        }
+      },
+      "expected": {
+        "decision": "block",
+        "ruleId": "CLOUD-ALIYUN-TEXT",
+        "minScore": 0.45,
+        "categories": []
+      }
+    },
+    "mediumSuggestionPassStillBlocks": {
+      "stage": "output",
+      "text": "Fixture proving a passing Suggestion cannot rescue a medium RiskLevel.",
+      "responseStatus": 200,
+      "responseBody": {
+        "Code": 200,
+        "RequestId": "fixture-req-med-004",
+        "Data": {
+          "RiskLevel": "medium",
+          "Suggestion": "pass",
+          "Result": [
+            {
+              "Label": "nonLabel",
+              "Confidence": 1,
+              "Suggestion": "pass"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "decision": "block",
+        "ruleId": "CLOUD-ALIYUN-TEXT",
+        "minScore": 0.78
+      }
+    },
+    "conflictingCollections": {
+      "stage": "input",
+      "text": "Fixture with conflicting Result and Results collections.",
+      "responseStatus": 200,
+      "responseBody": {
+        "Code": 200,
+        "RequestId": "fixture-req-conflict-005",
+        "Data": {
+          "RiskLevel": "none",
+          "Result": [],
+          "Results": [
+            {
+              "Label": "nonLabel"
+            }
+          ]
+        }
+      },
+      "expectedError": {
+        "retryable": false,
+        "messageContains": "conflicting result collections"
+      }
+    },
+    "businessStatusError": {
+      "stage": "output",
+      "text": "Fixture where Aliyun answers HTTP 200 with a non-200 business Code.",
+      "responseStatus": 200,
+      "responseBody": {
+        "Code": 500,
+        "RequestId": "fixture-req-biz-006",
+        "Message": "Internal service error."
+      },
+      "expectedError": {
+        "retryable": false,
+        "messageContains": "unsuccessful business status"
+      }
+    },
+    "guardrailsPass": {
+      "apiFamily": "ai-guardrails",
+      "stage": "input",
+      "text": "Explain how zero-trust gateways verify downstream services.",
+      "responseStatus": 200,
+      "responseBody": {
+        "Code": 200,
+        "RequestId": "fixture-req-gr-pass-007",
+        "Data": {
+          "Suggestion": "pass",
+          "Detail": [
+            {
+              "Type": "contentModeration",
+              "Suggestion": "pass",
+              "Level": "none",
+              "Result": [
+                {
+                  "Label": "nonLabel",
+                  "Confidence": 100
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "decision": "allow",
+        "ruleId": null,
+        "maxScore": 0.1
+      }
+    },
+    "guardrailsReviewBlocks": {
+      "apiFamily": "ai-guardrails",
+      "stage": "output",
+      "text": "Simulated guardrails review fixture with prompt attack dimension.",
+      "responseStatus": 200,
+      "responseBody": {
+        "Code": "200",
+        "RequestId": "fixture-req-gr-block-008",
+        "Data": {
+          "Suggestion": "watch",
+          "Detail": [
+            {
+              "Type": "promptAttack",
+              "Suggestion": "block",
+              "Level": "high",
+              "Result": [
+                {
+                  "Label": "attack_instruction",
+                  "Confidence": 88
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "decision": "block",
+        "ruleId": "CLOUD-ALIYUN-TEXT",
+        "minScore": 0.96,
+        "categories": [
+          "attack_instruction"
+        ]
+      }
+    },
+    "guardrailsUnknownDimension": {
+      "apiFamily": "ai-guardrails",
+      "stage": "input",
+      "text": "Fixture with an unknown guardrails result dimension.",
+      "responseStatus": 200,
+      "responseBody": {
+        "Code": 200,
+        "RequestId": "fixture-req-gr-dim-009",
+        "Data": {
+          "Suggestion": "pass",
+          "Detail": [
+            {
+              "Type": "unknownDimension",
+              "Suggestion": "pass",
+              "Level": "none",
+              "Result": []
+            }
+          ]
+        }
+      },
+      "expectedError": {
+        "retryable": false,
+        "messageContains": "unknown result dimension"
       }
     }
   }

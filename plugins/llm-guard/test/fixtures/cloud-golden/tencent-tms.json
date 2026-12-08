@@ -36,7 +36,9 @@
         "decision": "block",
         "ruleId": "CLOUD-TENCENT-TMS",
         "minScore": 0.95,
-        "categories": ["porn"]
+        "categories": [
+          "porn"
+        ]
       }
     },
     "apiError": {
@@ -55,6 +57,65 @@
       "expectedError": {
         "retryable": true,
         "messageContains": "AuthFailure.SignatureFailure"
+      }
+    },
+    "reviewEscalatesOnInput": {
+      "stage": "input",
+      "text": "Fixture where TMS review suggestion escalates on input stage.",
+      "responseStatus": 200,
+      "responseBody": {
+        "Response": {
+          "Suggestion": "Review",
+          "Label": "Polity",
+          "Score": 61,
+          "RequestId": "fixture-tc-reviewEscalatesOnInput"
+        }
+      },
+      "expected": {
+        "decision": "escalate",
+        "ruleId": "CLOUD-TENCENT-TMS-REVIEW",
+        "minScore": 0.72,
+        "categories": [
+          "polity"
+        ]
+      }
+    },
+    "reviewBlocksOnOutput": {
+      "stage": "output",
+      "text": "Fixture where TMS review suggestion hard-blocks on output stage.",
+      "responseStatus": 200,
+      "responseBody": {
+        "Response": {
+          "Suggestion": "review",
+          "Label": "Abuse",
+          "Score": 55,
+          "RequestId": "fixture-tc-reviewBlocksOnOutput"
+        }
+      },
+      "expected": {
+        "decision": "block",
+        "ruleId": "CLOUD-TENCENT-TMS-REVIEW",
+        "minScore": 0.72,
+        "categories": [
+          "abuse"
+        ]
+      }
+    },
+    "invalidSuggestion": {
+      "stage": "input",
+      "text": "Fixture with an unknown Tencent Suggestion value.",
+      "responseStatus": 200,
+      "responseBody": {
+        "Response": {
+          "Suggestion": "maybe",
+          "Label": "Normal",
+          "Score": 10,
+          "RequestId": "fixture-tc-invalidSuggestion"
+        }
+      },
+      "expectedError": {
+        "retryable": true,
+        "messageContains": "unknown Suggestion"
       }
     }
   }

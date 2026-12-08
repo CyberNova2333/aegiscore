@@ -55,11 +55,11 @@
 
 ## D-08 · 评测集扩展与授权云端联调
 
-> **状态更新（2026-12-08）：** 第一阶段完成——离线评测集自 60 条扩展至 **104 条**（多语言、边界硬负例、灰区与脱敏语义、混合语言攻击形态），F1 = 1.0、FPR = 0.0、基线零漂移，见[完成报告](./reviews/2026-12-08-eval-expansion.md)。剩余：云端 Golden 回放扩充（现每家 3 条基础 case）与具备授权凭据的真实联调。
+> **状态更新（2026-12-08）：** 第一、二阶段完成——离线评测集自 60 条扩展至 **104 条**（多语言、边界硬负例、灰区与脱敏语义、混合语言攻击形态），F1 = 1.0、FPR = 0.0、基线零漂移；云端 Golden 回放自 12 条扩展至 **28 条**（阿里云双家族风险等级/业务码/维度语义、百度疑似与矛盾结论、腾讯 review 分阶段、OpenAI 隐式 flag 与 webhook 裁决），见[完成报告](./reviews/2026-12-08-eval-expansion.md)。剩余：具备授权凭据的真实联调（按约定搁置、回头统一执行）。
 
-- **现状：** 离线评测 104 样本（当前 F1 = 1.0、FPR = 0.0，仅描述该固定数据集）；云接口回归仅使用离线 fixture 与 `--dry-run`（无凭据时安全跳过），**未宣称真实云账号联调通过**。
-- **前置条件：** 云端 Golden 按真实响应变体扩充；单独安排具备授权凭据的阿里云/腾讯云/百度/OpenAI 兼容端联调并记录验收。
-- **涉及位置：** `plugins/llm-guard/test/fixtures/offline-policy.jsonl`、`plugins/llm-guard/test/fixtures/cloud-golden/`、`scripts/smoke-cloud-providers.py`、`plugins/llm-guard/test/cloud_golden_suite.py`。
+- **现状：** 离线评测 104 样本 + 云 Golden 28 case（当前 F1 = 1.0、FPR = 0.0，仅描述该固定数据集）；云接口回归仅使用离线 fixture 与 `--dry-run`（无凭据时安全跳过），**未宣称真实云账号联调通过**。
+- **前置条件：** 单独安排具备授权凭据的阿里云/腾讯云/百度/OpenAI 兼容端联调并记录验收。
+- **涉及位置：** `plugins/llm-guard/test/fixtures/cloud-golden/`、`scripts/smoke-cloud-providers.py`、`plugins/llm-guard/test/cloud_golden_suite.py`。
 
 ---
 

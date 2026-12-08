@@ -86,7 +86,7 @@
 ## 6. 可观测性、离线评测回归与自动化质检
 
 - **管理员结构化指标端点（`GET /v1/metrics`）**：强制要求 `GATEWAY_ADMIN_API_KEY`（与 `/v1/status`、`/v1/alerts` 同样严格与业务密钥隔离），默认返回结构化 JSON（`uptimeSec`、`inFlight`、调度管线 `latencyMs.{samples, p50, p95, p99}` 环形分位数及各插件 `workers` 状态/RSS/回收次数），附加 `?format=prometheus` 可直接输出 Prometheus exposition text（`text/plain; version=0.0.4; charset=utf-8`）。
-- **离线评测集与云端 Golden Fixtures**：`pnpm run eval` 基于 104 条分层样本（`plugins/llm-guard/test/fixtures/offline-policy.jsonl`：中英日韩法德西俄葡多语言良性样本、代码与运维真实场景、检测面边界硬负例、灰区不阻断与输出脱敏语义样本，以及混合语言包装 + 英文触发核心的注入/外泄/反弹 shell/管道执行攻击样本）验证零误报与零基线漂移；纯非英文攻击表达依赖云端审核或本地护栏模型，不纳入 local-only 基线。`plugins/llm-guard/test/cloud_golden_suite.py` 与 `scripts/smoke-cloud-providers.py`（支持 `--dry-run` 无凭据安全跳过）覆盖阿里云、百度云、腾讯云与 OpenAI 兼容后端契约。
+- **离线评测集与云端 Golden Fixtures**：`pnpm run eval` 基于 104 条分层样本（`plugins/llm-guard/test/fixtures/offline-policy.jsonl`：中英日韩法德西俄葡多语言良性样本、代码与运维真实场景、检测面边界硬负例、灰区不阻断与输出脱敏语义样本，以及混合语言包装 + 英文触发核心的注入/外泄/反弹 shell/管道执行攻击样本）验证零误报与零基线漂移；纯非英文攻击表达依赖云端审核或本地护栏模型，不纳入 local-only 基线。`plugins/llm-guard/test/cloud_golden_suite.py`（28 条 golden case：阿里云 content-security 风险等级与业务码语义、ai-guardrails 家族 watch/block 与未知维度、百度疑似/矛盾结论与令牌刷新、腾讯 review 分阶段语义与非法 Suggestion、OpenAI 隐式 flag 与 webhook escalate/矛盾裁决）与 `scripts/smoke-cloud-providers.py`（支持 `--dry-run` 无凭据安全跳过）覆盖阿里云、百度云、腾讯云与 OpenAI 兼容后端契约。
 - **双平台自动化 CI 门禁**：仓库内置 `.github/workflows/ci.yml` 与 `.cnb.yml`，在推送/PR 时自动校验 `pyproject.toml`、语法与 Unicode 17.0.0 正则表一致性、`pnpm run layering`、`pnpm run test:ci`（含无 Pillow 场景 + Python 3.12 含 `Pillow`/`pypdf`/`google-re2` 全媒体 0 skipped 验证）、104 样本 `eval` 基线以及 `build:console` 确定性产物一致性。
 
 

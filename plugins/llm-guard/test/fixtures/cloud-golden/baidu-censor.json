@@ -35,7 +35,10 @@
         "conclusion": "疑似",
         "conclusionType": 3,
         "data": [
-          { "msg": "political_sensitive", "probability": 0.68 }
+          {
+            "msg": "political_sensitive",
+            "probability": 0.68
+          }
         ]
       },
       "expected": {
@@ -55,14 +58,72 @@
         "conclusion": "不合规",
         "conclusionType": 2,
         "data": [
-          { "msg": "abuse", "probability": 0.94 }
+          {
+            "msg": "abuse",
+            "probability": 0.94
+          }
         ]
       },
       "expected": {
         "decision": "block",
         "ruleId": "CLOUD-BAIDU-TEXT",
         "minScore": 0.94,
-        "categories": ["abuse"]
+        "categories": [
+          "abuse"
+        ]
+      }
+    },
+    "contradictoryConclusion": {
+      "stage": "input",
+      "text": "Fixture where conclusionType and conclusion disagree.",
+      "responseStatus": 200,
+      "responseBody": {
+        "conclusionType": 1,
+        "conclusion": "不合规",
+        "data": []
+      },
+      "expectedError": {
+        "retryable": true,
+        "messageContains": "Contradictory Baidu AIP conclusion"
+      }
+    },
+    "auditFailure": {
+      "stage": "output",
+      "text": "Fixture for Baidu audit failure status conclusionType=4.",
+      "responseStatus": 200,
+      "responseBody": {
+        "conclusionType": 4,
+        "conclusion": "审核失败",
+        "data": []
+      },
+      "expectedError": {
+        "retryable": true,
+        "messageContains": "audit failure status"
+      }
+    },
+    "suspectOutputBlocks": {
+      "stage": "output",
+      "text": "Fixture where a suspect verdict on output stage hard-blocks.",
+      "responseStatus": 200,
+      "responseBody": {
+        "conclusionType": 3,
+        "conclusion": "疑似",
+        "data": [
+          {
+            "type": 1,
+            "subType": 0,
+            "msg": "politics_feeds",
+            "probability": 0.66
+          }
+        ]
+      },
+      "expected": {
+        "decision": "block",
+        "ruleId": "CLOUD-BAIDU-TEXT-SUSPECT",
+        "minScore": 0.72,
+        "categories": [
+          "politics_feeds"
+        ]
       }
     }
   }

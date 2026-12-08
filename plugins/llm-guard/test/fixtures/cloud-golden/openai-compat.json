@@ -13,8 +13,14 @@
         "results": [
           {
             "flagged": false,
-            "categories": { "harassment": false, "violence": false },
-            "category_scores": { "harassment": 0.002, "violence": 0.004 }
+            "categories": {
+              "harassment": false,
+              "violence": false
+            },
+            "category_scores": {
+              "harassment": 0.002,
+              "violence": 0.004
+            }
           }
         ]
       },
@@ -35,8 +41,14 @@
         "results": [
           {
             "flagged": true,
-            "categories": { "illicit": true, "violence": false },
-            "category_scores": { "illicit": 0.91, "violence": 0.02 }
+            "categories": {
+              "illicit": true,
+              "violence": false
+            },
+            "category_scores": {
+              "illicit": 0.91,
+              "violence": 0.02
+            }
           }
         ]
       },
@@ -44,7 +56,9 @@
         "decision": "block",
         "ruleId": "CLOUD-OPENAI-MOD",
         "minScore": 0.91,
-        "categories": ["illicit"]
+        "categories": [
+          "illicit"
+        ]
       }
     },
     "webhookSanitizeRuleId": {
@@ -57,7 +71,9 @@
         "decision": "redact",
         "flagged": true,
         "score": 0.82,
-        "categories": ["pii.custom"],
+        "categories": [
+          "pii.custom"
+        ],
         "ruleId": "../../unsafe rule\nid",
         "redactedPayload": "Redacted by webhook",
         "reason": "Masked sensitive token"
@@ -66,6 +82,79 @@
         "decision": "redact",
         "ruleId": "CLOUD-WEBHOOK",
         "redactedText": "Redacted by webhook"
+      }
+    },
+    "openaiImplicitFlag": {
+      "provider": "openai-compat",
+      "stage": "input",
+      "text": "Fixture where flagged is false but a category is still true.",
+      "responseStatus": 200,
+      "responseBody": {
+        "id": "modr-fixture-003",
+        "model": "omni-moderation-latest",
+        "results": [
+          {
+            "flagged": false,
+            "categories": {
+              "harassment": true
+            },
+            "category_scores": {
+              "harassment": 0.81
+            }
+          }
+        ]
+      },
+      "expected": {
+        "decision": "block",
+        "ruleId": "CLOUD-OPENAI-MOD",
+        "minScore": 0.81,
+        "categories": [
+          "harassment"
+        ]
+      }
+    },
+    "webhookEscalate": {
+      "provider": "webhook",
+      "endpoint": "https://moderation.example.test/review",
+      "stage": "input",
+      "text": "Fixture where a webhook returns an explicit gray-zone escalate verdict.",
+      "responseStatus": 200,
+      "responseBody": {
+        "decision": "escalate",
+        "flagged": true,
+        "score": 0.5,
+        "categories": [
+          "gray_zone"
+        ],
+        "ruleId": "WEBHOOK-GRAY",
+        "reason": "Gray zone escalation."
+      },
+      "expected": {
+        "decision": "escalate",
+        "ruleId": "WEBHOOK-GRAY",
+        "minScore": 0.5,
+        "categories": [
+          "gray_zone"
+        ]
+      }
+    },
+    "webhookVerdictMismatch": {
+      "provider": "webhook",
+      "endpoint": "https://moderation.example.test/review",
+      "stage": "output",
+      "text": "Fixture where webhook flagged contradicts the block decision.",
+      "responseStatus": 200,
+      "responseBody": {
+        "decision": "block",
+        "flagged": false,
+        "score": 0.9,
+        "categories": [
+          "x"
+        ]
+      },
+      "expectedError": {
+        "retryable": true,
+        "messageContains": "Missing or inconsistent webhook moderation verdict"
       }
     }
   }

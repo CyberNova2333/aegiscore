@@ -41,8 +41,22 @@ stage 分布：input 50 / output 39 / combined 15（扩展前 29 / 23 / 8）。
 | llm-guard 全部 Python suite | **114 项 OK（22 可选能力跳过）** | 与扩展前一致（系统 Python 缺 Pillow/pypdf） |
 | `pnpm run check` / `layering` | 通过（样本变更不影响语法与分层门禁） | — |
 
-## 5. 未完成部分与后续安排
+## 5. 第二阶段：云端 Golden 回放扩充（同日）
 
-1. **云端 Golden 回放仍为每家 3 条基础 case**（阿里云 Golden 仅覆盖 `content-security` 家族；`ai-guardrails` 家族解析已有专项测试覆盖），后续按 D-08 继续扩充。
-2. **真实云端联调待具备授权凭据后单独安排**（阿里云/腾讯云/百度/OpenAI 兼容端），沿用既有 `--live` 脚本与验收记录惯例；本轮无凭据，不宣称云端功能联调通过。
-3. 按既有约定，60 样本时代的 F1 数据仅描述当时数据集；本报告的 104 样本结论同样仅描述当前固定数据集，不代表未知攻击或生产负载的检测上限。
+真实云端联调按约定搁置、统一安排；本阶段仅扩充**离线**回放 fixture（`plugins/llm-guard/test/fixtures/cloud-golden/`）及套件断言，不调用任何真实云服务。
+
+| Provider | 扩充前 → 后 | 新增 case 覆盖的解析语义 |
+| --- | --- | --- |
+| 阿里云 aliyun-green | 3 → 10 | `RiskLevel: low` / `medium` 按本地策略仍阻断（仅 `none` 放行）；`Suggestion: pass` 不能拯救风险等级；`Result` 与 `Results` 冲突集合拒绝；HTTP 200 但业务码非 200 拒绝；**ai-guardrails 家族**（`MultiModalGuard`）`pass` 放行、`watch` + `promptAttack/block` 阻断、未知维度拒绝，并断言 `Service` 按 stage 映射（`query_security_check` / `response_security_check`） |
+| 百度 baidu-censor | 3 → 6 | `conclusionType` 与中文 `conclusion` 矛盾拒绝；`conclusionType=4` 审核失败拒绝；疑似（`conclusionType=3`）在 output 阶段硬阻断并携带 `probability` 类目 |
+| 腾讯 tencent-tms | 3 → 6 | `Review` 建议在 input 阶段 `escalate`、output 阶段硬阻断（分阶段语义）；未知 `Suggestion` 拒绝 |
+| OpenAI 兼容 / Webhook | 3 → 6 | 结果项 `flagged: false` 但 category 为 true 仍阻断（隐式 flag）；webhook 显式 `escalate` 灰区裁决；`flagged` 与 `decision` 矛盾拒绝 |
+
+实施中发现并修正一处 fixture 设计错误：阿里云 guardrails 建议值域为 `pass/watch/mask/block`（实现无 `review`），首版 case 误用 `review` 被解析器正确拒绝——该次拒绝本身验证了非法值域的 Fail-Closed 行为，修正为 `watch` 后通过。回放套件断言阿里云请求体为 form-urlencoded 编码并校验 `Service` 字段。
+
+**本阶段验收：** `cloud_golden_suite.py` 5/5 通过（新增 `test_aliyun_guardrails_golden_fixtures`）；llm-guard 全部 Python suite 115 项 OK（22 可选跳过，与扩充前一致）；rule-fence 19/19；`pnpm run check` 通过。
+
+## 6. 未完成部分与后续安排
+
+1. **真实云端联调按约定搁置、回头统一执行**（阿里云/腾讯云/百度/OpenAI 兼容端，需授权凭据），沿用既有 `--live` 脚本与验收记录惯例；本轮无凭据，不宣称云端功能联调通过。Golden 回放已完成扩充（见第 5 节），后续仅剩真实联调安排。
+2. 按既有约定，60 样本时代的 F1 数据仅描述当时数据集；本报告的 104 样本结论同样仅描述当前固定数据集，不代表未知攻击或生产负载的检测上限。
