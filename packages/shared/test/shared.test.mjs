@@ -152,6 +152,16 @@ test('shared: network-policy SSRF classifier and moderation/fence configs', () =
   const modCfg = validateModerationConfig({ mode: 'guard-plus-canary', policyProfile: 'strict' });
   assert.equal(modCfg.canary.enabled, true);
   assert.equal(modCfg.fallback.onAllFailedInput, 'block');
+  // The proxy multimodal opt-in defaults closed and only a strict boolean opens it.
+  assert.equal(modCfg.upstreamProxy.allowMultimodalInputs, false);
+  const modMm = validateModerationConfig({
+    upstreamProxy: { allowMultimodalInputs: true },
+  });
+  assert.equal(modMm.upstreamProxy.allowMultimodalInputs, true);
+  const modMmFalsy = validateModerationConfig({
+    upstreamProxy: { allowMultimodalInputs: 'yes' },
+  });
+  assert.equal(modMmFalsy.upstreamProxy.allowMultimodalInputs, false);
 
   const fenceCfg = validateFenceConfig({ blockedKeywords: ['forbidden-term'], outputSecretAction: 'redact' });
   assert.deepEqual(fenceCfg.blockedKeywords, ['forbidden-term']);

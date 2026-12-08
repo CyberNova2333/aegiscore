@@ -97,6 +97,7 @@ export const DEFAULT_MODERATION_CONFIG = Object.freeze({
     allowLoopbackHttp: false,
     allowPrivateNetwork: false,
     forwardAuthHeader: false,
+    allowMultimodalInputs: false,
     timeoutMs: 60_000,
     escalateAction: 'block',
   }),
@@ -263,6 +264,9 @@ export function validateModerationConfig(raw = {}, { blockedOrigins = [] } = {})
     allowPrivateNetwork: proxyAllowPrivate,
     // Never reuse gateway credentials as upstream credentials.
     forwardAuthHeader: false,
+    // Controlled inline raster image inputs stay opt-in; the default proxy profile
+    // remains the strict text-only allowlist.
+    allowMultimodalInputs: rawProxy.allowMultimodalInputs === true,
     timeoutMs: clampInt(rawProxy.timeoutMs, 1_000, 300_000, DEFAULT_MODERATION_CONFIG.upstreamProxy.timeoutMs),
     escalateAction,
   });

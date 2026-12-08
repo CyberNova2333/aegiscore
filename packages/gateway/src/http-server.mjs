@@ -10,8 +10,8 @@ import { outboundTlsOptions } from './outbound-tls.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { once } from 'node:events';
 import {
+  normalizeChatCompletionRequest,
   normalizeModelsListResponse,
-  normalizeTextChatRequest,
   normalizeTextChatResponse,
   normalizeTextStreamDelta,
 } from './proxy-contract.mjs';
@@ -698,8 +698,13 @@ export async function createAegisHttpServer({
       }
 
       if (req.method === 'POST' && pathname === '/v1/chat/completions') {
-        const body = normalizeTextChatRequest(await readJsonBody(req));
+        // The proxy profile is resolved before validation: a per-deployment
+        // allowMultimodalInputs opt-in widens the strict text-only allowlist to
+        // bounded inline raster images; the default remains text-only.
         const cfg = getModerationConfig?.();
+        const body = normalizeChatCompletionRequest(await readJsonBody(req), {
+          allowMultimodalInputs: cfg?.upstreamProxy?.allowMultimodalInputs === true,
+        });
         const proxyCfg = cfg?.upstreamProxy;
         if (!proxyCfg?.enabled || !proxyCfg?.baseUrl) {
           return sendJson(res, 503, {

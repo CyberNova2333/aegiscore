@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -1660,4 +1661,159 @@ test('plugin-secrets prevents grace key resurrection on deleteSecret or primary 
     /Failed to spawn Ollama daemon: spawn ENOENT/,
   );
   assert.equal(capturedHostEnv, '127.0.0.1:80');
+});
+
+test('chat completions multimodal opt-in forwards inspected inline images, stays text-only by default, and fails closed without image inspection', async t => {
+  // Raster image inspection requires a Pillow-capable worker interpreter whose
+  // native decoding extensions actually load; the opt-in release case below
+  // reports a diagnostic instead of silently passing on bare interpreters,
+  // while the default-reject and fail-closed cases always run because they
+  // never depend on image decoding.
+  const pythonBin = process.env.AEGIS_PYTHON_PATH?.trim() || 'python3';
+  const probe = spawnSync(pythonBin, ['-c', [
+    'from PIL import Image',
+    'import io',
+    'buf = io.BytesIO()',
+    "Image.new('RGB', (2, 2)).save(buf, format='PNG')",
+    "Image.open(io.BytesIO(buf.getvalue())).load()",
+  ].join('; ')], { stdio: 'ignore' });
+  const hasPillow = probe.status === 0;
+  const stateDirs = [];
+  const daemons = [];
+  const servers = [];
+  const listenLocal = server => new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve('http://127.0.0.1:' + server.address().port));
+  });
+  const closeLocal = server => new Promise(resolve => {
+    server.closeIdleConnections?.();
+    server.close(resolve);
+  });
+  // 1x1 canonical transparent PNG.
+  const pngDataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const multimodalBody = {
+    model: 'mock-vision-1',
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Describe the attached screenshot in one sentence.' },
+        { type: 'image_url', image_url: { url: pngDataUrl, detail: 'low' } },
+      ],
+    }],
+  };
+  // Guard classifier mock: always-safe verdicts, tolerant of array content parts.
+  const guardCalls = [];
+  const guardClassifier = http.createServer(async (req, res) => {
+    try {
+      const parts = [];
+      for await (const part of req) parts.push(part);
+      const body = JSON.parse(Buffer.concat(parts).toString('utf8'));
+      guardCalls.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: JSON.stringify({ safe: true, decision: 'allow', score: 0.02, categories: [] }) } }],
+      }));
+    } catch {
+      res.writeHead(500);
+      res.end();
+    }
+  });
+  // Upstream mock: capture the forwarded request body verbatim.
+  let upstreamLastBody = null;
+  const upstream = http.createServer(async (req, res) => {
+    const parts = [];
+    for await (const part of req) parts.push(part);
+    upstreamLastBody = JSON.parse(Buffer.concat(parts).toString('utf8'));
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'chatcmpl-mm-mock', object: 'chat.completion', created: Math.floor(Date.now() / 1000),
+      model: 'mock-vision-1',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'A tiny transparent pixel.' }, finish_reason: 'stop' }],
+    }));
+  });
+  try {
+    const guardUrl = await listenLocal(guardClassifier);
+    const upstreamUrl = await listenLocal(upstream);
+    servers.push(guardClassifier, upstream);
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer mm-opt-gateway-key',
+    };
+    const startDaemon = ({ allowMultimodalInputs, withGuard }) => {
+      const stateDir = makeTempStateDir('aegis-core-mm-proxy-');
+      stateDirs.push(stateDir);
+      return startAegisDaemon({
+        rootDir: ROOT_DIR, stateDir, requirePrivateState: true,
+        gatewayHost: '127.0.0.1', gatewayPort: 0,
+        gatewayApiKey: 'mm-opt-gateway-key', gatewayAdminApiKey: 'mm-opt-admin-key',
+        enableRuleFence: true, enableLlmGuard: true, consoleConfig: null,
+        inlineModerationConfig: {
+          mode: 'local-only', policyProfile: 'balanced',
+          ...(withGuard ? { localGuard: { kind: 'http', endpoint: guardUrl + '/v1/chat/completions' } } : {}),
+          upstreamProxy: {
+            enabled: true, baseUrl: upstreamUrl + '/v1',
+            allowLoopbackHttp: true, forwardAuthHeader: false,
+            allowMultimodalInputs,
+          },
+        },
+      }).then(daemon => { daemons.push(daemon); return daemon; });
+    };
+
+    // A) Opt-in + capable guard: the image reaches inspection and the upstream
+    //    receives the canonical data URL verbatim. Raster decoding needs a
+    //    Pillow-capable worker; on bare interpreters this release path is
+    //    reported as a diagnostic instead of silently passing.
+    if (hasPillow) {
+      const daemonA = await startDaemon({ allowMultimodalInputs: true, withGuard: true });
+      const mmRes = await fetch(daemonA.gatewayServer.url + '/v1/chat/completions', {
+        method: 'POST', headers: authHeaders, body: JSON.stringify(multimodalBody),
+        signal: AbortSignal.timeout(15000),
+      });
+      assert.equal(mmRes.status, 200);
+      const mmJson = await mmRes.json();
+      assert.equal(mmJson.choices[0].message.content, 'A tiny transparent pixel.');
+      assert.ok(Array.isArray(upstreamLastBody.messages[0].content));
+      const forwardedImage = upstreamLastBody.messages[0].content.find(p => p.type === 'image_url');
+      assert.ok(forwardedImage, 'opt-in proxy must forward image_url parts upstream');
+      assert.equal(forwardedImage.image_url.url, pngDataUrl);
+      assert.equal(forwardedImage.image_url.detail, 'low');
+      // Plain-text requests keep working under the opt-in profile.
+      const textRes = await fetch(daemonA.gatewayServer.url + '/v1/chat/completions', {
+        method: 'POST', headers: authHeaders,
+        body: JSON.stringify({ model: 'mock-vision-1', messages: [{ role: 'user', content: 'Plain text question.' }] }),
+        signal: AbortSignal.timeout(15000),
+      });
+      assert.equal(textRes.status, 200);
+      assert.ok(guardCalls.length >= 1, 'guard classifier must have received the inspected request');
+    } else {
+      t.diagnostic('multimodal opt-in release path requires a Pillow-capable AEGIS_PYTHON_PATH; skipped default-reject and fail-closed cases only');
+    }
+
+    // B) Default profile: image parts stay rejected before any upstream call.
+    const daemonB = await startDaemon({ allowMultimodalInputs: false, withGuard: true });
+    upstreamLastBody = null;
+    const rejectedRes = await fetch(daemonB.gatewayServer.url + '/v1/chat/completions', {
+      method: 'POST', headers: authHeaders, body: JSON.stringify(multimodalBody),
+      signal: AbortSignal.timeout(15000),
+    });
+    assert.equal(rejectedRes.status, 400);
+    assert.match((await rejectedRes.json()).error.message, /text only|Unsupported chat content part/);
+    assert.equal(upstreamLastBody, null, 'default profile must not forward image requests');
+
+    // C) Opt-in without an image-capable guard: the request is inspected and
+    //    fails closed instead of silently skipping the image.
+    const daemonC = await startDaemon({ allowMultimodalInputs: true, withGuard: false });
+    upstreamLastBody = null;
+    const failClosedRes = await fetch(daemonC.gatewayServer.url + '/v1/chat/completions', {
+      method: 'POST', headers: authHeaders, body: JSON.stringify(multimodalBody),
+      signal: AbortSignal.timeout(15000),
+    });
+    assert.equal(failClosedRes.status, 403);
+    assert.equal((await failClosedRes.json()).error.type, 'content_policy_violation');
+    assert.equal(upstreamLastBody, null, 'fail-closed must never forward uninspected media');
+  } finally {
+    for (const daemon of daemons) await daemon.stop();
+    await Promise.all(servers.map(closeLocal));
+    for (const dir of stateDirs) fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

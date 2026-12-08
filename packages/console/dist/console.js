@@ -1526,9 +1526,18 @@
         el(
           "label",
           { className: "ag-check" },
+          el("input", { type: "checkbox", checked: draft.upstreamProxy.allowMultimodalInputs === true, onChange: (e) => {
+            draft.upstreamProxy.allowMultimodalInputs = e.target.checked;
+          } }),
+          "\u5141\u8BB8\u53D7\u63A7\u5185\u8054\u5149\u6805\u56FE\uFF08PNG/JPEG/GIF/WebP\uFF0C\u6700\u591A 4 \u5F20\u3001\u5355\u5F20 \u2264 4 MiB\uFF0C\u7ECF\u5B8C\u6574\u89E3\u7801\u5BA1\u67E5\u540E\u900F\u4F20\u4E0A\u6E38\uFF09"
+        ),
+        el(
+          "label",
+          { className: "ag-check" },
           "\u4E0A\u6E38\u8BA4\u8BC1\u4EC5\u4F7F\u7528\u72EC\u7ACB\u7684 UPSTREAM_API_KEY\uFF1B\u5BA2\u6237\u7AEF\u7F51\u5173\u8BA4\u8BC1\u51ED\u636E\u4E0D\u4F1A\u88AB\u900F\u4F20\u3002"
         )
       ),
+      el("p", { className: "ag-hint" }, "\u5185\u8054\u56FE\u7247\u5F00\u5173\u9ED8\u8BA4\u5173\u95ED\uFF1B\u5F00\u542F\u540E\u56FE\u7247\u4ECD\u987B\u901A\u8FC7\u9B54\u6570\u3001\u5C3A\u5BF8\u4E0E\u89E3\u7801\u5BA1\u67E5\uFF0C\u7F3A\u5C11\u53EF\u7528\u56FE\u50CF\u89E3\u7801\u80FD\u529B\uFF08Pillow\uFF09\u65F6\u6309 Fail-Closed \u62D2\u7EDD\uFF0C\u4E0D\u4F1A\u9759\u9ED8\u8DF3\u8FC7\u3002"),
       el("hr", { className: "ag-divider" }),
       el("h3", { className: "ag-card-title" }, "\u6D41\u5F0F\u6263\u7559\u4E0E\u4E91\u7AEF API \u5206\u5C42"),
       el("p", { className: "ag-hint" }, "\u8349\u7A3F\u5728\u5207\u6362\u9875\u9762\u3001\u4E3B\u9898\u548C\u5237\u65B0\u72B6\u6001\u65F6\u4FDD\u7559\uFF1B\u70B9\u51FB\u4FDD\u5B58\u540E\u624D\u4F1A\u70ED\u751F\u6548\u3002"),
