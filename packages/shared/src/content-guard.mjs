@@ -289,8 +289,11 @@ export function validateContentInspectVerdict(verdict, { stage = 'input', expect
 
 /**
  * Extract normalized multimodal packets and concatenated text from OpenAI-style chat messages or moderation inputs.
+ * `options.chatTools` accepts a proxy-normalized `tools` array; each tool name, description and
+ * parameters schema is folded into the inspected text so tool definitions cannot smuggle
+ * unaudited instructions past the moderation pipeline.
  */
-export function extractOpenAiModalityPackets(inputOrMessages) {
+export function extractOpenAiModalityPackets(inputOrMessages, options = {}) {
   const packets = [];
   const textParts = [];
   const capacityError = () => Object.assign(new RangeError('Extracted modality packets cannot exceed 64 items including combined text.'), { status: 400 });
@@ -298,6 +301,22 @@ export function extractOpenAiModalityPackets(inputOrMessages) {
     if (packets.length >= 64) throw capacityError();
     packets.push(packet);
   };
+
+  const chatTools = Array.isArray(options.chatTools) ? options.chatTools : null;
+  if (chatTools) {
+    for (const def of chatTools) {
+      const fn = def?.function;
+      if (!fn || typeof fn !== 'object') continue;
+      if (typeof fn.name === 'string' && fn.name.length) textParts.push(fn.name);
+      if (typeof fn.description === 'string' && fn.description.length) textParts.push(fn.description);
+      if (fn.parameters !== undefined && fn.parameters !== null) {
+        try {
+          const encoded = JSON.stringify(fn.parameters);
+          if (typeof encoded === 'string' && encoded.length) textParts.push(encoded);
+        } catch {}
+      }
+    }
+  }
 
   const pushDataUri = (modality, rawUrl, fallbackMime) => {
     if (typeof rawUrl !== 'string') throw Object.assign(new TypeError('Media data must be a string.'), { status: 400 });

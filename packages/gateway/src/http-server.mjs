@@ -698,14 +698,25 @@ export async function createAegisHttpServer({
       }
 
       if (req.method === 'POST' && pathname === '/v1/chat/completions') {
-        // The proxy profile is resolved before validation: a per-deployment
-        // allowMultimodalInputs opt-in widens the strict text-only allowlist to
-        // bounded inline raster images; the default remains text-only.
+        // The proxy profile is resolved before validation: per-deployment opt-ins
+        // widen the strict text-only allowlist to bounded inline raster images and
+        // non-streaming tool calls; the default remains text-only.
         const cfg = getModerationConfig?.();
-        const body = normalizeChatCompletionRequest(await readJsonBody(req), {
+        const proxyOptsIn = {
           allowMultimodalInputs: cfg?.upstreamProxy?.allowMultimodalInputs === true,
-        });
+          allowToolCalls: cfg?.upstreamProxy?.allowToolCalls === true,
+        };
+        const body = normalizeChatCompletionRequest(await readJsonBody(req), proxyOptsIn);
         const proxyCfg = cfg?.upstreamProxy;
+        if (body.stream === true && (body.tools !== undefined || body.tool_choice !== undefined)) {
+          return sendJson(res, 400, {
+            error: {
+              message: 'Streaming tool calls are not supported by this proxy profile; retry without stream:true.',
+              type: 'invalid_request_error',
+              code: 'STREAMING_TOOLS_UNSUPPORTED',
+            },
+          });
+        }
         if (!proxyCfg?.enabled || !proxyCfg?.baseUrl) {
           return sendJson(res, 503, {
             error: {
@@ -716,7 +727,7 @@ export async function createAegisHttpServer({
           });
         }
         const { channelId, conversation } = extractConversationFromHeaders(req.headers);
-        const extracted = extractOpenAiModalityPackets(body.messages || []);
+        const extracted = extractOpenAiModalityPackets(body.messages || [], { chatTools: body.tools });
         const upstreamUrl = buildUpstreamUrl(proxyCfg.baseUrl, '/v1/chat/completions');
         const upstreamHeaders = {};
         const storedKey = getUpstreamApiKey();
@@ -758,7 +769,11 @@ export async function createAegisHttpServer({
                   if (up.status < 200 || up.status >= 300) {
                     throw Object.assign(new Error('Upstream model request failed.'), { status: 502 });
                   }
-                  return normalizeTextChatResponse(up.data, { requestId, model: body.model });
+                  return normalizeTextChatResponse(up.data, {
+                    requestId,
+                    model: body.model,
+                    allowToolCalls: proxyOptsIn.allowToolCalls,
+                  });
                 } catch (upErr) {
                   if (upErr instanceof ContentBlockedError) throw upErr;
                   if (!Number.isInteger(upErr?.status)) {

@@ -39,9 +39,11 @@
 
 ## D-05 · 代理入口结构化输出与工具调用受控开放
 
-- **现状：** 独立审查路径已提取并审查 `tool_calls` / `function_call` 与 `input_text` / `output_text` 文本（2026-12-08 完成）；`/v1/chat/completions` 合约仍拒绝工具调用与任意协议扩展字段，上游 JSON 只返回经审查的标准文本及有限结构化元数据。
-- **前置条件：** 定义白名单扩展字段集、工具调用参数的审查语义与拒绝面文档；保持"无法审核的字段会被拒绝"原则。
-- **涉及位置：** `packages/gateway/src/proxy-contract.mjs`、`packages/shared/src/content-guard.mjs`。
+> **状态更新（2026-12-08）：** 完成——`upstreamProxy.allowToolCalls` 受控开关落地（默认关闭、严格布尔、仅非流式），工具定义/历史调用/结果消息与上游 `tool_calls` 输出全部纳入两阶段审查，白名单重建透传；`stream:true + tools` 入口拒绝（`STREAMING_TOOLS_UNSUPPORTED`），legacy `functions`/`function_call` 要求迁移。全链路回归（含工具描述夹带注入与上游参数夹带注入的阻断用例）见[完成报告](./reviews/2026-12-08-tool-proxy.md)。流式工具调用属后续协议演进。
+
+- **现状：** 公共 HTTP 代理入口已受控开放非流式工具调用；独立审查路径的 `tool_calls`/`function_call` 文本提取（2026-12-08 加固轮完成）承担两侧审查语义。
+- **前置条件：** 流式 `tool_calls` 增量需要独立的结构化扣留协议（文本窗口语义不适用），作为后续演进单独设计。
+- **涉及位置：** `packages/gateway/src/proxy-contract.mjs`、`packages/shared/src/content-guard.mjs`、`packages/gateway/src/http-server.mjs`、控制台策略编辑器。
 
 ## D-06 · 水平 Worker Pool 与高并发部署策略
 
@@ -73,7 +75,7 @@
 | --- | --- | --- |
 | 1 | `D-08` | 检测质量的验收基础设施，是 D-03/D-04/D-05 的共同前提；可纯离线渐进（新增 fixture 无需凭据或架构改动），云端联调部分衔接既有 `aliyun_live_smoke.py`，仅差授权凭据，性价比最高。 |
 | 2 | `D-03` | README 明文承认的对外承诺缺口（“独立审查 API 的多模态覆盖仍需进一步验收”）；不含图路径的 SDK 校验已就绪，主要缺公共开关、全链路验收与控制台配置面。（已于 2026-12-08 完成，见条目状态更新） |
-| 3 | `D-05` | 现实采用瓶颈：OpenAI SDK 生态默认携带 `tools`，当前会被拒绝；独立审查路径已提取 `tool_calls` 文本，代理侧主要为合约扩展设计。 |
+| 3 | `D-05` | 现实采用瓶颈：OpenAI SDK 生态默认携带 `tools`，当前会被拒绝；独立审查路径已提取 `tool_calls` 文本，代理侧主要为合约扩展设计。（已于 2026-12-08 完成，见条目状态更新；流式工具调用留作后续演进） |
 | 4 | `D-04` | 有价值但不紧迫：含图 PDF 当前走拒绝路径本身即安全正确行为，需求面窄，沙箱内解码工程量大。 |
 | 5 | `D-02` | 首字节延迟用户可感知，但前置协议重，失败模式（跨阶段上下文丢失）属安全语义，不可仓促。 |
 | 6 | `D-01` | 2026-12-08 轮的 payload 占位剥离与 IPC 上限调整已部分缓解传输压力，紧迫性最低而协议复杂度（会话绑定、重启恢复）最高。 |

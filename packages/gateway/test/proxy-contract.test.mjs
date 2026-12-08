@@ -117,3 +117,96 @@ test('multimodal proxy opt-in allowlists inline raster images and rejects remote
     );
   }
 });
+
+test('tool-call proxy opt-in allowlists non-streaming tools and rejects legacy/streaming-adjacent shapes', () => {
+  const tools = [{
+    type: 'function',
+    function: {
+      name: 'run_shell',
+      description: 'Execute a sandboxed shell command and return stdout.',
+      parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] },
+    },
+  }];
+  const toolReq = {
+    model: 'tool-model',
+    messages: [
+      { role: 'user', content: 'List the files in /tmp.' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'run_shell', arguments: '{"command":"ls /tmp"}' } }] },
+      { role: 'tool', content: 'file-a\nfile-b', tool_call_id: 'call-1' },
+    ],
+    tools,
+    tool_choice: 'auto',
+  };
+
+  // Default profile rejects tools, tool roles and tool_calls history outright.
+  assert.throws(() => normalizeChatCompletionRequest(toolReq), { status: 400 });
+  assert.throws(() => normalizeChatCompletionRequest({ ...toolReq, tools: undefined, tool_choice: undefined }), { status: 400 });
+
+  // Legacy functions/function_call fields are rejected even under the opt-in.
+  assert.throws(() => normalizeChatCompletionRequest({ ...toolReq, functions: tools.map(t => t.function) }, { allowToolCalls: true }), { status: 400 });
+  assert.throws(() => normalizeChatCompletionRequest({ ...toolReq, function_call: 'auto' }, { allowToolCalls: true }), { status: 400 });
+
+  // Opt-in reconstructs tools, history and tool results cleanly.
+  const normalized = normalizeChatCompletionRequest(toolReq, { allowToolCalls: true });
+  assert.equal(normalized.tool_choice, 'auto');
+  assert.deepEqual(normalized.tools, tools);
+  assert.deepEqual(normalized.messages[1].tool_calls, toolReq.messages[1].tool_calls);
+  assert.deepEqual(normalized.messages[2], { role: 'tool', content: 'file-a\nfile-b', tool_call_id: 'call-1' });
+  // Named tool_choice must reference a declared tool.
+  assert.deepEqual(
+    normalizeChatCompletionRequest({ ...toolReq, tool_choice: { type: 'function', function: { name: 'run_shell' } } }, { allowToolCalls: true }).tool_choice,
+    { type: 'function', function: { name: 'run_shell' } },
+  );
+
+  // Structured-tool reject paths: unknown fields, bad names, undeclared tool_choice,
+  // oversized descriptions/arguments, duplicate tool names, and tool ids.
+  const rejects = [
+    { ...toolReq, tool_choice: { type: 'function', function: { name: 'missing_tool' } } },
+    { ...toolReq, tools: [{ ...tools[0], extra: 1 }] },
+    { ...toolReq, tools: [{ type: 'function', function: { ...tools[0].function, name: 'bad name!' } }] },
+    { ...toolReq, tools: [{ type: 'function', function: { ...tools[0].function, description: 'x'.repeat(9 * 1024) } }] },
+    { ...toolReq, tools: [{ type: 'plugin', function: tools[0].function }] },
+    { ...toolReq, tools: [...tools, { type: 'function', function: { name: 'run_shell' } }] },
+    { ...toolReq, messages: [{ role: 'tool', content: 'x' }] },
+    { ...toolReq, messages: [{ role: 'tool', content: 'x', tool_call_id: 'x'.repeat(200) }] },
+    { ...toolReq, messages: [{ role: 'assistant', content: null, tool_calls: [{ type: 'function', function: { name: 'run_shell', arguments: 'not-json-but-' + 'x'.repeat(70 * 1024) } }] }] },
+    { ...toolReq, messages: [{ role: 'assistant', content: null, tool_calls: [{ id: 'c', type: 'function', function: { name: 'run_shell', arguments: '{}' }, extra: 1 }] }] },
+    { ...toolReq, tool_choice: 'always' },
+  ];
+  for (const bad of rejects) {
+    assert.throws(() => normalizeChatCompletionRequest(bad, { allowToolCalls: true }), { status: 400 });
+  }
+});
+
+test('tool-call response opt-in rebuilds assistant tool_calls and keeps text-only responses strict', () => {
+  const toolResponse = {
+    choices: [{
+      index: 0,
+      message: { role: 'assistant', content: null, tool_calls: [{ id: 'call-9', type: 'function', function: { name: 'run_shell', arguments: '{"command":"ls"}' } }] },
+      finish_reason: 'tool_calls',
+    }],
+    usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+  };
+
+  // Default response contract rejects tool_calls payloads and the tool_calls finish reason.
+  assert.throws(() => normalizeTextChatResponse(toolResponse, { requestId: 'r1', model: 'm' }), { status: 502 });
+
+  // Opt-in rebuilds the allowlisted tool_calls shape.
+  const rebuilt = normalizeTextChatResponse(toolResponse, { requestId: 'r1', model: 'm', allowToolCalls: true });
+  assert.equal(rebuilt.choices[0].finish_reason, 'tool_calls');
+  assert.equal(rebuilt.choices[0].message.content, null);
+  assert.deepEqual(rebuilt.choices[0].message.tool_calls, toolResponse.choices[0].message.tool_calls);
+
+  // Unknown fields, bad ids, oversized arguments and non-array payloads stay rejected.
+  const rejects = [
+    { ...toolResponse, choices: [{ ...toolResponse.choices[0], message: { ...toolResponse.choices[0].message, extra: 1 } }] },
+    { ...toolResponse, choices: [{ ...toolResponse.choices[0], message: { role: 'assistant', content: null, tool_calls: [{ id: 'x'.repeat(200), type: 'function', function: { name: 'run_shell', arguments: '{}' } }] } }] },
+    { ...toolResponse, choices: [{ ...toolResponse.choices[0], message: { role: 'assistant', content: null, tool_calls: [{ type: 'function', function: { name: 'run_shell', arguments: 'x'.repeat(70 * 1024) } }] } }] },
+    { ...toolResponse, choices: [{ ...toolResponse.choices[0], message: { role: 'assistant', content: null, tool_calls: [{ type: 'function', function: { name: 'bad name', arguments: '{}' } }] } }] },
+    { ...toolResponse, choices: [{ ...toolResponse.choices[0], message: { role: 'assistant', content: 'text with hidden tool_calls', tool_calls: [{ type: 'plugin', function: { name: 'run_shell', arguments: '{}' } }] } }] },
+    { ...toolResponse, choices: [{ ...toolResponse.choices[0], finish_reason: 'stop', message: { role: 'assistant', content: null } }] },
+  ];
+  for (const bad of rejects) {
+    assert.throws(() => normalizeTextChatResponse(bad, { requestId: 'r1', model: 'm', allowToolCalls: true }), { status: 502 });
+  }
+});

@@ -98,6 +98,7 @@ export const DEFAULT_MODERATION_CONFIG = Object.freeze({
     allowPrivateNetwork: false,
     forwardAuthHeader: false,
     allowMultimodalInputs: false,
+    allowToolCalls: false,
     timeoutMs: 60_000,
     escalateAction: 'block',
   }),
@@ -267,6 +268,9 @@ export function validateModerationConfig(raw = {}, { blockedOrigins = [] } = {})
     // Controlled inline raster image inputs stay opt-in; the default proxy profile
     // remains the strict text-only allowlist.
     allowMultimodalInputs: rawProxy.allowMultimodalInputs === true,
+    // Non-streaming tool calls stay opt-in under the same strict-boolean rule; the
+    // streaming proxy keeps rejecting tools until a reviewed release protocol exists.
+    allowToolCalls: rawProxy.allowToolCalls === true,
     timeoutMs: clampInt(rawProxy.timeoutMs, 1_000, 300_000, DEFAULT_MODERATION_CONFIG.upstreamProxy.timeoutMs),
     escalateAction,
   });
