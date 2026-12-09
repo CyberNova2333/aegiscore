@@ -255,6 +255,9 @@ function extractExplicitText(value) {
     for (const c of value.choices) {
       const msg = c?.message;
       if (msg && typeof msg === 'object') {
+        if (typeof msg.reasoning_content === 'string' && msg.reasoning_content.length) {
+          parts.push(msg.reasoning_content);
+        }
         if (typeof msg.content === 'string' && msg.content.length) {
           parts.push(msg.content);
           parts.push(...extractToolCallStrings(msg));

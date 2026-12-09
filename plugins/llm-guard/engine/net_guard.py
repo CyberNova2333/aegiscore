@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import os
 import re
 import socket
 import ssl
@@ -21,15 +22,45 @@ class SecurityPolicyError(ValueError):
     """Raised when an outbound URL or redirect violates SSRF / TLS security boundaries."""
 
 
-def create_outbound_tls_context() -> ssl.SSLContext:
+HYBRID_TLS_GROUP = "X25519MLKEM768"
+# Scoped interoperability exception approved 2026-12-09: Aliyun Green public and
+# VPC endpoints reject X25519MLKEM768 with TLS handshake_failure while supporting
+# TLS 1.3 + classical X25519. This policy is opt-in, limited to green-cip hosts,
+# and never used by the LLM upstream, OTLP, or other provider paths.
+ALIYUN_GREEN_TLS_POLICY = "aliyun-green-x25519"
+ALIYUN_COMPAT_TLS_GROUP = "X25519"
+ALIYUN_GREEN_HOST_RE = re.compile(r"^green-cip(?:-vpc)?\.[a-z0-9-]+\.aliyuncs\.com$")
+
+
+def _outbound_tls_group(url: str, tls_policy: Optional[str]) -> str:
+    if tls_policy is None:
+        return HYBRID_TLS_GROUP
+    if tls_policy != ALIYUN_GREEN_TLS_POLICY:
+        raise SecurityPolicyError("Unsupported outbound TLS interoperability policy.")
+    mode = os.environ.get("AEGIS_ALIYUN_TLS_MODE", "required")
+    if mode != "x25519":
+        raise SecurityPolicyError(
+            "Aliyun classical X25519 egress requires AEGIS_ALIYUN_TLS_MODE=x25519."
+        )
+    hostname = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if not ALIYUN_GREEN_HOST_RE.fullmatch(hostname):
+        raise SecurityPolicyError(
+            "Classical X25519 egress is restricted to Aliyun green-cip endpoints."
+        )
+    return ALIYUN_COMPAT_TLS_GROUP
+
+
+def create_outbound_tls_context(group: str = HYBRID_TLS_GROUP) -> ssl.SSLContext:
+    if group not in (HYBRID_TLS_GROUP, ALIYUN_COMPAT_TLS_GROUP):
+        raise SecurityPolicyError("Unsupported outbound TLS group.")
     context = ssl.create_default_context()
     context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
     try:
-        context.set_groups("X25519MLKEM768")
+        context.set_groups(group)
     except (AttributeError, NotImplementedError, ValueError, ssl.SSLError) as exc:
         raise SecurityPolicyError(
             "Outbound HTTPS requires Python SSLContext.set_groups and native TLS 1.3/"
-            f"X25519MLKEM768 support (loaded {ssl.OPENSSL_VERSION}). "
+            f"{group} support (loaded {ssl.OPENSSL_VERSION}). "
             "Select a compatible interpreter with AEGIS_PYTHON_PATH or pythonPath."
         ) from exc
     return context
@@ -580,6 +611,7 @@ def _safe_http_request_impl(
     resolve_dns: bool = True,
     dns_resolver: Optional[Callable[..., Any]] = None,
     http_requester: Optional[HttpRequester] = None,
+    tls_policy: Optional[str] = None,
     _deadline_budget: _RequestDeadline,
 ) -> Tuple[int, Dict[str, str], bytes]:
     sanitized_headers = _sanitize_outbound_headers(headers)
@@ -616,7 +648,7 @@ def _safe_http_request_impl(
     timeout = _remaining_timeout(_deadline_budget.deadline)
     deadline = _deadline_budget.deadline
     if target.scheme == "https":
-        ssl_ctx = create_outbound_tls_context()
+        ssl_ctx = create_outbound_tls_context(_outbound_tls_group(url, tls_policy))
         conn: http.client.HTTPConnection = _PinnedHTTPSConnection(target, timeout=timeout, context=ssl_ctx, deadline=deadline, deadline_guard=_deadline_budget)
     else:
         conn = _PinnedHTTPConnection(target, timeout=timeout, deadline=deadline, deadline_guard=_deadline_budget)
@@ -676,6 +708,7 @@ def safe_http_request(
     resolve_dns: bool = True,
     dns_resolver: Optional[Callable[..., Any]] = None,
     http_requester: Optional[HttpRequester] = None,
+    tls_policy: Optional[str] = None,
 ) -> Tuple[int, Dict[str, str], bytes]:
     """Send one request under a single absolute transport deadline."""
     _ensure_encodable(url, "utf-8", "URL")
@@ -691,7 +724,8 @@ def safe_http_request(
             allow_loopback_http=allow_loopback_http,
             allow_private_network=allow_private_network,
             resolve_dns=resolve_dns, dns_resolver=dns_resolver,
-            http_requester=http_requester, _deadline_budget=budget,
+            http_requester=http_requester, tls_policy=tls_policy,
+            _deadline_budget=budget,
         )
         budget.remaining()
         return result

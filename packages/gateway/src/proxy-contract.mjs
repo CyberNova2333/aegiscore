@@ -19,6 +19,7 @@ const requestKeys = new Set(['model', 'messages', 'stream', 'n', 'temperature', 
   'max_completion_tokens', 'frequency_penalty', 'presence_penalty', 'seed']);
 const toolRequestKeys = new Set([...requestKeys, 'tools', 'tool_choice']);
 const messageKeys = new Set(['role', 'content']);
+const responseMessageKeys = new Set(['role', 'content', 'reasoning_content']);
 const assistantToolKeys = new Set(['role', 'content', 'tool_calls']);
 const toolRoleKeys = new Set(['role', 'content', 'tool_call_id']);
 const textPartKeys = new Set(['type', 'text']);
@@ -39,6 +40,7 @@ const MAX_TOOL_ARGUMENTS_BYTES = 64 * 1024;
 const MAX_TOOL_DESCRIPTION_BYTES = 8 * 1024;
 const MAX_TOOL_PARAMETERS_BYTES = 32 * 1024;
 const MAX_TOOLS_TOTAL_BYTES = 128 * 1024;
+const MAX_REASONING_CONTENT_CHARS = 1_000_000;
 const RASTER_DATA_URL_RE = /^data:image\/(png|jpeg|gif|webp);base64,([A-Za-z0-9+/]+={0,2})$/i;
 
 function estimateBase64Bytes(b64) {
@@ -257,7 +259,7 @@ function hasUnsupportedFields(value, allowed) {
 export function normalizeTextChatResponse(raw, { requestId, model, created = Math.floor(Date.now() / 1000), allowToolCalls = false }) {
   if (!object(raw) || !Array.isArray(raw.choices) || raw.choices.length !== 1) invalid('Unsupported upstream response.', 502);
   const c = raw.choices[0];
-  const messageKeySet = allowToolCalls ? new Set([...messageKeys, 'tool_calls']) : messageKeys;
+  const messageKeySet = allowToolCalls ? new Set([...responseMessageKeys, 'tool_calls']) : responseMessageKeys;
   const finishSet = allowToolCalls ? new Set([...finishes, 'tool_calls']) : finishes;
   const hasToolCalls = allowToolCalls && Array.isArray(c.message?.tool_calls);
   if (!object(c) || c.index !== 0 || !object(c.message) || c.message.role !== 'assistant'
@@ -266,7 +268,12 @@ export function normalizeTextChatResponse(raw, { requestId, model, created = Mat
       || !finishSet.has(c.finish_reason)
       || hasUnsupportedFields(c, new Set(['index', 'message', 'finish_reason']))
       || hasUnsupportedFields(c.message, messageKeySet)) invalid('Unsupported upstream response choice.', 502);
+  const reasoningContent = c.message.reasoning_content;
+  if (reasoningContent !== undefined && reasoningContent !== null
+      && (typeof reasoningContent !== 'string' || !reasoningContent.isWellFormed()
+        || reasoningContent.length > MAX_REASONING_CONTENT_CHARS)) invalid('Unsupported upstream reasoning content.', 502);
   const message = { role: 'assistant', content: c.message.content };
+  if (typeof reasoningContent === 'string' && reasoningContent.length) message.reasoning_content = reasoningContent;
   if (hasToolCalls) message.tool_calls = normalizeUpstreamToolCalls(c.message.tool_calls);
   const result = {
     id: 'chatcmpl-' + requestId, object: 'chat.completion', created, model,
@@ -308,12 +315,15 @@ export function normalizeTextStreamDelta(raw) {
   const c = raw.choices[0];
   if (!object(c) || c.index !== 0 || !object(c.delta)
       || hasUnsupportedFields(c, new Set(['index', 'delta', 'finish_reason']))
-      || hasUnsupportedFields(c.delta, new Set(['role', 'content']))
+      || hasUnsupportedFields(c.delta, new Set(['role', 'content', 'reasoning_content']))
       || (c.delta.role !== undefined && c.delta.role !== null && c.delta.role !== 'assistant')
       || (c.delta.content !== undefined && c.delta.content !== null
         && (typeof c.delta.content !== 'string' || !c.delta.content.isWellFormed()))
+      || (c.delta.reasoning_content !== undefined && c.delta.reasoning_content !== null
+        && (typeof c.delta.reasoning_content !== 'string' || !c.delta.reasoning_content.isWellFormed()
+          || c.delta.reasoning_content.length > MAX_REASONING_CONTENT_CHARS))
       || (c.finish_reason !== null && c.finish_reason !== undefined && !finishes.has(c.finish_reason))) invalid('Unsupported upstream stream delta.', 502);
-  return { text: c.delta.content || '', finishReason: c.finish_reason ?? null };
+  return { text: c.delta.content || '', reasoningText: c.delta.reasoning_content || '', finishReason: c.finish_reason ?? null };
 }
 
 export function normalizeModelsListResponse(raw) {

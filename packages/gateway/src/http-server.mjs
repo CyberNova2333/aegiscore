@@ -341,7 +341,7 @@ async function forwardUpstreamSse(urlStr, { body, headers = {}, timeoutMs = 1200
           try { obj = JSON.parse(raw); } catch { fail(); }
           const delta = normalizeTextStreamDelta(obj);
           if (finishReason !== null) fail();
-          if (delta.text) await onDelta(delta.text);
+          await onDelta(delta);
           if (delta.finishReason !== null) finishReason = delta.finishReason;
         }
         for await (const chunk of res) {
@@ -874,7 +874,7 @@ export async function createAegisHttpServer({
             ...(streamEscalated ? { 'X-Aegis-Action': 'escalate-allow' } : {}),
           });
         };
-        const writeSseChunk = async (content, finishReason = null) => {
+        const writeSseChunk = async (content, finishReason = null, reasoning = false) => {
           reqAbort.signal.throwIfAborted();
           if (res.destroyed || res.writableEnded) throw new Error('Client stream is closed.');
           ensureSseHeaders();
@@ -885,7 +885,7 @@ export async function createAegisHttpServer({
             model: lastStreamMeta.model,
             choices: [{
               index: 0,
-              delta: content !== null ? { content } : {},
+              delta: content !== null ? (reasoning ? { reasoning_content: content } : { content }) : {},
               finish_reason: finishReason,
             }],
           };
@@ -907,7 +907,8 @@ export async function createAegisHttpServer({
             streaming: true,
             onChunk: async rel => {
               const txt = typeof rel === 'string' ? rel : (typeof rel?.text === 'string' ? rel.text : '');
-              if (txt) await writeSseChunk(txt, null);
+              const reasoning = Boolean(rel && typeof rel === 'object' && (rel.type === 'reasoning' || rel.reasoning === true));
+              if (txt) await writeSseChunk(txt, null, reasoning);
             },
             executeUpstream: async ({ signal, emit, escalated }) => {
               streamEscalated = Boolean(escalated);
@@ -917,8 +918,9 @@ export async function createAegisHttpServer({
                 timeoutMs: proxyCfg.timeoutMs || 120000,
                 signal,
                 proxyOpts,
-                onDelta: async (deltaText) => {
-                  await emit({ type: 'text', text: deltaText });
+                onDelta: async (delta) => {
+                  if (delta.reasoningText) await emit({ type: 'reasoning', text: delta.reasoningText });
+                  if (delta.text) await emit({ type: 'text', text: delta.text });
                 },
               });
               finishReason = completed.finishReason;

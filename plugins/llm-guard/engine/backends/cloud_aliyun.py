@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import secrets
 import time
 import urllib.parse
@@ -247,6 +248,25 @@ def _sign_acs3(
     }
 
 
+def _aliyun_tls_policy() -> Optional[str]:
+    """Opt-in, host-scoped TLS 1.3/X25519 compatibility for Aliyun Green only.
+
+    Public and VPC green-cip endpoints reject X25519MLKEM768 as of 2026-12-09.
+    Default remains the mandated hybrid group; the classical exception is
+    enforced by net_guard against green-cip hostnames and this env flag.
+    """
+    mode = os.environ.get("AEGIS_ALIYUN_TLS_MODE", "required")
+    if mode == "required":
+        return None
+    if mode == "x25519":
+        return "aliyun-green-x25519"
+    raise UpstreamError(
+        "AEGIS_ALIYUN_TLS_MODE must be required or x25519.",
+        status_code=500,
+        retryable=False,
+    )
+
+
 def _call_aliyun_action(
     endpoint_url: str,
     *,
@@ -280,7 +300,8 @@ def _call_aliyun_action(
         access_key_secret=ak_secret,
     )
     status, _h, raw = safe_http_request(
-        endpoint_url, method="POST", headers=headers, body=body_bytes, timeout_sec=timeout_sec, allow_loopback_http=False, http_requester=http_requester
+        endpoint_url, method="POST", headers=headers, body=body_bytes, timeout_sec=timeout_sec,
+        allow_loopback_http=False, http_requester=http_requester, tls_policy=_aliyun_tls_policy()
     )
     if status < 200 or status >= 300:
         raise UpstreamError(f"Aliyun Green HTTP {status}", status_code=status, retryable=(status == 429 or status >= 500))

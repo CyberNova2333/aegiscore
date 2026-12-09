@@ -38,14 +38,26 @@ test('proxy reconstructs output and rejects unhandled response shapes', () => {
 });
 
 test('stream event contract preserves terminal reason, allows null delta.role, and rejects unsupported content', () => {
-  assert.deepEqual(normalizeTextStreamDelta({ choices: [{ index: 0, delta: { content: 'ordinary' }, finish_reason: null }] }), { text: 'ordinary', finishReason: null });
-  assert.deepEqual(normalizeTextStreamDelta({ choices: [{ index: 0, delta: { role: null, content: 'chunk' }, finish_reason: null }] }), { text: 'chunk', finishReason: null });
-  assert.deepEqual(normalizeTextStreamDelta({ choices: [{ index: 0, delta: { role: 'assistant', content: null }, finish_reason: null }] }), { text: '', finishReason: null });
-  assert.deepEqual(normalizeTextStreamDelta({ choices: [{ index: 0, delta: {}, finish_reason: 'length' }] }), { text: '', finishReason: 'length' });
+  assert.deepEqual(normalizeTextStreamDelta({ choices: [{ index: 0, delta: { content: 'ordinary' }, finish_reason: null }] }), { text: 'ordinary', reasoningText: '', finishReason: null });
+  assert.deepEqual(normalizeTextStreamDelta({ choices: [{ index: 0, delta: { role: null, content: 'chunk' }, finish_reason: null }] }), { text: 'chunk', reasoningText: '', finishReason: null });
+  assert.deepEqual(normalizeTextStreamDelta({ choices: [{ index: 0, delta: { role: 'assistant', content: null }, finish_reason: null }] }), { text: '', reasoningText: '', finishReason: null });
+  assert.deepEqual(normalizeTextStreamDelta({ choices: [{ index: 0, delta: {}, finish_reason: 'length' }] }), { text: '', reasoningText: '', finishReason: 'length' });
+  assert.deepEqual(normalizeTextStreamDelta({ choices: [{ index: 0, delta: { reasoning_content: 'thinking' }, finish_reason: null }] }), { text: '', reasoningText: 'thinking', finishReason: null });
   assert.throws(() => normalizeTextStreamDelta({ choices: [] }), { status: 502 });
   assert.throws(() => normalizeTextStreamDelta({ choices: [{ index: 0, delta: { role: 'tool', content: 'x' } }] }), { status: 502 });
   assert.throws(() => normalizeTextStreamDelta({ choices: [{ index: 0, delta: { content: { type: 'unsupported' } } }] }), { status: 502 });
+  assert.throws(() => normalizeTextStreamDelta({ choices: [{ index: 0, delta: { reasoning_content: 42 } }] }), { status: 502 });
   assert.throws(() => normalizeTextStreamDelta({ choices: [{ index: 0, delta: { extra: 'other' } }] }), { status: 502 });
+});
+
+test('reasoning content is forwarded on responses but rejected on client requests', () => {
+  const ctx = { requestId: 'reasoning-response', model: 'deepseek-flash', created: 1 };
+  const result = normalizeTextChatResponse({
+    choices: [{ index: 0, message: { role: 'assistant', content: 'OK', reasoning_content: 'let me think' }, finish_reason: 'stop' }],
+  }, ctx);
+  assert.equal(result.choices[0].message.reasoning_content, 'let me think');
+  assert.equal(result.choices[0].message.content, 'OK');
+  assert.throws(() => normalizeTextChatRequest({ ...req, messages: [{ role: 'user', content: 'hello', reasoning_content: 'uninspected' }] }), { status: 400 });
 });
 
 test('models list contract reconstructs response from allowlisted fields only', () => {

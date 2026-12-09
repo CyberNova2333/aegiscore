@@ -14,6 +14,8 @@ Out-of-process multimodal Generative LLM content safety plugin (`executionBounda
 
 Cloud moderation and HTTPS model endpoints require TLS 1.3 with `X25519MLKEM768`. Select an interpreter whose `ssl.SSLContext.set_groups` can enable the group in the loaded OpenSSL library. Test the same executable that will launch the worker.
 
+**Scoped Aliyun exception (2026-12-09).** Aliyun Green public/VPC `green-cip(-vpc).<region>.aliyuncs.com` endpoints reject `X25519MLKEM768` with a TLS handshake failure while accepting TLS 1.3 + classical `X25519`. Setting `AEGIS_ALIYUN_TLS_MODE=x25519` enables the classical group **only** for those Aliyun review hosts; host matching and the explicit switch are enforced in `engine/net_guard.py`, and all other outbound HTTPS (model upstream, OTLP, alerts, local guard) stays on the hybrid group. Default remains `required`. See [`docs/reviews/2026-12-09-aliyun-tls-exception.md`](../../docs/reviews/2026-12-09-aliyun-tls-exception.md) for evidence and residual risk. OSS image upload is not covered by this exception.
+
 ```sh
 export AEGIS_PYTHON_PATH=/absolute/path/to/your/python
 "$AEGIS_PYTHON_PATH" -c 'import ssl; c = ssl.create_default_context(); c.set_groups("X25519MLKEM768"); print(ssl.OPENSSL_VERSION)'

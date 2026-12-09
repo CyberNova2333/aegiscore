@@ -70,6 +70,7 @@ export class StreamInspectSession {
   #aborted = false;
   #abortResult = null;
   #finalized = false;
+  #reasoningActive = false;
   #events = new OrderedStreamEvents();
 
   constructor({
@@ -202,7 +203,7 @@ export class StreamInspectSession {
     this.#pendingText = '';
     this.#overlapTail = '';
     this.#uninspectedChars = 0;
-    return this.#events.release(pending, wasRedacted);
+    return this.#tagReasoningChunks(this.#events.release(pending, wasRedacted));
   }
 
   #latchBlock(result) {
@@ -225,16 +226,36 @@ export class StreamInspectSession {
     }));
   }
 
+  #tagReasoningChunks(chunks) {
+    if (!this.#reasoningActive || !Array.isArray(chunks)) return chunks;
+    return chunks.map(chunk => (
+      chunk && typeof chunk === 'object' && chunk.type === 'text' && typeof chunk.text === 'string'
+        ? { ...chunk, reasoning: true }
+        : chunk
+    ));
+  }
+
+  async #flushReasoning(inspectFn) {
+    if (!this.#reasoningActive) {
+      return { blocked: false, heldBack: false, releaseChunks: [], verdict: null };
+    }
+    const result = await this.#inspectTextBuffer('stream_chunk', inspectFn, { forceRelease: true });
+    if (result.blocked) return result;
+    this.#reasoningActive = false;
+    this.#overlapTail = '';
+    return result;
+  }
+
   #releasePrefix(cut, verdict) {
     const released = this.#pendingText.slice(0, cut);
     const wasRedacted = this.#consumeRedactedPrefix(cut);
     this.#pendingText = this.#pendingText.slice(cut);
     this.#overlapTail = safeOverlapSlice(this.#overlapTail + released, this.#overlapChars);
-    const releaseChunks = this.#events.release(released, wasRedacted);
+    const releaseChunks = this.#tagReasoningChunks(this.#events.release(released, wasRedacted));
     return { blocked: false, heldBack: releaseChunks.length === 0 && (this.#pendingText.length > 0 || this.#events.size > 0), releaseChunks, verdict };
   }
 
-  async #inspectTextBuffer(stage, inspectFn) {
+  async #inspectTextBuffer(stage, inspectFn, { forceRelease = false } = {}) {
     this.#uninspectedChars = 0;
     let inspectable = this.#pendingText;
     let deferredTail = '';
@@ -304,6 +325,7 @@ export class StreamInspectSession {
       if (Buffer.byteLength(nextPending, 'utf8') + this.#events.bytes > this.#maxPendingBytes) return this.#bufferLimitResult();
     }
     if (stage === 'stream_end') return this.#releasePrefix(this.#pendingText.length, verdict);
+    if (forceRelease) return this.#releasePrefix(this.#pendingText.length, verdict);
     // LA-1: characters inside the upstream withheld tail were already covered
     // by previous inspection rounds (each round inspects overlap + pending +
     // the tail snapshot), so the effective holdback shrinks by exactly the
@@ -375,6 +397,26 @@ export class StreamInspectSession {
       return { blocked: false, heldBack: releaseChunks.length === 0, releaseChunks, verdict: chunkVerdict };
     }
 
+    const reasoning = Boolean(
+      text.length > 0
+      && rawChunk && typeof rawChunk === 'object'
+      && rawChunk.reasoning === true
+    );
+    if (reasoning) this.#reasoningActive = true;
+    let flushedChunks = [];
+    if (!reasoning && text.length > 0 && this.#reasoningActive) {
+      const flushed = await this.#flushReasoning(inspectFn);
+      if (flushed.blocked) return flushed;
+      flushedChunks = Array.isArray(flushed.releaseChunks) ? flushed.releaseChunks : [];
+    }
+    const result = await this.#pushTextChunk(text, rawChunk, inspectFn, { deferTextInspection });
+    if (flushedChunks.length) {
+      result.releaseChunks = [...flushedChunks, ...(Array.isArray(result.releaseChunks) ? result.releaseChunks : [])];
+    }
+    return result;
+  }
+
+  async #pushTextChunk(text, rawChunk, inspectFn, { deferTextInspection = false } = {}) {
     const incomingRedacted = Boolean(rawChunk && typeof rawChunk === 'object' && rawChunk.redacted === true);
     if (!text.length) {
       if (incomingRedacted) this.#pendingRedactedFlag = true;

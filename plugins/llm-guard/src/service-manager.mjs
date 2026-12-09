@@ -79,6 +79,9 @@ function sanitizedEngineEnv() {
     const rawImages = process.env.AEGIS_SANDBOX_PDF_IMAGES.trim().toLowerCase();
     env.AEGIS_SANDBOX_PDF_IMAGES = ['1', 'true', 'yes', 'on'].includes(rawImages) ? '1' : '0';
   }
+  if (typeof process.env.AEGIS_ALIYUN_TLS_MODE === 'string' && process.env.AEGIS_ALIYUN_TLS_MODE.trim()) {
+    env.AEGIS_ALIYUN_TLS_MODE = process.env.AEGIS_ALIYUN_TLS_MODE.trim();
+  }
   return env;
 }
 
