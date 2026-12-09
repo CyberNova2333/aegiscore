@@ -40,6 +40,7 @@
 - 阿里云主机名校验收紧为公网 `green-cip.<region>.aliyuncs.com`；拒绝 `green-cip-vpc.*`（私网 SSRF 仍关闭）与 `green-cip.oss-*` bucket 虚拟主机形态；`http_requester` 与例外策略互斥；Worker 环境开关启动期校验。
 - 移除未使用的文本 reasoning 通道；事件通道补重叠尾；redact 保留事件类型。
 - 补 rule-fence content 数组审核、非流式长推理分段审核、两仓生产形状集成测试。
+- 对齐 reasoning 事件审核 payload 与 modality packet 重叠文本，修复 gllm 产品流式 `MODERATION-CLOUD-REVIEW-MISSING`；真实云 3283/5034 字长推理在强制审核下返回 200。
 
 ## 长输入边界（部署验证）
 
@@ -52,7 +53,7 @@
 - Node 工作区：154 项通过，0 失败（含推理契约、事件重叠与生产形状集成测试）。
 - Python：llm-guard 128 项、rule-fence 19 项通过。
 - `check`、`layering`、RPM 校验通过；RPM `sha256:f990856d8c793b53f489aae3b1aa8a7e512d40ed49aca8fd5f7790bfeee2deab`。
-- 部署测试机真实链路：两实例 `deepseek-flash` 非流式/流式 200，aegiscore `engine=cloud-aliyun`。
+- 部署测试机真实链路：两实例 `deepseek-flash` 非流式/流式 200，aegiscore `engine=cloud-aliyun`；aegiscore 单次 16664 字推理分段审核后完整返回（正文因模型 token 预算为空，属于上游 `length` 行为）。
 
 ## 代码位置
 
