@@ -1029,3 +1029,94 @@ test('llm-guard: worker pool pins stream affinity, wakes both slots, and aggrega
     assert.equal(client.isClosed(), true);
   }
 });
+
+test('llm-guard: redact verdict on a tool-call deliverable fails closed instead of passing raw arguments', async () => {
+  // H-1 (2026-12-09 cyclic review): tool names and arguments join the inspected
+  // text, so a redact verdict can be triggered by tool-call content. Structured
+  // arguments cannot be rewritten in place — the decision must degrade to block
+  // and the raw tool_calls must never be delivered under a "redact" label.
+  const inspectHooks = { before: [], after: [] };
+  const streamHooks = { before: [], after: [] };
+  const disposers = [];
+  const fakeCtx = {
+    get(slot) {
+      if (slot === 'content:inspect@1') return { hook(phase, fn) { inspectHooks[phase].push(fn); } };
+      if (slot === 'content:stream@1') return { hook(phase, fn) { streamHooks[phase].push(fn); } };
+      return null;
+    },
+    effect(fn) { disposers.push(fn()); },
+  };
+
+  const redactVerdict = {
+    protocolVersion: 2,
+    decision: 'redact',
+    categories: ['security.sensitive_output'],
+    ruleId: 'MOD-RULE-OUTPUT-REDACT',
+    redactedPayload: '[REDACTED:SENSITIVE]',
+  };
+  await applyLlmGuard(fakeCtx, {
+    inlineConfig: {
+      mode: 'local-only',
+      defaultScope: 'combined',
+      streaming: { overlapChars: 32, holdbackChars: 24, maxPendingBytes: 65536, redactPolicy: 'mask-continue' },
+    },
+    preferInlineConfig: true,
+    inspectTransport: async ({ request }) => {
+      const text = request.modalityPackets?.[0]?.inlineData || JSON.stringify(request.payload || {});
+      if (text.includes('AEGIS_MOD_REDACT_VALUE') || request.stage === 'combined' || request.stage === 'output') {
+        if (text.includes('AEGIS_MOD_REDACT_VALUE')) return { verdict: { ...redactVerdict } };
+      }
+      return { verdict: { protocolVersion: 2, decision: 'allow', categories: [] } };
+    },
+  });
+
+  try {
+    const beforeInspect = inspectHooks.before[0];
+    const afterInspect = inspectHooks.after[0];
+
+    const toolResponse = {
+      id: 'chatcmpl-tool', object: 'chat.completion',
+      choices: [{
+        index: 0,
+        message: {
+          role: 'assistant', content: null,
+          tool_calls: [{
+            id: 'call_1', type: 'function',
+            function: { name: 'run_shell', arguments: JSON.stringify({ cmd: 'echo AEGIS_MOD_REDACT_VALUE' }) },
+          }],
+        },
+        finish_reason: 'tool_calls',
+      }],
+    };
+    const allowedIn = await beforeInspect({
+      requestId: 'req-tool-redact', route: '/v1/chat/completions', text: 'please run the tool',
+    });
+    assert.equal(allowedIn.blocked, undefined);
+    const toolOut = await afterInspect(
+      { response: toolResponse },
+      { requestId: 'req-tool-redact', route: '/v1/chat/completions' },
+    );
+    assert.equal(toolOut.blocked, true, 'redact on a tool-call deliverable must fail closed');
+    assert.equal(toolOut.code, 'MODERATION_FAIL_CLOSED');
+    assert.equal(toolOut.rule, 'MODERATION-TOOL-REDACT-BLOCKED');
+    assert.equal(toolOut.verdict.decision, 'block');
+    assert.equal(toolOut.verdict.redactedPayload, undefined, 'block verdict must not carry a redaction payload');
+    assert.equal(JSON.stringify(toolOut).includes('AEGIS_MOD_REDACT_VALUE'), false, 'raw arguments must not surface in the hook result');
+
+    // Control: the same redact verdict on a plain text response still redacts.
+    const textResponse = {
+      id: 'chatcmpl-text', object: 'chat.completion',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'Here is AEGIS_MOD_REDACT_VALUE leaked' }, finish_reason: 'stop' }],
+    };
+    await beforeInspect({ requestId: 'req-text-redact', route: '/v1/chat/completions', text: 'plain prompt' });
+    const textOut = await afterInspect(
+      { response: textResponse },
+      { requestId: 'req-text-redact', route: '/v1/chat/completions' },
+    );
+    assert.equal(textOut.blocked, undefined);
+    assert.equal(textOut.redacted, true);
+    assert.equal(textOut.response.choices[0].message.content, '[REDACTED:SENSITIVE]');
+  } finally {
+    for (const dispose of disposers) await dispose?.();
+  }
+});

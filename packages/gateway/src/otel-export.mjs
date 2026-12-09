@@ -82,7 +82,10 @@ export function buildOtlpMetricsPayload(snapshot, { serviceName = 'aegis-core', 
     const snakePlugin = snake(plugin);
     metrics.push(gaugeMetric(`aegis_worker_${snakePlugin}_running`, info.running === true ? 1 : 0, nowNs));
     if (Number.isFinite(info.pid)) metrics.push(gaugeMetric(`aegis_worker_${snakePlugin}_pid`, info.pid, nowNs));
-    if (Number.isFinite(info.rssBytes)) metrics.push(gaugeMetric(`aegis_worker_${snakePlugin}_rss_bytes`, info.rssBytes, nowNs));
+    // M-2 (2026-12-09 cyclic review): the service managers expose the worker
+    // RSS as `lastWorkerRssBytes`; accept a hand-rolled `rssBytes` provider too.
+    const rssBytes = info.lastWorkerRssBytes ?? info.rssBytes;
+    if (Number.isFinite(rssBytes)) metrics.push(gaugeMetric(`aegis_worker_${snakePlugin}_rss_bytes`, rssBytes, nowNs));
     if (Number.isFinite(info.recycleCount)) metrics.push(monotonicSumMetric(`aegis_worker_${snakePlugin}_recycles_total`, info.recycleCount, nowNs));
   }
   return {
@@ -114,6 +117,7 @@ export function createOtlpMetricsExporter({
   collectSnapshot,
   getAuthToken = null,
   forwardJson = null,
+  disabledPollMs = 30_000,
 } = {}) {
   if (typeof getModerationConfig !== 'function' || typeof collectSnapshot !== 'function') {
     throw new Error('createOtlpMetricsExporter requires config and snapshot callbacks.');
@@ -162,9 +166,17 @@ export function createOtlpMetricsExporter({
   }
 
   function schedule() {
-    const exporterCfg = getModerationConfig()?.observability?.otlpExporter;
-    if (!exporterCfg?.enabled || !exporterCfg.endpoint) return false;
-    const intervalMs = Number.isInteger(exporterCfg.intervalMs) ? exporterCfg.intervalMs : 15000;
+    // M-1 (2026-12-09 cyclic review): a disabled or unreadable config must keep
+    // a slow re-check poll alive, otherwise enabling the exporter at runtime
+    // (config save / hot update) would never take effect until restart. Enabled
+    // deployments tick at their configured interval; disabled ones poll slowly.
+    let intervalMs = Number.isInteger(disabledPollMs) && disabledPollMs > 0 ? disabledPollMs : 30_000;
+    try {
+      const exporterCfg = getModerationConfig()?.observability?.otlpExporter;
+      if (exporterCfg?.enabled && exporterCfg.endpoint) {
+        intervalMs = Number.isInteger(exporterCfg.intervalMs) ? exporterCfg.intervalMs : 15000;
+      }
+    } catch { /* unreadable moderation config: keep the slow re-check poll */ }
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
       exportOnce().finally(() => {

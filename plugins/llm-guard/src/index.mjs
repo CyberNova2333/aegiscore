@@ -131,6 +131,33 @@ function summarizeText(value, limit = MAX_CORRELATION_DIGEST_CHARS) {
   }
 }
 
+// H-1 (2026-12-09 cyclic review): a redact verdict names the offending text, but
+// tool-call arguments are structured JSON whose rewrite semantics cannot be
+// defined safely. When the deliverable response carries tool_calls/function_call
+// payloads, redaction must degrade to a Fail-Closed block — never deliver the
+// original arguments under a "redact" label.
+function responseCarriesToolCallPayload(value, depth = 0, seen = new Set()) {
+  if (depth > 8 || value === null || typeof value !== 'object') return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    if (value.length > 64) return false;
+    for (const item of value) {
+      if (responseCarriesToolCallPayload(item, depth + 1, seen)) return true;
+    }
+    return false;
+  }
+  let visited = 0;
+  for (const [key, child] of Object.entries(value)) {
+    visited += 1;
+    if (visited > 128) return false;
+    if (key === 'tool_calls' && Array.isArray(child) && child.length > 0) return true;
+    if (key === 'function_call' && child && typeof child === 'object' && !Array.isArray(child)) return true;
+    if (responseCarriesToolCallPayload(child, depth + 1, seen)) return true;
+  }
+  return false;
+}
+
 function collectInputPackets(input) {
   if (Array.isArray(input?.modalityPackets) && input.modalityPackets.length > 0) {
     return input.modalityPackets;
@@ -541,6 +568,28 @@ export async function apply(ctx, cfg = {}) {
         };
       }
       if (verdict.decision === 'redact') {
+        if (responseCarriesToolCallPayload(rawResponse)) {
+          // Structured tool-call payloads cannot be safely rewritten in place;
+          // delivering the original arguments under a redact label would be
+          // fail-open. Degrade the decision to a Fail-Closed block. The raw
+          // deliverable must NOT be carried on the blocked result: only the
+          // scalar context fields survive, so the offending arguments cannot
+          // resurface anywhere downstream.
+          const { redactedPayload, redactions, ...blockVerdict } = verdict;
+          return {
+            ...(output && typeof output === 'object' ? {
+              escalated: Boolean(output.escalated),
+              inputVerdict: output.inputVerdict || null,
+              inputTelemetry: output.inputTelemetry || null,
+            } : {}),
+            blocked: true,
+            code: 'MODERATION_FAIL_CLOSED',
+            rule: 'MODERATION-TOOL-REDACT-BLOCKED',
+            reason: 'Redaction cannot be applied to tool-call payloads; failing closed.',
+            verdict: { ...blockVerdict, decision: 'block', ruleId: verdict.ruleId || 'MODERATION-TOOL-REDACT-BLOCKED' },
+            telemetry,
+          };
+        }
         const redactedResponse = applyOutputRedaction(rawResponse, verdict, { stage });
         return {
           ...(output && typeof output === 'object' ? output : {}),

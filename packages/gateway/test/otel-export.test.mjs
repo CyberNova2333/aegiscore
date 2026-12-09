@@ -49,8 +49,10 @@ test('buildOtlpMetricsPayload exports gauges and monotonic sums without fabricat
       totalRequests: 5, blocked: 1, redacted: 1, allowed: 3,
     },
     workers: {
-      'rule-fence': { running: true, pid: 4242, rssBytes: 1024, recycleCount: 1 },
-      'llm-guard': { running: false },
+      // Real service-manager metrics expose `lastWorkerRssBytes` (M-2 regression).
+      'rule-fence': { running: true, pid: 4242, lastWorkerRssBytes: 1024, recycleCount: 1 },
+      'llm-guard': { running: false, lastWorkerRssBytes: 0 },
+      'legacy-sdk': { running: true, rssBytes: 2048 },
     },
   }, { nowMs: 1700000000000 });
   const metrics = payload.resourceMetrics[0].scopeMetrics[0].metrics;
@@ -62,6 +64,9 @@ test('buildOtlpMetricsPayload exports gauges and monotonic sums without fabricat
   assert.equal(byName.get('aegis_worker_rule_fence_running').gauge.dataPoints[0].asDouble, 1);
   assert.equal(byName.get('aegis_worker_llm_guard_running').gauge.dataPoints[0].asDouble, 0);
   assert.equal(byName.get('aegis_worker_rule_fence_recycles_total').sum.dataPoints[0].asDouble, 1);
+  assert.equal(byName.get('aegis_worker_rule_fence_rss_bytes').gauge.dataPoints[0].asDouble, 1024);
+  assert.equal(byName.get('aegis_worker_llm_guard_rss_bytes').gauge.dataPoints[0].asDouble, 0);
+  assert.equal(byName.get('aegis_worker_legacy_sdk_rss_bytes').gauge.dataPoints[0].asDouble, 2048);
   // Non-finite or absent values are skipped instead of emitting empty points.
   assert.equal(byName.has('aegis_gateway_escalated_total'), false);
   assert.equal(metrics.every(m => m.histogram === undefined), true);
@@ -111,6 +116,46 @@ test('createOtlpMetricsExporter forwards OTLP JSON via the injected pinned trans
   });
   await disabled.exportOnce();
   assert.equal(calls.length, 1);
+});
+
+test('createOtlpMetricsExporter picks up a runtime-enabled config through the disabled re-check poll', async () => {
+  // M-1 regression: enabling otlpExporter after server start (hot config save)
+  // must take effect without a process restart. The disabled path keeps a slow
+  // re-check poll; a short injected poll interval makes the tick observable.
+  const calls = [];
+  const mutableCfg = { observability: { otlpExporter: { enabled: false, endpoint: null } } };
+  const exporter = createOtlpMetricsExporter({
+    getModerationConfig: () => mutableCfg,
+    collectSnapshot: () => ({ uptimeSec: 1, telemetry: { totalRequests: 0 }, workers: {} }),
+    forwardJson: async () => { calls.push(Date.now()); },
+    disabledPollMs: 15,
+  });
+  assert.equal(exporter.start(), true);
+  try {
+    // Still disabled: the poll ticks but exports nothing.
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(calls.length, 0);
+    // Hot-enable: the next re-check tick must export.
+    mutableCfg.observability.otlpExporter = {
+      enabled: true, endpoint: 'http://127.0.0.1:4318', intervalMs: 600000, allowLoopbackHttp: true,
+    };
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.equal(calls.length >= 1, true, 'runtime-enabled exporter must export without restart');
+  } finally {
+    exporter.stop();
+  }
+  // Toggling off then on again must also recover via the same poll: a stopped
+  // exporter restarts into the disabled re-check path and picks the enable back
+  // up without any process restart.
+  mutableCfg.observability.otlpExporter.enabled = false;
+  assert.equal(exporter.start(), true);
+  const before = calls.length;
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(calls.length, before, 'disabled exporter must stop exporting');
+  mutableCfg.observability.otlpExporter.enabled = true;
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.equal(calls.length > before, true, 're-enabled exporter must resume exporting');
+  exporter.stop();
 });
 
 test('observability config normalizes strict booleans and rejects plaintext http collectors off loopback', () => {
@@ -197,6 +242,10 @@ test('daemon OTLP exporter ships real snapshots to a loopback collector and trac
     const names = new Set(metrics.map(m => m.name));
     assert.ok(names.has('aegis_gateway_uptime_seconds'));
     assert.ok(names.has('aegis_gateway_inflight_requests'));
+    // M-2 regression: real service-manager worker metrics (lastWorkerRssBytes)
+    // must surface as worker RSS gauges, not only in the synthetic unit test.
+    assert.ok(names.has('aegis_worker_rule_fence_rss_bytes'), 'rule-fence worker RSS must be exported');
+    assert.ok(names.has('aegis_worker_llm_guard_rss_bytes'), 'llm-guard worker RSS must be exported');
     assert.equal(collectorHeaders[0]['content-type'], 'application/json');
 
     // Trace context: well-formed traceparent echoes, forwards upstream, and a
