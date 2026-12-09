@@ -260,7 +260,7 @@ export function createModerationEngineClient(options = {}) {
     return slots[0];
   }
 
-  return Object.freeze({
+  const pool = {
     async ensureRunning({ signal } = {}) { return slots[0].ensureRunning({ signal }); },
     async inspect(inspectRequest, config, { signal } = {}) {
       // M-3 (2026-12-09 cyclic review): affinity exists to keep per-instance
@@ -281,7 +281,7 @@ export function createModerationEngineClient(options = {}) {
     // (SC-1 digest pins) observe the slot that actually serves the stream,
     // not the pool's primary slot.
     getMetricsForAffinity(affinityKey) {
-      if (typeof affinityKey !== 'string' || !affinityKey) return getMetrics();
+      if (typeof affinityKey !== 'string' || !affinityKey) return pool.getMetrics();
       return slots[fnv1a32(affinityKey) % slots.length].getMetrics();
     },
     async getHealth({ signal } = {}) { return slots[0].getHealth({ signal }); },
@@ -322,7 +322,8 @@ export function createModerationEngineClient(options = {}) {
     async close() { await Promise.all(slots.map(slot => slot.close())); },
     isClosed: () => slots.every(slot => slot.isClosed()),
     getBaseUrl: () => slots[0].getBaseUrl?.() ?? null,
-  });
+  };
+  return Object.freeze(pool);
 }
 
 const WORKER_SPAWN_PRESSURE = 2;

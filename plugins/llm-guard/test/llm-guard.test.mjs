@@ -1217,6 +1217,10 @@ test('llm-guard: worker pool keeps single-shot rounds on one slot and exposes pe
     assert.equal(idle.poolSize, 2);
     assert.equal(idle.instances.filter(x => x.running).length, 1,
       'sequential single-shot rounds must not wake the dormant slot');
+    // Key-less fallback must return the aggregate pool metrics without throwing.
+    const aggregate = client.getMetricsForAffinity(null);
+    assert.equal(aggregate.poolSize, 2);
+    assert.equal(aggregate.instances.length, 2);
 
     // L-1: per-affinity metrics resolve to the serving slot's own metrics.
     assert.equal(client.getMetricsForAffinity(key0).pid, idle.instances[0].pid ?? null);

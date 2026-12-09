@@ -1126,6 +1126,10 @@ test('rule-fence: worker pool keeps single-shot rounds on one slot', { timeout: 
     assert.equal(metrics.poolSize, 2);
     assert.equal(metrics.instances.filter(x => x.running).length, 1,
       'sequential single-shot fence rounds must not wake the dormant slot');
+    // Key-less fallback must return the aggregate pool metrics without throwing.
+    const aggregateFence = client.getMetricsForAffinity(undefined);
+    assert.equal(aggregateFence.poolSize, 2);
+    assert.equal(aggregateFence.instances.length, 2);
   } finally {
     await client.close();
     assert.equal(client.isClosed(), true);

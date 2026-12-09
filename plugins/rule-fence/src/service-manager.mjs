@@ -204,7 +204,7 @@ export function createRuleFenceClient(options = {}) {
     return slots[0];
   }
 
-  return Object.freeze({
+  const pool = {
     async ensureRunning({ signal } = {}) { return slots[0].ensureRunning({ signal }); },
     async inspect(inspectRequest, config, { signal } = {}) {
       // M-3 (2026-12-09 cyclic review): the fence worker holds no per-instance
@@ -219,7 +219,7 @@ export function createRuleFenceClient(options = {}) {
       return pickSlot(key).inspect(inspectRequest, config, { signal });
     },
     getMetricsForAffinity(affinityKey) {
-      if (typeof affinityKey !== 'string' || !affinityKey) return getMetrics();
+      if (typeof affinityKey !== 'string' || !affinityKey) return pool.getMetrics();
       return slots[fnv1a32(affinityKey) % slots.length].getMetrics();
     },
     // Regex validation is a global configuration operation: always the primary slot.
@@ -261,7 +261,8 @@ export function createRuleFenceClient(options = {}) {
     },
     async close() { await Promise.all(slots.map(slot => slot.close())); },
     isClosed: () => slots.every(slot => slot.isClosed()),
-  });
+  };
+  return Object.freeze(pool);
 }
 
 const RULE_FENCE_SPAWN_PRESSURE = 2;
