@@ -71,11 +71,15 @@ class AliyunTlsExceptionSuite(unittest.TestCase):
                 tls_policy=net_guard.ALIYUN_GREEN_TLS_POLICY,
             )
 
+    def test_direct_compat_context_requires_scoped_opt_in(self):
+        with self.assertRaises(net_guard.SecurityPolicyError):
+            net_guard.create_outbound_tls_context(net_guard.ALIYUN_COMPAT_TLS_GROUP)
+
     def test_context_selection_uses_the_requested_group(self):
         with mock.patch('ssl.create_default_context') as create:
             context = mock.Mock()
             create.return_value = context
-            net_guard.create_outbound_tls_context(net_guard.ALIYUN_COMPAT_TLS_GROUP)
+            net_guard.create_outbound_tls_context(net_guard.ALIYUN_COMPAT_TLS_GROUP, allow_aliyun_compat=True)
             context.set_groups.assert_called_once_with(net_guard.ALIYUN_COMPAT_TLS_GROUP)
 
 

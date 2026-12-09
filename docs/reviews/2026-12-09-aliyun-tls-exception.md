@@ -17,7 +17,8 @@
   - 仍使用 TLS 1.3、证书/主机名校验、DNS 固定与禁止重定向。
 - 其他上游、OTLP、告警、本地 Guard 等出站不传该策略，保持混合组。
 - Worker 的 `sanitizedEngineEnv` 在启动期校验并只转发 `required`/`x25519`；Python 侧再次校验，非法值 fail-closed。
-- 自定义 `http_requester` 与该 TLS 例外互斥，避免桥接绕过主机/环境门禁。
+- 自定义 `http_requester` 与该 TLS 例外互斥；该参数已明确标注为 test-only 注入钩子，生产必须保持 `None`。
+- `create_outbound_tls_context` 的经典 X25519 组需要显式 `allow_aliyun_compat=True`；生产仅由 `_outbound_tls_group` 通过主机/环境门禁后传入。
 
 ## 实测证据
 
@@ -49,9 +50,9 @@ openssl s_client -connect <host>:443 -servername <host> -tls1_3 -brief
 
 ## 验证记录
 
-- Python 单元：`plugins/llm-guard/test/aliyun_tls_suite.py` 7 项通过（默认混合组、显式开关、公网 green-cip 主机限制、VPC/OSS bucket 拒绝、非法模式 fail-closed、provider 策略映射、`http_requester` 互斥与组选择）。
+- Python 单元：`plugins/llm-guard/test/aliyun_tls_suite.py` 8 项通过（默认混合组、显式开关、公网 green-cip 主机限制、VPC/OSS bucket 拒绝、非法模式 fail-closed、provider 策略映射、`http_requester` 互斥、工厂 opt-in 与组选择）。
 - 真实阿里云 AI 安全护栏调用（2026-12-09，`AEGIS_ALIYUN_TLS_MODE=x25519`、`ai-guardrails`、`cn-shanghai`）：正常文本返回 `allow` / `0.04` / `cloud-aliyun`。
-- 全量门禁：Node 工作区 155 项、Python llm-guard 128 项 + rule-fence 19 项通过；`check`、`layering`、RPM 校验通过（RPM `sha256:cfd7255344f5e41e5db64a55d00b3b8193761babb12fbe3da9e2e38a239c2111`）。
+- 全量门禁：Node 工作区 155 项、Python llm-guard 129 项 + rule-fence 19 项通过；`check`、`layering`、RPM 校验通过（RPM `sha256:1e789dbe2f6cb3cb388257c6aabd23333bc15ea8edd07c17b1fbb7628bfa5010`）。
 
 ## 代码位置
 

@@ -57,7 +57,14 @@ test('reasoning content is forwarded on responses but rejected on client request
   }, ctx);
   assert.equal(result.choices[0].message.reasoning_content, 'let me think');
   assert.equal(result.choices[0].message.content, 'OK');
+  const aliasResult = normalizeTextChatResponse({
+    choices: [{ index: 0, message: { role: 'assistant', content: 'OK', reasoning: 'alias thought' }, finish_reason: 'stop' }],
+  }, ctx);
+  assert.equal(aliasResult.choices[0].message.reasoning_content, 'alias thought');
+  assert.deepEqual(normalizeTextStreamDelta({ choices: [{ index: 0, delta: { reasoning: 'alias stream' }, finish_reason: null }] }), { text: '', reasoningText: 'alias stream', finishReason: null });
+  assert.throws(() => normalizeTextStreamDelta({ choices: [{ index: 0, delta: { reasoning: 42 } }] }), { status: 502 });
   assert.throws(() => normalizeTextChatRequest({ ...req, messages: [{ role: 'user', content: 'hello', reasoning_content: 'uninspected' }] }), { status: 400 });
+  assert.throws(() => normalizeTextChatRequest({ ...req, messages: [{ role: 'user', content: 'hello', reasoning: 'uninspected' }] }), { status: 400 });
 });
 
 test('models list contract reconstructs response from allowlisted fields only', () => {

@@ -54,7 +54,11 @@ def _outbound_tls_group(url: str, tls_policy: Optional[str]) -> str:
     return ALIYUN_COMPAT_TLS_GROUP
 
 
-def create_outbound_tls_context(group: str = HYBRID_TLS_GROUP) -> ssl.SSLContext:
+def create_outbound_tls_context(group: str = HYBRID_TLS_GROUP, *, allow_aliyun_compat: bool = False) -> ssl.SSLContext:
+    if group == ALIYUN_COMPAT_TLS_GROUP and not allow_aliyun_compat:
+        raise SecurityPolicyError(
+            "Classical X25519 TLS contexts are restricted to the scoped Aliyun egress path."
+        )
     if group not in (HYBRID_TLS_GROUP, ALIYUN_COMPAT_TLS_GROUP):
         raise SecurityPolicyError("Unsupported outbound TLS group.")
     context = ssl.create_default_context()
@@ -599,6 +603,8 @@ def _read_bounded_with_deadline(
 
 
 
+# Test-only injection hook. Production callers must pass None; a custom requester
+# bypasses the stdlib TLS context and is mutually exclusive with the Aliyun policy.
 HttpRequester = Callable[..., Tuple[int, Dict[str, str], bytes]]
 
 
@@ -657,7 +663,10 @@ def _safe_http_request_impl(
     timeout = _remaining_timeout(_deadline_budget.deadline)
     deadline = _deadline_budget.deadline
     if target.scheme == "https":
-        ssl_ctx = create_outbound_tls_context(_outbound_tls_group(url, tls_policy))
+        ssl_ctx = create_outbound_tls_context(
+            _outbound_tls_group(url, tls_policy),
+            allow_aliyun_compat=tls_policy is not None,
+        )
         conn: http.client.HTTPConnection = _PinnedHTTPSConnection(target, timeout=timeout, context=ssl_ctx, deadline=deadline, deadline_guard=_deadline_budget)
     else:
         conn = _PinnedHTTPConnection(target, timeout=timeout, deadline=deadline, deadline_guard=_deadline_budget)

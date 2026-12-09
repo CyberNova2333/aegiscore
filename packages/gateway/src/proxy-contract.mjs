@@ -19,7 +19,7 @@ const requestKeys = new Set(['model', 'messages', 'stream', 'n', 'temperature', 
   'max_completion_tokens', 'frequency_penalty', 'presence_penalty', 'seed']);
 const toolRequestKeys = new Set([...requestKeys, 'tools', 'tool_choice']);
 const messageKeys = new Set(['role', 'content']);
-const responseMessageKeys = new Set(['role', 'content', 'reasoning_content']);
+const responseMessageKeys = new Set(['role', 'content', 'reasoning_content', 'reasoning']);
 const assistantToolKeys = new Set(['role', 'content', 'tool_calls']);
 const toolRoleKeys = new Set(['role', 'content', 'tool_call_id']);
 const textPartKeys = new Set(['type', 'text']);
@@ -269,11 +269,17 @@ export function normalizeTextChatResponse(raw, { requestId, model, created = Mat
       || hasUnsupportedFields(c, new Set(['index', 'message', 'finish_reason']))
       || hasUnsupportedFields(c.message, messageKeySet)) invalid('Unsupported upstream response choice.', 502);
   const reasoningContent = c.message.reasoning_content;
-  if (reasoningContent !== undefined && reasoningContent !== null
-      && (typeof reasoningContent !== 'string' || !reasoningContent.isWellFormed()
-        || reasoningContent.length > MAX_REASONING_CONTENT_CHARS)) invalid('Unsupported upstream reasoning content.', 502);
+  const reasoningAlias = c.message.reasoning;
+  for (const value of [reasoningContent, reasoningAlias]) {
+    if (value !== undefined && value !== null
+        && (typeof value !== 'string' || !value.isWellFormed()
+          || value.length > MAX_REASONING_CONTENT_CHARS)) invalid('Unsupported upstream reasoning content.', 502);
+  }
+  const reasoning = (typeof reasoningContent === 'string' && reasoningContent.length)
+    ? reasoningContent
+    : (typeof reasoningAlias === 'string' && reasoningAlias.length ? reasoningAlias : null);
   const message = { role: 'assistant', content: c.message.content };
-  if (typeof reasoningContent === 'string' && reasoningContent.length) message.reasoning_content = reasoningContent;
+  if (reasoning !== null) message.reasoning_content = reasoning;
   if (hasToolCalls) message.tool_calls = normalizeUpstreamToolCalls(c.message.tool_calls);
   const result = {
     id: 'chatcmpl-' + requestId, object: 'chat.completion', created, model,
@@ -315,15 +321,18 @@ export function normalizeTextStreamDelta(raw) {
   const c = raw.choices[0];
   if (!object(c) || c.index !== 0 || !object(c.delta)
       || hasUnsupportedFields(c, new Set(['index', 'delta', 'finish_reason']))
-      || hasUnsupportedFields(c.delta, new Set(['role', 'content', 'reasoning_content']))
+      || hasUnsupportedFields(c.delta, new Set(['role', 'content', 'reasoning_content', 'reasoning']))
       || (c.delta.role !== undefined && c.delta.role !== null && c.delta.role !== 'assistant')
       || (c.delta.content !== undefined && c.delta.content !== null
         && (typeof c.delta.content !== 'string' || !c.delta.content.isWellFormed()))
       || (c.delta.reasoning_content !== undefined && c.delta.reasoning_content !== null
         && (typeof c.delta.reasoning_content !== 'string' || !c.delta.reasoning_content.isWellFormed()
           || c.delta.reasoning_content.length > MAX_REASONING_CONTENT_CHARS))
+      || (c.delta.reasoning !== undefined && c.delta.reasoning !== null
+        && (typeof c.delta.reasoning !== 'string' || !c.delta.reasoning.isWellFormed()
+          || c.delta.reasoning.length > MAX_REASONING_CONTENT_CHARS))
       || (c.finish_reason !== null && c.finish_reason !== undefined && !finishes.has(c.finish_reason))) invalid('Unsupported upstream stream delta.', 502);
-  return { text: c.delta.content || '', reasoningText: c.delta.reasoning_content || '', finishReason: c.finish_reason ?? null };
+  return { text: c.delta.content || '', reasoningText: c.delta.reasoning_content || c.delta.reasoning || '', finishReason: c.finish_reason ?? null };
 }
 
 export function normalizeModelsListResponse(raw) {
