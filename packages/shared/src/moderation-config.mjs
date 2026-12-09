@@ -351,7 +351,7 @@ export function validateModerationConfig(raw = {}, { blockedOrigins = [] } = {})
   const otlpAllowLoopback = rawOtlp.allowLoopbackHttp === true;
   const otlpAllowPrivate = rawOtlp.allowPrivateNetwork === true;
   const authTokenSecret = rawOtlp.authTokenSecret ?? null;
-  if (authTokenSecret !== null && (typeof authTokenSecret !== 'string' || !/^[A-Z0-9_]{1,64}$/.test(authTokenSecret))) {
+  if (authTokenSecret !== null && (typeof authTokenSecret !== 'string' || !/^[A-Z0-9_]{2,64}$/.test(authTokenSecret))) {
     throw new Error(`Invalid observability.otlpExporter.authTokenSecret: ${String(authTokenSecret)}`);
   }
   const observability = Object.freeze({

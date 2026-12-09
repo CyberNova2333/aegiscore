@@ -203,6 +203,12 @@ test('observability config normalizes strict booleans and rejects plaintext http
   assert.throws(() => validateModerationConfig({
     observability: { otlpExporter: { authTokenSecret: 'bad secret!' } },
   }));
+  // One-character secret names pass the old regex but not the vault key
+  // contract (>=2 chars); reject them at configuration time instead of failing
+  // every export tick at runtime.
+  assert.throws(() => validateModerationConfig({
+    observability: { otlpExporter: { authTokenSecret: 'A' } },
+  }));
   const truthy = validateModerationConfig({
     observability: { otlpExporter: { enabled: 'yes' }, propagateTraceparent: 1 },
   });
