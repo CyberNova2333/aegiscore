@@ -4,32 +4,42 @@
 
 ## 背景
 
-`deepseek-flash` 在 OpenAI 兼容响应与 SSE 增量中返回 `message.reasoning_content` / `delta.reasoning_content`。此前两仓的严格响应契约把它视为未知字段并返回 502，导致该模型无法通过网关使用。用户要求**兼容并透传**，避免长时间思考被客户端误判为卡住。
+`deepseek-flash` 在 OpenAI 兼容响应与 SSE 增量中返回 `message.reasoning_content` / `delta.reasoning_content`。此前严格响应契约把它视为未知字段并返回 502，导致该模型无法通过网关使用。用户要求**兼容并透传**，避免长时间思考被客户端误判为卡住。
 
 ## 非流式
 
 - `proxy-contract.mjs` 允许响应消息携带 `reasoning_content`（仅响应方向；客户端请求消息仍拒绝该字段，防止未审核输入绕过）。
 - 校验：必须是 well-formed 字符串，长度 ≤ 1,000,000 字符；非法类型/超长仍返回 502。
-- 归一化响应保留该字段；输出审核提取（rule-fence `extractExplicitText`、gllm `extractChatResponseReview`）把推理文本与正文一并送审。
+- 输出审核：网关用 `dispatch.inspect` 把推理文本按 **1500 字符、128 字符重叠**分段送 rule-fence + llm-guard 审核；主输出投影不再包含推理，避免 2000 码点供应商上限把长推理误判为 502。审核通过后把推理重新附加到最终响应；命中 redact 时整体替换为 `[REDACTED:REASONING]`，命中 block 时返回 403。
+- 非流式 redaction 形状契约同时改写 `message.content` 与 `message.reasoning_content`；未知兄弟字段仍 fail-closed。
 
 ## 流式
 
 - `normalizeTextStreamDelta` 同时返回 `text` 与 `reasoningText`，两者仍受严格类型/长度校验。
-- 网关把推理增量作为**非文本事件** `{ type: "reasoning", text }` 送入 `content:stream@1`：
-  - rule-fence 与 llm-guard 的事件路径会立即对 `text` 做审核，然后原样释放事件对象，不会被文本 holdback 合并或丢失通道标记；
-  - 网关收到 `type === "reasoning"` 的释放 chunk 时写出 `delta.reasoning_content`，正文仍写 `delta.content`；
-  - 事件路径先审核后释放，推理内容不会被未审核透传。
-- `StreamInspectSession` 同时支持 `{ type: "text", reasoning: true }` 的文本通道标记（供直接 SDK/`inspectStream` 调用），内容开始前会整段审核并释放推理尾部。
+- 网关把推理增量作为 **`{ type: "reasoning", text }` 事件**送入 `content:stream@1`：
+  - rule-fence 与 llm-guard 的事件路径各自维护 **256 字符 reasoning 重叠尾**；每次审核输入为 `上一段尾 + 本段`，再原样释放事件对象，跨分片敏感串可在重叠窗口内命中；
+  - 事件类型在 release / redact 后保持为 `reasoning`，不会变成正文；
+  - 网关收到 `type === "reasoning"` 的 chunk 时写 `delta.reasoning_content`，正文写 `delta.content`；
+  - 事件路径先审核后释放，推理内容不会未审核透传。
+- 未使用的“文本 + reasoning 布尔标记”通道已移除；生产只走上述事件通道，避免两套语义并存。
 
 ## 安全回归
 
-本地真实网关 + mock 上游：
+本地真实网关 + mock 上游（`packages/gateway/test/reasoning-e2e.test.mjs`）：
 
 | 场景 | 结果 |
 | --- | --- |
-| 非流式推理内容正常 | 200，`message.reasoning_content="先思考"`，正文 `"最终答案"` |
+| 非流式推理正常 | 200，`message.reasoning_content="先思考"`，正文 `"OK"` |
+| 3000 字长推理 | 200，推理完整保留（分段审核不触发 502） |
+| 非流式推理含跨分片 AWS 密钥 | 403 或推理被替换，响应不含明文 |
 | 流式推理 + 正文 | 200，分别出现 `delta.reasoning_content` 与 `delta.content`，拼接正确 |
-| 推理内容含 AWS 密钥 | 非流式 403；流式 200 且密钥替换为 `[REDACTED:AWS_KEY]`，响应不含明文 |
+| 流式推理拆成 `AKIA` + `IOSFODNN7EXAMPLE` | 重叠审核命中，响应不含明文密钥 |
+
+## 审查修复（独立子代理循环）
+
+- 阿里云主机名校验收紧为公网 `green-cip.<region>.aliyuncs.com`；拒绝 `green-cip-vpc.*`（私网 SSRF 仍关闭）与 `green-cip.oss-*` bucket 虚拟主机形态；`http_requester` 与例外策略互斥；Worker 环境开关启动期校验。
+- 移除未使用的文本 reasoning 通道；事件通道补重叠尾；redact 保留事件类型。
+- 补 rule-fence content 数组审核、非流式长推理分段审核、两仓生产形状集成测试。
 
 ## 长输入边界（部署验证）
 
@@ -39,15 +49,16 @@
 
 ## 门禁
 
-- Node 工作区：153 项通过，0 失败（含新增契约与推理流测试）。
-- Python：llm-guard 126 项、rule-fence 19 项通过。
-- `check`、`layering`、RPM 校验通过；完整实机联调在部署后复跑。
+- Node 工作区：154 项通过，0 失败（含推理契约、事件重叠与生产形状集成测试）。
+- Python：llm-guard 128 项、rule-fence 19 项通过。
+- `check`、`layering`、RPM 校验通过；RPM `sha256:f990856d8c793b53f489aae3b1aa8a7e512d40ed49aca8fd5f7790bfeee2deab`。
+- 部署测试机真实链路：两实例 `deepseek-flash` 非流式/流式 200，aegiscore `engine=cloud-aliyun`。
 
 ## 代码位置
 
 - `packages/gateway/src/proxy-contract.mjs`
-- `packages/gateway/src/http-server.mjs`
-- `plugins/llm-guard/src/index.mjs`（保留事件 `reasoning` 标记）
-- `plugins/llm-guard/src/stream-session.mjs`
-- `plugins/rule-fence/src/index.mjs`（输出审核包含推理文本）
-- 测试：`packages/gateway/test/proxy-contract.test.mjs`、`plugins/llm-guard/test/reasoning-stream.test.mjs`
+- `packages/gateway/src/http-server.mjs`（分段推理审核与 SSE 写出）
+- `plugins/llm-guard/src/index.mjs`（事件类型保留）
+- `plugins/llm-guard/src/stream-session.mjs`（事件重叠尾、redact 保类型、最终结果含推理）
+- `plugins/rule-fence/src/index.mjs`（事件重叠尾、内容数组与推理审核）
+- 测试：`packages/gateway/test/proxy-contract.test.mjs`、`packages/gateway/test/reasoning-e2e.test.mjs`、`plugins/llm-guard/test/reasoning-stream.test.mjs`、`plugins/llm-guard/test/aliyun_tls_suite.py`

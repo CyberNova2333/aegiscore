@@ -3,42 +3,32 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { StreamInspectSession } from '../src/stream-session.mjs';
 
-const allow = async () => ({ decision: 'allow' });
-
-test('reasoning deltas are marked and flushed before content starts', async () => {
-  const session = new StreamInspectSession({
-    streamId: 'reasoning-stream', requestId: 'reasoning-request',
-    holdbackChars: 4, overlapChars: 16, inspectStepChars: 2,
-  });
+test('reasoning events preserve their channel and inspect with overlap', async () => {
+  const session = new StreamInspectSession({ streamId: 'reasoning-overlap', requestId: 'reasoning-overlap' });
+  const inspected = [];
   const released = [];
-  for (const text of ['思考', '过程', '...']) {
-    const result = await session.pushChunk({ type: 'text', text, reasoning: true }, allow);
-    released.push(...(result.releaseChunks || []));
-  }
-  const transition = await session.pushChunk({ type: 'text', text: '最终答案' }, allow);
-  released.push(...(transition.releaseChunks || []));
-  const finalized = await session.finalize({}, allow);
-  released.push(...(finalized.releaseChunks || []));
-
-  const reasoning = released.filter(c => c?.reasoning === true).map(c => c.text).join('');
-  const content = released
-    .filter(c => c?.type === 'text' && c.reasoning !== true)
-    .map(c => c.text)
-    .join('');
-  assert.equal(reasoning, '思考过程...');
-  assert.equal(content, '最终答案');
+  const inspect = async request => {
+    inspected.push(request.modalityPackets?.[0]?.inlineData || '');
+    return { decision: 'allow' };
+  };
+  let result = await session.pushChunk({ type: 'reasoning', text: 'AKIA' }, inspect);
+  released.push(...(result.releaseChunks || []));
+  result = await session.pushChunk({ type: 'reasoning', text: 'IOSFODNN7EXAMPLE' }, inspect);
+  released.push(...(result.releaseChunks || []));
+  assert.ok(inspected[1].includes('AKIA'), 'second reasoning inspection must include the previous tail');
+  assert.equal(released.length, 2);
+  assert.ok(released.every(chunk => chunk.type === 'reasoning'), 'reasoning must not be relabelled as content');
+  assert.equal(released.map(chunk => chunk.text).join(''), 'AKIAIOSFODNN7EXAMPLE');
 });
 
-test('blocked reasoning inspection aborts the stream before content release', async () => {
-  const session = new StreamInspectSession({
-    streamId: 'blocked-reasoning', requestId: 'blocked-request',
-    holdbackChars: 4, overlapChars: 16, inspectStepChars: 2,
-  });
-  const blocked = await session.pushChunk(
-    { type: 'text', text: 'unsafe reasoning', reasoning: true },
-    async () => ({ decision: 'block', reason: 'reasoning rejected' }),
+test('redacted reasoning keeps its reasoning channel', async () => {
+  const session = new StreamInspectSession({ streamId: 'reasoning-redact', requestId: 'reasoning-redact' });
+  const result = await session.pushChunk(
+    { type: 'reasoning', text: 'secret' },
+    async () => ({ decision: 'redact', redactedPayload: '[REDACTED]' }),
   );
-  assert.equal(blocked.blocked, true);
-  const after = await session.pushChunk({ type: 'text', text: 'answer' }, allow);
-  assert.equal(after.blocked, true);
+  const chunk = result.releaseChunks.find(item => item.type === 'reasoning');
+  assert.ok(chunk, 'redacted reasoning event must be released as a reasoning event');
+  assert.equal(chunk.text, '[REDACTED]');
+  assert.equal(chunk.redacted, true);
 });

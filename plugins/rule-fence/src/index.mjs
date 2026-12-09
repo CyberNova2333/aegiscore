@@ -20,6 +20,7 @@ export { createRuleFenceClient } from './service-manager.mjs';
 
 export const name = 'plugin-rule-fence';
 const MAX_RECENT_EVENTS = 12;
+const REASONING_OVERLAP_CHARS = 256;
 const STREAM_HOLDBACK_CHARS = 160;
 const STREAM_OVERLAP_CHARS = 512;
 const STREAM_INSPECT_STEP_CHARS = 32;
@@ -428,6 +429,7 @@ export async function apply(ctx, cfg = {}) {
   function createEmptyStreamState(signal, onAbort, { startedDisabled = false } = {}) {
     return {
       overlapTail: '',
+      reasoningTail: '',
       pendingText: '',
       events: new OrderedStreamEvents(),
       redactedSpans: [],
@@ -444,6 +446,7 @@ export async function apply(ctx, cfg = {}) {
 
   function resetStreamBuffer(entry, { startedDisabled = false } = {}) {
     entry.overlapTail = '';
+    entry.reasoningTail = '';
     entry.pendingText = '';
     entry.events.clear();
     entry.redactedSpans = [];
@@ -1029,7 +1032,11 @@ export async function apply(ctx, cfg = {}) {
         const captionText = typeof output.text === 'string' && output.text.length > 0
           ? ensureWellFormedUtf16(output.text)
           : '';
-        if (captionText) {
+        const reasoningEvent = output.type === 'reasoning';
+        const reasoningContext = reasoningEvent && state.reasoningTail
+          ? (state.reasoningTail + captionText).slice(-2000)
+          : captionText;
+        if (reasoningContext) {
           const req = buildContentInspectRequest({
             protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
             stage: 'stream_chunk',
@@ -1037,8 +1044,8 @@ export async function apply(ctx, cfg = {}) {
             streamId: meta.streamId,
             seq: meta.seq ?? 0,
             route: meta.route || 'default',
-            payload: { text: captionText },
-            modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: captionText }],
+            payload: { text: reasoningContext },
+            modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: reasoningContext }],
           });
           const { verdict } = await client.inspect(req, config, { signal: meta.signal });
           recordVerdict('stream_chunk', req.route, verdict);
@@ -1057,14 +1064,25 @@ export async function apply(ctx, cfg = {}) {
               verdict,
             };
           }
-          if (verdict.decision === 'redact' && typeof verdict.redactedPayload === 'string') {
+          if (verdict.decision === 'redact') {
+            let redacted = typeof verdict.redactedPayload === 'string'
+              ? ensureWellFormedUtf16(verdict.redactedPayload)
+              : '[REDACTED]';
+            if (reasoningEvent && state.reasoningTail) {
+              redacted = redacted.startsWith(state.reasoningTail)
+                ? redacted.slice(state.reasoningTail.length)
+                : '[REDACTED]';
+            }
             mediaEvent = {
               ...output,
-              text: ensureWellFormedUtf16(verdict.redactedPayload),
+              text: redacted,
               redacted: true,
             };
             mediaRedacted = true;
             state.anyRedacted = true;
+          }
+          if (reasoningEvent) {
+            state.reasoningTail = (mediaEvent.text || '').slice(-REASONING_OVERLAP_CHARS).toWellFormed();
           }
           if (verdict.decision !== 'allow') {
             state.lastNonAllowVerdict = pickHigherVerdict(state.lastNonAllowVerdict, verdict);

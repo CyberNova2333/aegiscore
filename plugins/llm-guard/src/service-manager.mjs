@@ -79,8 +79,12 @@ function sanitizedEngineEnv() {
     const rawImages = process.env.AEGIS_SANDBOX_PDF_IMAGES.trim().toLowerCase();
     env.AEGIS_SANDBOX_PDF_IMAGES = ['1', 'true', 'yes', 'on'].includes(rawImages) ? '1' : '0';
   }
-  if (typeof process.env.AEGIS_ALIYUN_TLS_MODE === 'string' && process.env.AEGIS_ALIYUN_TLS_MODE.trim()) {
-    env.AEGIS_ALIYUN_TLS_MODE = process.env.AEGIS_ALIYUN_TLS_MODE.trim();
+  if (process.env.AEGIS_ALIYUN_TLS_MODE !== undefined) {
+    const aliyunTlsMode = String(process.env.AEGIS_ALIYUN_TLS_MODE).trim();
+    if (aliyunTlsMode && aliyunTlsMode !== 'required' && aliyunTlsMode !== 'x25519') {
+      throw new Error('AEGIS_ALIYUN_TLS_MODE must be required or x25519.');
+    }
+    if (aliyunTlsMode) env.AEGIS_ALIYUN_TLS_MODE = aliyunTlsMode;
   }
   return env;
 }

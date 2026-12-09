@@ -22,11 +22,12 @@ class AliyunTlsExceptionSuite(unittest.TestCase):
                 net_guard.HYBRID_TLS_GROUP,
             )
 
-    def test_x25519_is_limited_to_explicit_green_cip_hosts(self):
+    def test_x25519_is_limited_to_exact_public_green_cip_hosts(self):
         with mock.patch.dict(os.environ, {'AEGIS_ALIYUN_TLS_MODE': 'x25519'}):
             for url in (
                 'https://green-cip.cn-shanghai.aliyuncs.com/',
-                'https://green-cip-vpc.cn-shanghai.aliyuncs.com/',
+                'https://green-cip.ap-southeast-1.aliyuncs.com/',
+                'https://green-cip.cn-shanghai.aliyuncs.com./',
             ):
                 self.assertEqual(
                     net_guard._outbound_tls_group(url, net_guard.ALIYUN_GREEN_TLS_POLICY),
@@ -34,6 +35,8 @@ class AliyunTlsExceptionSuite(unittest.TestCase):
                 )
             for url in (
                 'https://api.deepseek.com/v1',
+                'https://green-cip-vpc.cn-shanghai.aliyuncs.com/',
+                'https://green-cip.oss-cn-shanghai.aliyuncs.com/',
                 'https://green-cip.cn-shanghai.aliyuncs.com.evil.invalid/',
                 'https://green-cip.cn-shanghai.aliyuncs.com@evil.invalid/',
             ):
@@ -59,6 +62,21 @@ class AliyunTlsExceptionSuite(unittest.TestCase):
             self.assertIsNone(cloud_aliyun._aliyun_tls_policy())
         with mock.patch.dict(os.environ, {'AEGIS_ALIYUN_TLS_MODE': 'x25519'}):
             self.assertEqual(cloud_aliyun._aliyun_tls_policy(), net_guard.ALIYUN_GREEN_TLS_POLICY)
+
+    def test_custom_http_requester_cannot_bypass_the_policy_gate(self):
+        with self.assertRaises(net_guard.SecurityPolicyError):
+            net_guard.safe_http_request(
+                'https://green-cip.cn-shanghai.aliyuncs.com/',
+                http_requester=lambda *args, **kwargs: (200, {}, b'{}'),
+                tls_policy=net_guard.ALIYUN_GREEN_TLS_POLICY,
+            )
+
+    def test_context_selection_uses_the_requested_group(self):
+        with mock.patch('ssl.create_default_context') as create:
+            context = mock.Mock()
+            create.return_value = context
+            net_guard.create_outbound_tls_context(net_guard.ALIYUN_COMPAT_TLS_GROUP)
+            context.set_groups.assert_called_once_with(net_guard.ALIYUN_COMPAT_TLS_GROUP)
 
 
 if __name__ == '__main__':

@@ -16,7 +16,10 @@ import urllib.parse
 from typing import Any, Dict, List, Optional
 
 from ..media_sanitizer import SanitizedPacket
-from ..net_guard import HttpRequester, UpstreamError, resolve_pinned_target, safe_http_request
+from ..net_guard import (
+    ALIYUN_GREEN_TLS_POLICY,
+    HttpRequester, UpstreamError, resolve_pinned_target, safe_http_request,
+)
 from .common import BackendResult, is_svg_packet, parse_json_object, require_utf8_strings, sanitize_category, validate_cloud_region
 from .cloud_aliyun_oss import upload_aliyun_image
 
@@ -251,15 +254,16 @@ def _sign_acs3(
 def _aliyun_tls_policy() -> Optional[str]:
     """Opt-in, host-scoped TLS 1.3/X25519 compatibility for Aliyun Green only.
 
-    Public and VPC green-cip endpoints reject X25519MLKEM768 as of 2026-12-09.
+    Public green-cip endpoints reject X25519MLKEM768 as of 2026-12-09.
     Default remains the mandated hybrid group; the classical exception is
-    enforced by net_guard against green-cip hostnames and this env flag.
+    enforced by net_guard against exact public green-cip hostnames and this env flag.
+    VPC endpoints stay out of scope because private-network access remains denied.
     """
     mode = os.environ.get("AEGIS_ALIYUN_TLS_MODE", "required")
     if mode == "required":
         return None
     if mode == "x25519":
-        return "aliyun-green-x25519"
+        return ALIYUN_GREEN_TLS_POLICY
     raise UpstreamError(
         "AEGIS_ALIYUN_TLS_MODE must be required or x25519.",
         status_code=500,

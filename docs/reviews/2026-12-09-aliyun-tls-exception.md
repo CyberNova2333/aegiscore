@@ -4,7 +4,7 @@
 
 ## 结论
 
-阿里云内容安全 / AI 安全护栏的公网与 VPC 端点（`green-cip(-vpc).<region>.aliyuncs.com`）在 2026-12-09 实测**不支持** `X25519MLKEM768`：TLS 1.3 握手返回 `sslv3 alert handshake failure`（alert 40），而同一端点使用 TLS 1.3 + `X25519` 可正常建立连接。DeepSeek 等上游模型端点支持混合组。
+阿里云内容安全 / AI 安全护栏的公网端点（`green-cip.<region>.aliyuncs.com`）在 2026-12-09 实测**不支持** `X25519MLKEM768`：TLS 1.3 握手返回 `sslv3 alert handshake failure`（alert 40），而同一端点使用 TLS 1.3 + `X25519` 可正常建立连接。DeepSeek 等上游模型端点支持混合组。
 
 经用户于 2026-12-09 明确批准，新增**受限、显式开启、仅限阿里云审核主机**的兼容策略：
 
@@ -13,10 +13,11 @@
 - `plugins/llm-guard/engine/net_guard.py::_outbound_tls_group` 强制校验：
   - 策略值必须为 `aliyun-green-x25519`；
   - 环境开关必须为 `x25519`；
-  - URL 主机必须完整匹配 `^green-cip(?:-vpc)?\.[a-z0-9-]+\.aliyuncs\.com$`（防止尾缀、用户信息等绕过）；
+  - URL 主机必须完整匹配 `^green-cip\.(?:cn|ap|eu|us|me|af|sa)-[a-z0-9-]+\.aliyuncs\.com$`（只允许公网 Green 主机；`green-cip-vpc.*` 因私网访问仍被 SSRF 防护拒绝而不在例外范围，OSS bucket 形态同样拒绝）；
   - 仍使用 TLS 1.3、证书/主机名校验、DNS 固定与禁止重定向。
 - 其他上游、OTLP、告警、本地 Guard 等出站不传该策略，保持混合组。
-- Worker 的 `sanitizedEngineEnv` 只转发该变量的显式值；非法值在 `_aliyun_tls_policy` 中 fail-closed。
+- Worker 的 `sanitizedEngineEnv` 在启动期校验并只转发 `required`/`x25519`；Python 侧再次校验，非法值 fail-closed。
+- 自定义 `http_requester` 与该 TLS 例外互斥，避免桥接绕过主机/环境门禁。
 
 ## 实测证据
 
@@ -35,10 +36,8 @@ openssl s_client -connect <host>:443 -servername <host> -tls1_3 -brief
 | green-cip.cn-shenzhen.aliyuncs.com | FAIL | OK |
 | green-cip.ap-southeast-1.aliyuncs.com | FAIL | OK |
 | green.aliyuncs.com | FAIL | OK |
-| green-cip-vpc.cn-shanghai.aliyuncs.com | FAIL | OK |
-| green-cip-vpc.cn-hangzhou.aliyuncs.com | FAIL | OK |
-| green-cip-vpc.cn-beijing.aliyuncs.com | FAIL | OK |
-| green-cip-vpc.cn-shenzhen.aliyuncs.com | FAIL | OK |
+| green-cip-vpc.cn-shanghai.aliyuncs.com | FAIL | OK（探针记录；不在例外范围） |
+| green-cip-vpc.cn-hangzhou.aliyuncs.com | FAIL | OK（探针记录；不在例外范围） |
 | api.deepseek.com | OK | OK |
 
 ## 残余风险与边界
@@ -50,9 +49,9 @@ openssl s_client -connect <host>:443 -servername <host> -tls1_3 -brief
 
 ## 验证记录
 
-- Python 单元：`plugins/llm-guard/test/aliyun_tls_suite.py` 5 项通过（默认混合组、显式开关、green-cip 主机限制、非法模式 fail-closed、provider 策略映射）。
+- Python 单元：`plugins/llm-guard/test/aliyun_tls_suite.py` 7 项通过（默认混合组、显式开关、公网 green-cip 主机限制、VPC/OSS bucket 拒绝、非法模式 fail-closed、provider 策略映射、`http_requester` 互斥与组选择）。
 - 真实阿里云 AI 安全护栏调用（2026-12-09，`AEGIS_ALIYUN_TLS_MODE=x25519`、`ai-guardrails`、`cn-shanghai`）：正常文本返回 `allow` / `0.04` / `cloud-aliyun`。
-- 全量门禁：Node 工作区 153 项、Python llm-guard 126 项 + rule-fence 19 项通过；`check`、`layering`、RPM 校验通过。
+- 全量门禁：Node 工作区 154 项、Python llm-guard 128 项 + rule-fence 19 项通过；`check`、`layering`、RPM 校验通过（RPM `sha256:f990856d8c793b53f489aae3b1aa8a7e512d40ed49aca8fd5f7790bfeee2deab`）。
 
 ## 代码位置
 

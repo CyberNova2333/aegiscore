@@ -35,6 +35,44 @@ const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 const MAX_UPSTREAM_JSON_BYTES = 8 * 1024 * 1024;
 const MAX_STREAM_FRAME_BYTES = 256 * 1024;
 const MAX_STREAM_FRAMES = 8192;
+const REASONING_REVIEW_CHUNK_CHARS = 1500;
+const REASONING_REVIEW_OVERLAP_CHARS = 128;
+
+async function reviewReasoningContent(dispatch, response, { requestId, route, model, signal }) {
+  const message = response?.choices?.[0]?.message;
+  const reasoning = message?.reasoning_content;
+  if (typeof reasoning !== 'string' || reasoning.length === 0) {
+    return { reasoning: null, redacted: false };
+  }
+  const step = REASONING_REVIEW_CHUNK_CHARS - REASONING_REVIEW_OVERLAP_CHARS;
+  let redacted = false;
+  for (let start = 0; start < reasoning.length; start += step) {
+    const end = Math.min(reasoning.length, start + REASONING_REVIEW_CHUNK_CHARS);
+    const chunk = reasoning.slice(start, end);
+    const result = await dispatch.inspect({
+      stage: 'output',
+      route,
+      model,
+      requestId: `${requestId}:reasoning:${start}`,
+      text: chunk,
+      payload: { text: chunk },
+      modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: chunk }],
+      signal,
+    });
+    if (result?.blocked === true || result?.decision === 'block') {
+      throw new ContentBlockedError(result?.verdict?.reason || 'Reasoning content blocked by moderation policy.', {
+        code: result?.code || 'MODERATION_OUTPUT_BLOCKED',
+        rule: result?.verdict?.ruleId || result?.rule || null,
+        categories: result?.verdict?.categories || [],
+        score: result?.verdict?.score ?? null,
+        stage: 'output',
+      });
+    }
+    if (result?.redacted === true || result?.decision === 'redact') redacted = true;
+    if (end >= reasoning.length) break;
+  }
+  return { reasoning, redacted };
+}
 
 function timingSafeEqualText(a, b) {
   const ab = Buffer.from(String(a || ''), 'utf8');
@@ -791,6 +829,7 @@ export async function createAegisHttpServer({
         const isStreaming = body.stream === true;
 
         if (!isStreaming) {
+          let pendingReasoning = null;
           try {
             const guarded = await dispatch.guardExchange({
               route: '/v1/chat/completions',
@@ -817,11 +856,24 @@ export async function createAegisHttpServer({
                   if (up.status < 200 || up.status >= 300) {
                     throw Object.assign(new Error('Upstream model request failed.'), { status: 502 });
                   }
-                  return normalizeTextChatResponse(up.data, {
+                  const normalized = normalizeTextChatResponse(up.data, {
                     requestId,
                     model: body.model,
                     allowToolCalls: proxyOptsIn.allowToolCalls,
                   });
+                  const reviewed = await reviewReasoningContent(dispatch, normalized, {
+                    requestId,
+                    route: '/v1/chat/completions',
+                    model: body.model,
+                    signal,
+                  });
+                  if (reviewed.reasoning !== null) {
+                    pendingReasoning = reviewed.redacted ? '[REDACTED:REASONING]' : reviewed.reasoning;
+                    const reviewResponse = structuredClone(normalized);
+                    delete reviewResponse.choices[0].message.reasoning_content;
+                    return reviewResponse;
+                  }
+                  return normalized;
                 } catch (upErr) {
                   if (upErr instanceof ContentBlockedError) throw upErr;
                   if (!Number.isInteger(upErr?.status)) {
@@ -834,7 +886,9 @@ export async function createAegisHttpServer({
                 }
               },
             });
-            return sendJson(res, 200, guarded.response, {
+            const finalResponse = pendingReasoning !== null ? structuredClone(guarded.response) : guarded.response;
+            if (pendingReasoning !== null) finalResponse.choices[0].message.reasoning_content = pendingReasoning;
+            return sendJson(res, 200, finalResponse, {
               'X-Aegis-Request-Id': requestId,
               'X-Aegis-Action': guarded.redacted ? 'redact' : (guarded.escalated ? 'escalate-allow' : 'allow'),
             });

@@ -1151,9 +1151,14 @@ test('llm-guard: applyInlineResultRedaction enforces the fail-closed shape contr
   assert.equal(applyInlineResultRedaction({
     choices: [{ index: 0, message: { role: 'assistant', content: 'ok' } }],
   }, verdict).choices[0].message.content, '[REDACTED]');
+  const reasoned = applyInlineResultRedaction({
+    choices: [{ index: 0, message: { role: 'assistant', content: 'ok', reasoning_content: 'secret' } }],
+  }, verdict);
+  assert.equal(reasoned.choices[0].message.content, '[REDACTED]');
+  assert.equal(reasoned.choices[0].message.reasoning_content, '[REDACTED]');
   assert.equal(applyInlineResultRedaction({
-    choices: [{ index: 0, message: { role: 'assistant', content: null, reasoning_content: 'secret' } }],
-  }, verdict), null, 'inline result sibling message fields must fail closed');
+    choices: [{ index: 0, message: { role: 'assistant', content: 'ok', audio: 'secret' } }],
+  }, verdict), null, 'inline result unknown sibling message fields must fail closed');
   assert.equal(applyInlineResultRedaction({ content: ['a'], note: 'secret' }, verdict), null,
     'inline content sibling fields must fail closed');
   const inlineBoth = applyInlineResultRedaction({ content: ['a'], text: 'secret' }, verdict);

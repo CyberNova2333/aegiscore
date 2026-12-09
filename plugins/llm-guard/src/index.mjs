@@ -104,7 +104,6 @@ function normalizeStreamChunkItem(rawItem) {
       type: 'text',
       text: typeof rawItem.text === 'string' ? rawItem.text : '',
       ...(rawItem.redacted === true ? { redacted: true } : {}),
-      ...(rawItem.reasoning === true ? { reasoning: true } : {}),
     };
   }
   return { type: 'text', text: typeof rawItem === 'string' ? rawItem : '' };

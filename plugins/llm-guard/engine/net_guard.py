@@ -29,7 +29,8 @@ HYBRID_TLS_GROUP = "X25519MLKEM768"
 # and never used by the LLM upstream, OTLP, or other provider paths.
 ALIYUN_GREEN_TLS_POLICY = "aliyun-green-x25519"
 ALIYUN_COMPAT_TLS_GROUP = "X25519"
-ALIYUN_GREEN_HOST_RE = re.compile(r"^green-cip(?:-vpc)?\.[a-z0-9-]+\.aliyuncs\.com$")
+ALIYUN_REGION_LABEL = r"(?:cn|ap|eu|us|me|af|sa)-[a-z0-9-]+"
+ALIYUN_GREEN_HOST_RE = re.compile(rf"^green-cip\.{ALIYUN_REGION_LABEL}\.aliyuncs\.com$")
 
 
 def _outbound_tls_group(url: str, tls_policy: Optional[str]) -> str:
@@ -43,6 +44,8 @@ def _outbound_tls_group(url: str, tls_policy: Optional[str]) -> str:
             "Aliyun classical X25519 egress requires AEGIS_ALIYUN_TLS_MODE=x25519."
         )
     hostname = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if hostname.endswith("."):
+        hostname = hostname[:-1]
     if not ALIYUN_GREEN_HOST_RE.fullmatch(hostname):
         raise SecurityPolicyError(
             "Classical X25519 egress is restricted to Aliyun green-cip endpoints."
@@ -615,6 +618,11 @@ def _safe_http_request_impl(
     _deadline_budget: _RequestDeadline,
 ) -> Tuple[int, Dict[str, str], bytes]:
     sanitized_headers = _sanitize_outbound_headers(headers)
+
+    if http_requester is not None and tls_policy is not None:
+        raise SecurityPolicyError(
+            "Outbound TLS interoperability policy cannot be combined with a custom HTTP requester."
+        )
 
     if http_requester is not None:
         resolve_pinned_target(

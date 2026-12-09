@@ -20,6 +20,7 @@ function safeOverlapSlice(text, maxChars) {
 }
 
 const VERDICT_SEVERITY = { allow: 0, escalate: 1, redact: 2, block: 3 };
+const REASONING_EVENT_OVERLAP_CHARS = 256;
 
 function pickHigherVerdict(a, b) {
   if (!a) return b || null;
@@ -70,7 +71,7 @@ export class StreamInspectSession {
   #aborted = false;
   #abortResult = null;
   #finalized = false;
-  #reasoningActive = false;
+  #reasoningOverlapTail = '';
   #events = new OrderedStreamEvents();
 
   constructor({
@@ -182,6 +183,7 @@ export class StreamInspectSession {
     this.#aborted = true;
     this.#pendingText = '';
     this.#overlapTail = '';
+    this.#reasoningOverlapTail = '';
     this.#events.clear();
     this.#redactedSpans = [];
     this.#pendingRedactedFlag = false;
@@ -202,8 +204,9 @@ export class StreamInspectSession {
     const wasRedacted = this.#consumeAllRedacted();
     this.#pendingText = '';
     this.#overlapTail = '';
+    this.#reasoningOverlapTail = '';
     this.#uninspectedChars = 0;
-    return this.#tagReasoningChunks(this.#events.release(pending, wasRedacted));
+    return this.#events.release(pending, wasRedacted);
   }
 
   #latchBlock(result) {
@@ -226,36 +229,16 @@ export class StreamInspectSession {
     }));
   }
 
-  #tagReasoningChunks(chunks) {
-    if (!this.#reasoningActive || !Array.isArray(chunks)) return chunks;
-    return chunks.map(chunk => (
-      chunk && typeof chunk === 'object' && chunk.type === 'text' && typeof chunk.text === 'string'
-        ? { ...chunk, reasoning: true }
-        : chunk
-    ));
-  }
-
-  async #flushReasoning(inspectFn) {
-    if (!this.#reasoningActive) {
-      return { blocked: false, heldBack: false, releaseChunks: [], verdict: null };
-    }
-    const result = await this.#inspectTextBuffer('stream_chunk', inspectFn, { forceRelease: true });
-    if (result.blocked) return result;
-    this.#reasoningActive = false;
-    this.#overlapTail = '';
-    return result;
-  }
-
   #releasePrefix(cut, verdict) {
     const released = this.#pendingText.slice(0, cut);
     const wasRedacted = this.#consumeRedactedPrefix(cut);
     this.#pendingText = this.#pendingText.slice(cut);
     this.#overlapTail = safeOverlapSlice(this.#overlapTail + released, this.#overlapChars);
-    const releaseChunks = this.#tagReasoningChunks(this.#events.release(released, wasRedacted));
+    const releaseChunks = this.#events.release(released, wasRedacted);
     return { blocked: false, heldBack: releaseChunks.length === 0 && (this.#pendingText.length > 0 || this.#events.size > 0), releaseChunks, verdict };
   }
 
-  async #inspectTextBuffer(stage, inspectFn, { forceRelease = false } = {}) {
+  async #inspectTextBuffer(stage, inspectFn) {
     this.#uninspectedChars = 0;
     let inspectable = this.#pendingText;
     let deferredTail = '';
@@ -325,7 +308,6 @@ export class StreamInspectSession {
       if (Buffer.byteLength(nextPending, 'utf8') + this.#events.bytes > this.#maxPendingBytes) return this.#bufferLimitResult();
     }
     if (stage === 'stream_end') return this.#releasePrefix(this.#pendingText.length, verdict);
-    if (forceRelease) return this.#releasePrefix(this.#pendingText.length, verdict);
     // LA-1: characters inside the upstream withheld tail were already covered
     // by previous inspection rounds (each round inspects overlap + pending +
     // the tail snapshot), so the effective holdback shrinks by exactly the
@@ -366,11 +348,15 @@ export class StreamInspectSession {
           ...(typeof obj.data === 'string' ? { inlineData: obj.data } : {}),
         });
       }
-      if (typeof obj.text === 'string' && obj.text.length > 0) {
+      const reasoningEvent = obj.type === 'reasoning' && typeof obj.text === 'string' && obj.text.length > 0;
+      const inspectionText = reasoningEvent
+        ? (this.#reasoningOverlapTail + obj.text).slice(-2000).toWellFormed()
+        : obj.text;
+      if (typeof inspectionText === 'string' && inspectionText.length > 0) {
         packets.push({
           modality: 'text',
           refKind: 'inline',
-          inlineData: obj.text,
+          inlineData: inspectionText,
         });
       }
       const chunkVerdict = await inspectFn({
@@ -382,14 +368,24 @@ export class StreamInspectSession {
       if (chunkVerdict.decision === 'redact') {
         if (this.#redactPolicy === 'strict-block') return this.#latchBlock(toBlockResult({ ...chunkVerdict, decision: 'block' }, 'MODERATION-STREAM-STRICT-REDACT'));
         try {
+          let redacted = (typeof chunkVerdict.redactedPayload === 'string' ? chunkVerdict.redactedPayload : '[REDACTED]').toWellFormed();
+          if (reasoningEvent && this.#reasoningOverlapTail) {
+            redacted = redacted.startsWith(this.#reasoningOverlapTail)
+              ? redacted.slice(this.#reasoningOverlapTail.length)
+              : '[REDACTED]';
+          }
           this.#events.replaceLast({
-            type: 'text',
-            text: (typeof chunkVerdict.redactedPayload === 'string' ? chunkVerdict.redactedPayload : '[REDACTED]').toWellFormed(),
+            ...(obj && typeof obj === 'object' ? obj : { type: 'text' }),
+            text: redacted,
             redacted: true,
           }, this.#maxPendingBytes, Buffer.byteLength(this.#pendingText, 'utf8'));
+          if (reasoningEvent) this.#reasoningOverlapTail = redacted.slice(-REASONING_EVENT_OVERLAP_CHARS);
         } catch {
           return this.#bufferLimitResult();
         }
+      }
+      if (reasoningEvent && chunkVerdict.decision !== 'redact') {
+        this.#reasoningOverlapTail = obj.text.slice(-REASONING_EVENT_OVERLAP_CHARS).toWellFormed();
       }
       // An event does not end the logical text stream. Its owned snapshot stays
       // at the original text offset until the preceding text can be released.
@@ -397,23 +393,7 @@ export class StreamInspectSession {
       return { blocked: false, heldBack: releaseChunks.length === 0, releaseChunks, verdict: chunkVerdict };
     }
 
-    const reasoning = Boolean(
-      text.length > 0
-      && rawChunk && typeof rawChunk === 'object'
-      && rawChunk.reasoning === true
-    );
-    if (reasoning) this.#reasoningActive = true;
-    let flushedChunks = [];
-    if (!reasoning && text.length > 0 && this.#reasoningActive) {
-      const flushed = await this.#flushReasoning(inspectFn);
-      if (flushed.blocked) return flushed;
-      flushedChunks = Array.isArray(flushed.releaseChunks) ? flushed.releaseChunks : [];
-    }
-    const result = await this.#pushTextChunk(text, rawChunk, inspectFn, { deferTextInspection });
-    if (flushedChunks.length) {
-      result.releaseChunks = [...flushedChunks, ...(Array.isArray(result.releaseChunks) ? result.releaseChunks : [])];
-    }
-    return result;
+    return this.#pushTextChunk(text, rawChunk, inspectFn, { deferTextInspection });
   }
 
   async #pushTextChunk(text, rawChunk, inspectFn, { deferTextInspection = false } = {}) {
@@ -537,6 +517,9 @@ export function extractAllFinalResultPackets(result) {
           }
         }
       }
+      if (typeof choice?.message?.reasoning_content === 'string' && choice.message.reasoning_content.length > 0) {
+        textParts.push(choice.message.reasoning_content);
+      }
     }
   }
   const combined = textParts.join('\n');
@@ -547,7 +530,7 @@ export function extractAllFinalResultPackets(result) {
 
 const INLINE_CHAT_RESPONSE_KEYS = new Set(['id', 'object', 'created', 'model', 'choices', 'usage']);
 const INLINE_CHAT_CHOICE_KEYS = new Set(['index', 'message', 'finish_reason']);
-const INLINE_CHAT_MESSAGE_KEYS = new Set(['role', 'content']);
+const INLINE_CHAT_MESSAGE_KEYS = new Set(['role', 'content', 'reasoning_content']);
 const INLINE_CONTENT_KEYS = new Set(['content', 'text', 'id', 'object', 'model', 'created', 'usage', 'role', 'type', 'finish_reason']);
 const INLINE_TEXT_KEYS = new Set(['text', 'id', 'object', 'model', 'created', 'usage', 'role', 'type', 'finish_reason']);
 
@@ -604,7 +587,12 @@ export function applyInlineResultRedaction(result, verdict) {
     }
     return {
       ...result,
-      choices: result.choices.map(c => (c?.message ? { ...c, message: { ...c.message, content: replacement } } : c)),
+      choices: result.choices.map(c => {
+        if (!c?.message) return c;
+        const message = { ...c.message, content: replacement };
+        if (typeof c.message.reasoning_content === 'string') message.reasoning_content = replacement;
+        return { ...c, message };
+      }),
     };
   }
   if (typeof result.text === 'string') {
