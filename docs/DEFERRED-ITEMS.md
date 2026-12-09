@@ -34,7 +34,7 @@
 
 ## D-04 · PDF 图片提取送审
 
-> **状态更新（2026-12-08）：** 完成——独立 Opt-In `AEGIS_SANDBOX_PDF_IMAGES`（须叠加 `AEGIS_SANDBOX_PDF_EXTRACT=1`）：沙箱逐页枚举 XObject 光栅图仅做字节搬运（PNG/JPEG/GIF/WebP 魔数白名单、单张 ≤ 4 MiB、≤ 8 张、聚合 ≤ 8 MiB），主进程按与顶层图片完全相同的完整解码管线校验并转包送审；拒绝面不收缩（inline image、矢量绘图、Form/Type3、附件、批注、主动动作、未知编码仍一律拒绝），未开启时行为与此前完全一致。真实沙箱回归（9 类拒绝形态 + 提取成功 + 媒体管线 + 真实 worker 三态）见[完成报告](./reviews/2026-12-08-pdf-images.md)。
+> **状态更新（2026-12-08）：** 完成——独立 Opt-In `AEGIS_SANDBOX_PDF_IMAGES`（须叠加 `AEGIS_SANDBOX_PDF_EXTRACT=1`）：沙箱逐页枚举 XObject 光栅图仅做字节搬运（PNG/JPEG/GIF/WebP 魔数白名单、单张 ≤ 4 MiB、≤ 8 张、聚合 ≤ 8 MiB），主进程按与顶层图片完全相同的完整解码管线校验并转包送审；拒绝面不收缩（inline image、矢量绘图、Form/Type3、附件、批注、主动动作、未知编码仍一律拒绝），未开启时行为与此前完全一致。真实沙箱回归（9 类拒绝形态 + 提取成功 + 媒体管线 + 真实 worker 三态）见[完成报告](./reviews/2026-12-08-pdf-images.md)。**循环审查修正（2026-12-09）**：`media.maxDocumentBytes` 此前无任何配置面（生产恒为 256 KiB 默认值，图片上限实际不可达），已纳入 media schema 并可显式调升；提取图片像素预算改为逐张扣减、超限即拒，见[循环审查报告](./reviews/2026-12-09-cyclic-review.md)。
 
 - **现状：** PDF 沙箱支持「纯文本 PDF」与「显式开启后的 XObject 光栅图提取送审」两种可校验形态；`Do` 操作符仅在图片模式下放行。
 - **前置条件：** 云端模式下提取图片的真实送审随 D-08 凭据联调统一验证；更多图像编码（JPX/CCITT 等）扩展须先补沙箱白名单与回归。
@@ -50,7 +50,7 @@
 
 ## D-06 · 水平 Worker Pool 与高并发部署策略
 
-> **状态更新（2026-12-09）：** 已完成——两个审查插件均支持 `AEGIS_WORKER_POOL_SIZE`（默认 `1`，上限 `8`，嵌入式 SDK 经 `workerPoolSize` 传入）的进程外水平池（默认零变化、仅本地 spawn 生效）。调度严格遵循 [上下文共享协议](./PROTOCOLS.md) §3：`streamId`（退化 `requestId`）FNV-1a 亲和固定单实例，实例内会话态（SC-1 摘要缓存）不跨实例；无键请求按最小在途分配，已启动实例在途 ≥ 2 时才唤醒休眠实例；每实例独立懒启动、独立 256-bit 服务 Token、独立 RSS 看门狗与空闲回收；实例回收后活跃流按协议回退语义自动重建。`/v1/metrics` 顶层字段保持主实例观测语义（Prometheus/Grafana 模板零改动），新增 `instances` 数组逐实例暴露 pid/RSS/在途/回收计数。回归与边界见[完成报告](./reviews/2026-12-09-worker-pool.md)。
+> **状态更新（2026-12-09）：** 已完成——两个审查插件均支持 `AEGIS_WORKER_POOL_SIZE`（默认 `1`，上限 `8`，嵌入式 SDK 经 `workerPoolSize` 传入）的进程外水平池（默认零变化、仅本地 spawn 生效）。调度严格遵循 [上下文共享协议](./PROTOCOLS.md) §3：`streamId`（退化 `requestId`）FNV-1a 亲和固定单实例，实例内会话态（SC-1 摘要缓存）不跨实例；无键请求按最小在途分配，已启动实例在途 ≥ 2 时才唤醒休眠实例；每实例独立懒启动、独立 256-bit 服务 Token、独立 RSS 看门狗与空闲回收；实例回收后活跃流按协议回退语义自动重建。`/v1/metrics` 顶层字段保持主实例观测语义（Prometheus/Grafana 模板零改动），新增 `instances` 数组逐实例暴露 pid/RSS/在途/回收计数。回归与边界见[完成报告](./reviews/2026-12-09-worker-pool.md)。**循环审查修正（同日）**：亲和键收窄为仅流阶段（单发轮次原被唯一 requestId 哈希散布、最小在途路径永不触发），世代检查改按亲和槽位 `getMetricsForAffinity` 观测，见[循环审查报告](./reviews/2026-12-09-cyclic-review.md)。
 
 - **现状：** 默认仍为每插件单进程外 Worker 实例（懒启动 + RSS 看门狗回收 + 空闲回收），池化为显式 Opt-In；默认并发上限 32 在途请求不变。
 - **前置条件：** 多实例调度与负载均衡、流/会话亲和性、跨实例告警与指标聚合、部署文档均已满足；真实高并发压测仍属云端联调范畴，按约定搁置。
@@ -58,7 +58,7 @@
 
 ## D-07 · OpenTelemetry 与生产级观测、多租户隔离
 
-> **状态更新（2026-12-09）：** 观测部分完成、多租户明确延期——`observability.otlpExporter`（默认关闭）以 OTLP/HTTP JSON 推送与 `/v1/metrics` 同源快照至自建 Collector（零 OTel SDK 依赖、分位以 gauge 输出不伪造 histogram、复用反代 DNS 固定/blockedOrigins/PQC TLS 出站、失败仅计数不阻断、Bearer 令牌隔离于 `gateway-observability` 密钥库单元）；`observability.propagateTraceparent`（默认关闭）提供 W3C traceparent 解析、`X-Aegis-Trace-Id` 回显与上游透传（不进审计与审查载荷）。**多租户隔离维持延期**：单租户环回定位，属产品化方向变更，不作为工程轮次实施。回归与边界见[完成报告](./reviews/2026-12-09-otel-observability.md)。
+> **状态更新（2026-12-09）：** 观测部分完成、多租户明确延期——`observability.otlpExporter`（默认关闭）以 OTLP/HTTP JSON 推送与 `/v1/metrics` 同源快照至自建 Collector（零 OTel SDK 依赖、分位以 gauge 输出不伪造 histogram、复用反代 DNS 固定/blockedOrigins/PQC TLS 出站、失败仅计数不阻断、Bearer 令牌隔离于 `gateway-observability` 密钥库单元）；`observability.propagateTraceparent`（默认关闭）提供 W3C traceparent 解析、`X-Aegis-Trace-Id` 回显与上游透传（不进审计与审查载荷）。**多租户隔离维持延期**：单租户环回定位，属产品化方向变更，不作为工程轮次实施。回归与边界见[完成报告](./reviews/2026-12-09-otel-observability.md)。**循环审查修正（同日）**：运行期开启导出器改为慢速轮询热生效（原需重启）、worker RSS 字段名对齐 `lastWorkerRssBytes`（原指标永不输出），见[循环审查报告](./reviews/2026-12-09-cyclic-review.md)。
 
 - **现状：** Prometheus 拉取、OTLP 推送与 W3C 追踪上下文三种观测出口并存且同源；导出与传播均为显式 Opt-In，默认零变化。
 - **前置条件：** 多租户如未来立项，须先定义租户模型（密钥命名空间、策略分片、审计隔离），作为独立设计轮执行。

@@ -74,9 +74,9 @@
 - **引用轮**：后续 combined 轮携带 `inputDigestRef: cacheId` 而非全文；服务端校验 `(cacheId, requestId)` 匹配后以缓存摘要联合判定。**引用不改变检查范围**（`I-2`）：摘要文本在引用轮与注册轮语义等同。
 - **并发隔离**（`I-6`）：缓存条目绑定 `(cacheId, requestId)`；并发流各自独立；沿用既有 ContextVar 请求隔离。
 - **生命周期与失效**：
-  - 流结束（`stream_end` 完成 / block / abort）立即清除对应条目——缓存**只在单流生命周期内有效**，不引入跨请求复用与其失效问题；
-  - 容量上限（如 1024 条，LRU 逐出即引用失效）；
-  - **Worker 重启**：缓存随进程消失。网关持有 Worker 世代（pid + 启动 token），检测到世代变化后将该流**回退为注册轮语义**（下一轮重传全文并重新注册），不产生跨世代引用（`I-4`：回退到重传而非跳过）；
+  - 引用轮到达 `stream_end`（或非流式 `combined` 完成轮）时清除该请求的全部条目——缓存**只在单流生命周期内有效**，不引入跨请求复用与其失效问题；`stream_chunk` 阶段的 block/abort 路径不主动清除（2026-12-09 循环审查澄清的实现边界），由 LRU 1024 容量兜底，且注册条目受相关存储的 16 KiB 摘要上限约束，理论留存上界约 16 MiB；
+  - 容量上限（1024 条，LRU 逐出即引用失效）；
+  - **Worker 重启**：缓存随进程消失。网关持有 Worker 世代（pid + 启动 token），检测到世代变化后将该流**回退为注册轮语义**（下一轮重传全文并重新注册），不产生跨世代引用（`I-4`：回退到重传而非跳过）。池化部署下世代观测按亲和槽位进行（`getMetricsForAffinity`），见 §3 实施落点；
   - **miss**：引用轮在服务端 miss（理论上仅发生于世代错位或缺陷）一律 **Fail-Closed 阻断**并带 `MODERATION-DIGEST-MISS` 规则号，网关收到该信号即重建注册轮。
 - **入口剥离**：`digestCacheId` / `inputDigestRef` 列入内部控制字段，`sanitizeRawStreamChunk` 与 `/v1/inspect` 入口同步剥离（`I-3`）。
 - **收益边界**：仅减少 IPC 字节数，不减少联合判定语义；灰区 / Canary / 云后端继续收到等同文本。
@@ -107,3 +107,4 @@ LA-1 与 SC-1 的共享状态均为**单实例会话态**（流内快照与单�
 - 2026-12-09：LA-1 实施落地（rule-fence 快照生产、llm-guard 只读消费与 `W_eff` 缩减、redact 延迟规则、终局轮忽略、入口剥离既有字段复用）；`deduplicateUpstreamHoldback` 恢复实际缩减语义。
 - 2026-12-09：SC-1 实施落地（`streaming.reuseInputDigest` 显式开关、注册 / 引用轮、`stream_end` 释放与 carried entry、LRU 1024 容量、入口 payload 级剥离、miss 同轮重注册回退）；`MODERATION-DIGEST-MISS` Fail-Closed 固化。
 - 2026-12-09：§3 约束随 D-06 水平 Worker 池落地（`AEGIS_WORKER_POOL_SIZE` Opt-In、FNV-1a 流亲和分片、按最小在途的无键分配与压力唤醒、逐实例看门狗与回收、聚合指标兼容）。
+- 2026-12-09（循环审查修正）：池亲和收窄为仅流阶段（单发轮次按最小在途，低流量收敛单实例）；世代观测改为按亲和槽位 `getMetricsForAffinity`；本节生命周期措辞与实现对齐（chunk 阶段 block/abort 依赖 LRU 兜底，条目 ≤ 16 KiB）。
