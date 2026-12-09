@@ -604,7 +604,8 @@ def _read_bounded_with_deadline(
 
 
 # Test-only injection hook. Production callers must pass None; a custom requester
-# bypasses the stdlib TLS context and is mutually exclusive with the Aliyun policy.
+# bypasses both the stdlib TLS context and DNS pinning, and is mutually exclusive
+# with the Aliyun TLS policy.
 HttpRequester = Callable[..., Tuple[int, Dict[str, str], bytes]]
 
 

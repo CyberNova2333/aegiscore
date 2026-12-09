@@ -17,7 +17,7 @@
   - 仍使用 TLS 1.3、证书/主机名校验、DNS 固定与禁止重定向。
 - 其他上游、OTLP、告警、本地 Guard 等出站不传该策略，保持混合组。
 - Worker 的 `sanitizedEngineEnv` 在启动期校验并只转发 `required`/`x25519`；Python 侧再次校验，非法值 fail-closed。
-- 自定义 `http_requester` 与该 TLS 例外互斥；该参数已明确标注为 test-only 注入钩子，生产必须保持 `None`。
+- 自定义 `http_requester` 与该 TLS 例外互斥；该参数已明确标注为 test-only 注入钩子，会同时绕过 TLS 上下文与 DNS 固定/重绑定防护，生产必须保持 `None`。
 - `create_outbound_tls_context` 的经典 X25519 组需要显式 `allow_aliyun_compat=True`；生产仅由 `_outbound_tls_group` 通过主机/环境门禁后传入。
 
 ## 实测证据

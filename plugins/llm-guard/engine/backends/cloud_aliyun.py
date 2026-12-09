@@ -273,6 +273,7 @@ def _aliyun_tls_policy() -> Optional[str]:
 
 def _call_aliyun_action(
     # http_requester is a test-only injection hook; production must leave it None.
+    # It bypasses both the stdlib TLS context and DNS pinning.
     endpoint_url: str,
     *,
     action: str,
