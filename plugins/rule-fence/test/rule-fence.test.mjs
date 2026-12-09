@@ -1057,3 +1057,51 @@ test('rule-fence: inspects input_text/output_text and tool_calls and fails close
     for (const fn of cleanups.reverse()) await fn?.();
   }
 });
+
+test('rule-fence: worker pool spreads affinity streams across slots and keeps single-instance semantics for validateRegexes', { timeout: 40_000 }, async () => {
+  const fnv1a32 = value => {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < value.length; i += 1) {
+      hash ^= value.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash >>> 0;
+  };
+  const pickKeyFor = slotIndex => {
+    for (let n = 0; n < 10000; n += 1) {
+      const key = `fence-pool-stream-${n}`;
+      if (fnv1a32(key) % 2 === slotIndex) return key;
+    }
+    throw new Error('no key found');
+  };
+  const streamA = pickKeyFor(0);
+  const streamB = pickKeyFor(1);
+
+  const { createRuleFenceClient } = await import('../src/service-manager.mjs');
+  const client = createRuleFenceClient({ spawnService: true, timeoutMs: 8000, poolSize: 2 });
+  try {
+    await client.ensureRunning();
+    const cfg = { enabled: true };
+    const reqBase = {
+      protocolVersion: 2,
+      stage: 'stream_chunk',
+      route: '/v1/inspect',
+      modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: 'plain stream text' }],
+    };
+    const a = await client.inspect({ ...reqBase, streamId: streamA, requestId: 'fence-a', payload: { text: 'plain stream text' } }, cfg);
+    assert.equal(a.verdict.decision, 'allow', JSON.stringify(a.verdict));
+    const b = await client.inspect({ ...reqBase, streamId: streamB, requestId: 'fence-b', payload: { text: 'plain stream text' } }, cfg);
+    assert.equal(b.verdict.decision, 'allow', JSON.stringify(b.verdict));
+    const metrics = client.getMetrics();
+    assert.equal(metrics.poolSize, 2);
+    assert.equal(metrics.instances.filter(i => i.running).length, 2, 'both fence slots must be running');
+    const pids = metrics.instances.map(i => i.pid).filter(pid => Number.isInteger(pid));
+    assert.equal(new Set(pids).size, 2);
+    // Regex validation stays a primary-slot configuration operation.
+    const validation = await client.validateRegexes(['^safe-[0-9]+$']);
+    assert.equal(validation.ok, true, JSON.stringify(validation));
+  } finally {
+    await client.close();
+    assert.equal(client.isClosed(), true);
+  }
+});

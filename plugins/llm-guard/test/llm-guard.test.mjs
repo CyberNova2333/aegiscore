@@ -958,3 +958,74 @@ test('llm-guard: SC-1 digest registration and reference round-trip against the r
     await client.close();
   }
 });
+
+test('llm-guard: worker pool pins stream affinity, wakes both slots, and aggregates metrics', { timeout: 40_000 }, async () => {
+  // Same FNV-1a as the pool scheduler: choose keys that deterministically
+  // land on different slots so both workers wake.
+  const fnv1a32 = value => {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < value.length; i += 1) {
+      hash ^= value.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash >>> 0;
+  };
+  const pickKeyFor = slotIndex => {
+    for (let n = 0; n < 10000; n += 1) {
+      const key = `pool-stream-${n}`;
+      if (fnv1a32(key) % 2 === slotIndex) return key;
+    }
+    throw new Error('no key found');
+  };
+  const streamA = pickKeyFor(0);
+  const streamB = pickKeyFor(1);
+  assert.notEqual(streamA, streamB);
+
+  const client = createModerationEngineClient({ spawnService: true, timeoutMs: 12000, poolSize: 2 });
+  try {
+    await client.ensureRunning();
+    const cfg = { mode: 'local-only', policyProfile: 'balanced' };
+    const reqBase = {
+      protocolVersion: 2,
+      stage: 'stream_chunk',
+      route: '/v1/chat/completions',
+      modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: 'chunk text' }],
+    };
+    // Stream A registers its digest, then keeps referencing it: every round
+    // must hit the pinned instance's cache (SC-1 affinity).
+    const registerA = await client.inspect({
+      ...reqBase, streamId: streamA, requestId: 'pool-req-a',
+      payload: { chunk: 'chunk text', inputDigest: 'shared seed digest for stream A', digestCacheId: 'pool-cache-a' },
+    }, cfg);
+    assert.equal(registerA.verdict.decision, 'allow', JSON.stringify(registerA.verdict));
+    for (let round = 0; round < 3; round += 1) {
+      const refA = await client.inspect({
+        ...reqBase, streamId: streamA, requestId: 'pool-req-a',
+        payload: { chunk: `round ${round}`, inputDigestRef: 'pool-cache-a' },
+      }, cfg);
+      assert.equal(refA.verdict.decision, 'allow', `stream A reference round ${round}: ${JSON.stringify(refA.verdict)}`);
+    }
+    // A second affinity stream wakes the other slot; both instances run.
+    const registerB = await client.inspect({
+      ...reqBase, streamId: streamB, requestId: 'pool-req-b',
+      payload: { chunk: 'chunk text', inputDigest: 'seed digest for stream B', digestCacheId: 'pool-cache-b' },
+    }, cfg);
+    assert.equal(registerB.verdict.decision, 'allow', JSON.stringify(registerB.verdict));
+    const refB = await client.inspect({
+      ...reqBase, streamId: streamB, requestId: 'pool-req-b',
+      payload: { chunk: 'b round', inputDigestRef: 'pool-cache-b' },
+    }, cfg);
+    assert.equal(refB.verdict.decision, 'allow', JSON.stringify(refB.verdict));
+
+    const metrics = client.getMetrics();
+    assert.equal(metrics.poolSize, 2);
+    assert.equal(metrics.instances.length, 2);
+    assert.equal(metrics.instances.filter(i => i.running).length, 2, 'both affinity slots must be running');
+    assert.ok(metrics.running === true);
+    const pids = metrics.instances.map(i => i.pid).filter(pid => Number.isInteger(pid));
+    assert.equal(new Set(pids).size, 2, 'the two slots must be distinct worker processes');
+  } finally {
+    await client.close();
+    assert.equal(client.isClosed(), true);
+  }
+});

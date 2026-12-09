@@ -18,7 +18,7 @@
 - **全功能网关接入模式**
   - **独立审查 API**：`POST /v1/inspect`、`POST /v1/inspect/stream`、OpenAI 兼容 `POST /v1/moderations`。
   - **OpenAI 兼容文本反向代理**：`POST /v1/chat/completions`（非流式自动脱敏/阻断；流式 SSE 滑动扣留窗口支持 `holdbackChars` 路由级覆盖，默认双阶段独立安全窗口，显式开启 `deduplicateUpstreamHoldback` 后按[上下文共享协议](./docs/PROTOCOLS.md) LA-1 以只读前瞻快照收缩第二阶段窗口（检查范围只增不减、快照永不参与释放），发现跨分片违规立即中止上游并下发 `finish_reason: "content_filter"`，避免违规尾部泄漏）；`proxy-contract.mjs` 同时提供显式 `normalizeChatCompletionRequest(..., { allowMultimodalInputs: true })` 受控内联光栅图白名单能力。
-  - **可观测性与 Worker 看门狗自愈**：管理员端点 `GET /v1/metrics` 输出请求延迟 `p50/p95/p99` 分位数与 Worker 状态，支持 `?format=prometheus` 导出；Node 服务管理器按 `AEGIS_WORKER_MAX_RSS_MB`（默认 `512`）在空闲期自动平滑回收超限 Python Worker。
+  - **可观测性与 Worker 看门狗自愈**：管理员端点 `GET /v1/metrics` 输出请求延迟 `p50/p95/p99` 分位数与 Worker 状态，支持 `?format=prometheus` 导出；Node 服务管理器按 `AEGIS_WORKER_MAX_RSS_MB`（默认 `512`）在空闲期自动平滑回收超限 Python Worker。设置 `AEGIS_WORKER_POOL_SIZE`（默认 `1`，上限 `8`）可为每插件启用水平 Worker 池：流请求按 `streamId` FNV-1a 亲和固定到单实例（会话态不跨实例），无键请求按最小在途分配并在压力下唤醒休眠实例；实例回收后活跃流按协议回退语义自动重建，`/v1/metrics` 新增 `instances` 数组逐实例暴露 pid/RSS/在途。
   - **Node.js 嵌入式 SDK**：直接引入 `@aegis-core/gateway` 的 `startAegisDaemon` / `createModerationDispatchPipeline`。
 - **全局 / 指定渠道 / 指定会话自动阈值告警**
   - 基于 `node:sqlite` 滑动时间窗统计所有命中决策（`block` / `escalate` / 可选 `redact`），支持分别配置**全局规则**、**指定渠道规则 (`channelRules`)** 与**指定会话规则 (`conversationRules`)**，每条规则可独立设定**统计时间窗（10 秒～24 小时）**、**触发阈值**、**防风暴冷却期**与定向通知目标。

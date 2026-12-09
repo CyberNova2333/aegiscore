@@ -220,7 +220,107 @@ export function buildFailClosedModerationVerdict(stage, reason, { ruleId = 'MODE
   }, { stage });
 }
 
-export function createModerationEngineClient({
+export function createModerationEngineClient(options = {}) {
+  const rawPool = options.poolSize !== undefined && options.poolSize !== null
+    ? options.poolSize
+    : (Number.isInteger(Number(process.env.AEGIS_WORKER_POOL_SIZE)) ? Number(process.env.AEGIS_WORKER_POOL_SIZE) : 1);
+  const poolSize = Number.isInteger(rawPool) && rawPool > 1 ? Math.min(8, rawPool) : 1;
+  // Pools apply to spawned loopback workers only: external baseUrl services
+  // and in-process transports are managed by their deployment owner.
+  const poolable = poolSize > 1 && !options.baseUrl && options.spawnService !== false && typeof options.inspectTransport !== 'function';
+  if (!poolable) return createSingleModerationWorkerClient(options);
+
+  // Horizontal worker pool (D-06). Per the context-sharing protocol (§3), one
+  // stream's rounds stay pinned to one instance: pickSlot routes by an
+  // affinity key (streamId, falling back to requestId) so in-instance session
+  // state (SC-1 digest cache) never goes cross-instance. Unkeyed requests
+  // spread across started slots by least in-flight, waking dormant slots only
+  // under spawn pressure. Every slot is a full single-worker client, so lazy
+  // start, the RSS watchdog and idle recycling keep their exact semantics.
+  const slots = Array.from({ length: poolSize }, () => createSingleModerationWorkerClient({ ...options }));
+
+  function pickSlot(affinityKey) {
+    if (typeof affinityKey === 'string' && affinityKey) {
+      return slots[fnv1a32(affinityKey) % slots.length];
+    }
+    let bestStarted = null;
+    for (const slot of slots) {
+      const m = slot.getMetrics();
+      if (!m.running) continue;
+      if (!bestStarted || m.inFlight < bestStarted.metrics.inFlight) bestStarted = { slot, metrics: m };
+    }
+    if (bestStarted) {
+      if (bestStarted.metrics.inFlight >= WORKER_SPAWN_PRESSURE) {
+        for (const slot of slots) {
+          if (!slot.getMetrics().running) return slot;
+        }
+      }
+      return bestStarted.slot;
+    }
+    return slots[0];
+  }
+
+  return Object.freeze({
+    async ensureRunning({ signal } = {}) { return slots[0].ensureRunning({ signal }); },
+    async inspect(inspectRequest, config, { signal } = {}) {
+      const key = (typeof inspectRequest?.streamId === 'string' && inspectRequest.streamId)
+        || (typeof inspectRequest?.requestId === 'string' && inspectRequest.requestId)
+        || null;
+      return pickSlot(key).inspect(inspectRequest, config, { signal });
+    },
+    async getHealth({ signal } = {}) { return slots[0].getHealth({ signal }); },
+    async checkWorkerMemory({ signal } = {}) {
+      let checked = false;
+      let recycled = false;
+      let deferred = false;
+      let rssBytes = 0;
+      for (const slot of slots) {
+        const res = await slot.checkWorkerMemory({ signal });
+        checked = checked || res.checked === true;
+        recycled = recycled || res.recycled === true;
+        deferred = deferred || res.deferred === true;
+        rssBytes = Math.max(rssBytes, res.rssBytes || 0);
+      }
+      return { checked, recycled, deferred, rssBytes };
+    },
+    getMetrics() {
+      const list = slots.map(slot => slot.getMetrics());
+      const primary = list[0];
+      return {
+        ...primary,
+        running: list.some(m => m.running === true),
+        inFlight: list.reduce((acc, m) => acc + (m.inFlight || 0), 0),
+        recycleCount: list.reduce((acc, m) => acc + (m.recycleCount || 0), 0),
+        pendingRecycle: list.some(m => m.pendingRecycle === true),
+        poolSize: slots.length,
+        instances: list.map((m, index) => ({
+          index,
+          running: m.running === true,
+          pid: m.pid ?? null,
+          inFlight: m.inFlight || 0,
+          recycleCount: m.recycleCount || 0,
+          rssBytes: m.lastWorkerRssBytes || 0,
+        })),
+      };
+    },
+    async close() { await Promise.all(slots.map(slot => slot.close())); },
+    isClosed: () => slots.every(slot => slot.isClosed()),
+    getBaseUrl: () => slots[0].getBaseUrl?.() ?? null,
+  });
+}
+
+const WORKER_SPAWN_PRESSURE = 2;
+
+function fnv1a32(value) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+function createSingleModerationWorkerClient({
   baseUrl = null,
   pythonPath = process.env.AEGIS_PYTHON_PATH?.trim() || (process.platform === 'win32' ? 'python' : 'python3'),
   host = '127.0.0.1',

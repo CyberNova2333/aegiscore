@@ -380,6 +380,7 @@ export async function apply(ctx, cfg = {}) {
     inspectTransport: cfg.inspectTransport || null,
     maxWorkerRssBytes: cfg.maxWorkerRssBytes,
     rssCheckIntervalMs: cfg.rssCheckIntervalMs,
+    poolSize: cfg.workerPoolSize,
   });
 
   ctx.effect(() => async () => {

@@ -293,6 +293,7 @@ function printHelp() {
     AEGIS_UPSTREAM_API_KEY         转发至上游 LLM 的 Bearer 密钥
     AEGIS_PYTHON_PATH              指定链接支持 X25519MLKEM768 的 OpenSSL 3.5+ 的 Python 解释器路径
     AEGIS_WORKER_MAX_RSS_MB        Worker 进程 RSS 看门狗阈值 (默认 512，0 表示关闭)
+    AEGIS_WORKER_POOL_SIZE         每插件进程外 Worker 实例数 (默认 1，上限 8；按 streamId 亲和分片，仅对本地 spawn 生效)
     AEGIS_FENCE_USE_RE2            设为 1 启用可选 google-re2 线性正则后端 (需安装 .[regex])
     AEGIS_SANDBOX_PDF_EXTRACT      设为 1 启用受限 -B -I 子进程纯文本 PDF 沙箱 (需安装 .[pdf])
 `);

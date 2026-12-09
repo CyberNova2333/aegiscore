@@ -252,6 +252,7 @@ export async function apply(ctx, cfg = {}) {
     blockedOrigins: cfg.blockedOrigins || [],
     maxWorkerRssBytes: cfg.maxWorkerRssBytes,
     rssCheckIntervalMs: cfg.rssCheckIntervalMs,
+    poolSize: cfg.workerPoolSize,
   });
   // Register ownership before callbacks or eager startup can fail mounting.
   ctx.effect(() => async () => {

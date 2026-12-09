@@ -168,7 +168,104 @@ function terminateChild(proc) {
   });
 }
 
-export function createRuleFenceClient({
+export function createRuleFenceClient(options = {}) {
+  const rawPool = options.poolSize !== undefined && options.poolSize !== null
+    ? options.poolSize
+    : (Number.isInteger(Number(process.env.AEGIS_WORKER_POOL_SIZE)) ? Number(process.env.AEGIS_WORKER_POOL_SIZE) : 1);
+  const poolSize = Number.isInteger(rawPool) && rawPool > 1 ? Math.min(8, rawPool) : 1;
+  const poolable = poolSize > 1 && !options.baseUrl && options.spawnService !== false && typeof options.inspectTransport !== 'function';
+  if (!poolable) return createSingleRuleFenceWorkerClient(options);
+
+  // Horizontal worker pool (D-06), mirroring the moderation engine pool: one
+  // stream stays pinned to one instance (context-sharing protocol §3), unkeyed
+  // requests spread by least in-flight, and dormant slots wake only under
+  // spawn pressure. Each slot is a full single-worker client with unchanged
+  // lazy-start, watchdog and idle-recycle semantics.
+  const slots = Array.from({ length: poolSize }, () => createSingleRuleFenceWorkerClient({ ...options }));
+
+  function pickSlot(affinityKey) {
+    if (typeof affinityKey === 'string' && affinityKey) {
+      return slots[fnv1a32(affinityKey) % slots.length];
+    }
+    let bestStarted = null;
+    for (const slot of slots) {
+      const m = slot.getMetrics();
+      if (!m.running) continue;
+      if (!bestStarted || m.inFlight < bestStarted.metrics.inFlight) bestStarted = { slot, metrics: m };
+    }
+    if (bestStarted) {
+      if (bestStarted.metrics.inFlight >= RULE_FENCE_SPAWN_PRESSURE) {
+        for (const slot of slots) {
+          if (!slot.getMetrics().running) return slot;
+        }
+      }
+      return bestStarted.slot;
+    }
+    return slots[0];
+  }
+
+  return Object.freeze({
+    async ensureRunning({ signal } = {}) { return slots[0].ensureRunning({ signal }); },
+    async inspect(inspectRequest, config, { signal } = {}) {
+      const key = (typeof inspectRequest?.streamId === 'string' && inspectRequest.streamId)
+        || (typeof inspectRequest?.requestId === 'string' && inspectRequest.requestId)
+        || null;
+      return pickSlot(key).inspect(inspectRequest, config, { signal });
+    },
+    // Regex validation is a global configuration operation: always the primary slot.
+    async validateRegexes(patterns, { signal } = {}) { return slots[0].validateRegexes(patterns, { signal }); },
+    async getHealth({ signal } = {}) { return slots[0].getHealth({ signal }); },
+    async checkWorkerMemory({ signal } = {}) {
+      let checked = false;
+      let recycled = false;
+      let deferred = false;
+      let rssBytes = 0;
+      for (const slot of slots) {
+        const res = await slot.checkWorkerMemory({ signal });
+        checked = checked || res.checked === true;
+        recycled = recycled || res.recycled === true;
+        deferred = deferred || res.deferred === true;
+        rssBytes = Math.max(rssBytes, res.rssBytes || 0);
+      }
+      return { checked, recycled, deferred, rssBytes };
+    },
+    getMetrics() {
+      const list = slots.map(slot => slot.getMetrics());
+      const primary = list[0];
+      return {
+        ...primary,
+        running: list.some(m => m.running === true),
+        inFlight: list.reduce((acc, m) => acc + (m.inFlight || 0), 0),
+        recycleCount: list.reduce((acc, m) => acc + (m.recycleCount || 0), 0),
+        pendingRecycle: list.some(m => m.pendingRecycle === true),
+        poolSize: slots.length,
+        instances: list.map((m, index) => ({
+          index,
+          running: m.running === true,
+          pid: m.pid ?? null,
+          inFlight: m.inFlight || 0,
+          recycleCount: m.recycleCount || 0,
+          rssBytes: m.lastWorkerRssBytes || 0,
+        })),
+      };
+    },
+    async close() { await Promise.all(slots.map(slot => slot.close())); },
+    isClosed: () => slots.every(slot => slot.isClosed()),
+  });
+}
+
+const RULE_FENCE_SPAWN_PRESSURE = 2;
+
+function fnv1a32(value) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+function createSingleRuleFenceWorkerClient({
   baseUrl = null,
   pythonPath = process.env.AEGIS_PYTHON_PATH?.trim() || (process.platform === 'win32' ? 'python' : 'python3'),
   host = '127.0.0.1',
