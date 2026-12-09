@@ -178,6 +178,12 @@ test('shared: network-policy SSRF classifier and moderation/fence configs', () =
     upstreamProxy: { allowMultimodalInputs: 'yes' },
   });
   assert.equal(modMmFalsy.upstreamProxy.allowMultimodalInputs, false);
+  // M-4 (2026-12-09 cyclic review): maxDocumentBytes is part of the media
+  // schema — default 256 KiB, clamped to 16 KiB..32 MiB, non-numeric fallback.
+  assert.equal(modCfg.media.maxDocumentBytes, 256 * 1024);
+  assert.equal(validateModerationConfig({ media: { maxDocumentBytes: 8 * 1024 * 1024 } }).media.maxDocumentBytes, 8 * 1024 * 1024);
+  assert.equal(validateModerationConfig({ media: { maxDocumentBytes: 1 } }).media.maxDocumentBytes, 16 * 1024);
+  assert.equal(validateModerationConfig({ media: { maxDocumentBytes: 'big' } }).media.maxDocumentBytes, 256 * 1024);
 
   const fenceCfg = validateFenceConfig({ blockedKeywords: ['forbidden-term'], outputSecretAction: 'redact' });
   assert.deepEqual(fenceCfg.blockedKeywords, ['forbidden-term']);

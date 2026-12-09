@@ -239,6 +239,61 @@ class PdfSandboxHandoffTests(unittest.TestCase):
                     allow_remote_cloud=False,
                 )
 
+    @unittest.skipUnless(_HAS_PILLOW, "Pillow optional")
+    def test_pdf_image_pixel_budget_is_enforced_before_later_decodes(self):
+        # M-5 (2026-12-09 cyclic review): each extracted image must be verified
+        # against the REMAINING shared pixel budget, not the full budget. The
+        # previous shape decoded every image first and reconciled the aggregate
+        # only afterwards, letting one small PDF force N large decodes before an
+        # inevitable rejection. Three 1x1 images against a 2-pixel budget must
+        # fail on the third image at the dimension gate (MODERATION-IMAGE-PIXELS)
+        # — the same rule a top-level oversize image raises — instead of paying
+        # for all decodes and failing the aggregate check afterwards.
+        from engine import media_sanitizer
+
+        three = [
+            {"name": f"Im{i}", "data": base64.b64encode(png()).decode("ascii")}
+            for i in range(3)
+        ]
+        fake_proc = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=json.dumps({"ok": True, "text": "OK", "images": three}).encode("utf-8"),
+            stderr=b"",
+        )
+        doc_packet = packet(b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n", "application/pdf", "document")
+        verify_calls = {"dims": 0}
+        real_verify = media_sanitizer._verify_raster
+
+        def counting_verify(raw, mime, max_pixels, caps):
+            verify_calls["dims"] += 1
+            return real_verify(raw, mime, max_pixels, caps)
+
+        with patch.dict(os.environ, {"AEGIS_SANDBOX_PDF_EXTRACT": "1", "AEGIS_SANDBOX_PDF_IMAGES": "1"}), \
+             patch.object(doc_sandbox.subprocess, "run", return_value=fake_proc), \
+             patch.object(media_sanitizer, "_verify_raster", side_effect=counting_verify):
+            with self.assertRaises(MediaValidationError) as ctx:
+                sanitize_modality_packets(
+                    [doc_packet],
+                    media_cfg={"maxImagePixels": 2, "maxDocumentBytes": 64 * 1024},
+                    allow_remote_cloud=False,
+                )
+        self.assertEqual(ctx.exception.rule_id, "MODERATION-IMAGE-PIXELS")
+        self.assertEqual(verify_calls["dims"], 3, "the third image must be rejected at its own dimension gate")
+
+        # Control: the same three images fit a 3-pixel budget and all decode.
+        verify_calls["dims"] = 0
+        with patch.dict(os.environ, {"AEGIS_SANDBOX_PDF_EXTRACT": "1", "AEGIS_SANDBOX_PDF_IMAGES": "1"}), \
+             patch.object(doc_sandbox.subprocess, "run", return_value=fake_proc), \
+             patch.object(media_sanitizer, "_verify_raster", side_effect=counting_verify):
+            sanitized = sanitize_modality_packets(
+                [doc_packet],
+                media_cfg={"maxImagePixels": 3, "maxDocumentBytes": 64 * 1024},
+                allow_remote_cloud=False,
+            )
+        self.assertEqual(verify_calls["dims"], 3)
+        self.assertEqual(len([p for p in sanitized if p.modality == "image"]), 3)
+
     def test_sandbox_stdout_locale_env_stderr_and_concurrency_contract(self):
         result = subprocess.CompletedProcess([], 0, stdout=b'{"ok":true,"text":"checked"}')
         with patch.dict(os.environ, {"SystemRoot": "C:\\Windows", "WINDIR": "C:\\Windows", "SECRET": "must-not-propagate"}), patch.object(doc_sandbox.subprocess, "run", return_value=result) as run:

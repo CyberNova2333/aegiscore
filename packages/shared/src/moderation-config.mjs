@@ -139,6 +139,7 @@ export const DEFAULT_MODERATION_CONFIG = Object.freeze({
   media: Object.freeze({
     maxImageBytes: 20 * 1024 * 1024,
     maxImagePixels: 4096 * 4096,
+    maxDocumentBytes: 256 * 1024,
     maxAudioSec: 180,
     maxVideoSec: 120,
     maxVideoFrames: 16,
@@ -449,6 +450,12 @@ export function validateModerationConfig(raw = {}, { blockedOrigins = [] } = {})
     media: Object.freeze({
       maxImageBytes: clampInt(rawMedia.maxImageBytes, 1024, 32 * 1024 * 1024, DEFAULT_MODERATION_CONFIG.media.maxImageBytes),
       maxImagePixels: clampInt(rawMedia.maxImagePixels, 1024, 32_000_000, DEFAULT_MODERATION_CONFIG.media.maxImagePixels),
+      // M-4 (2026-12-09 cyclic review): the PDF sandbox previously read a
+      // `maxDocumentBytes` key that no configuration surface could set, capping
+      // every deployment at the 256 KiB default. The key is now part of the
+      // media schema so the document inspection ceiling can be raised
+      // explicitly alongside the PDF image-extraction opt-in.
+      maxDocumentBytes: clampInt(rawMedia.maxDocumentBytes, 16 * 1024, 32 * 1024 * 1024, DEFAULT_MODERATION_CONFIG.media.maxDocumentBytes),
       maxAudioSec: clampInt(rawMedia.maxAudioSec, 5, 600, DEFAULT_MODERATION_CONFIG.media.maxAudioSec),
       maxVideoSec: clampInt(rawMedia.maxVideoSec, 5, 300, DEFAULT_MODERATION_CONFIG.media.maxVideoSec),
       maxVideoFrames: clampInt(rawMedia.maxVideoFrames, 1, 32, DEFAULT_MODERATION_CONFIG.media.maxVideoFrames),

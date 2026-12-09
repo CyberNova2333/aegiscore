@@ -471,11 +471,18 @@ def _extract_document_content(
                 fail_closed=True,
             ) from exc
         extracted_images: List[SanitizedPacket] = []
+        # M-5 (2026-12-09 cyclic review): enforce the shared pixel budget
+        # BEFORE each decode, decrementing per image. The previous shape verified
+        # every image against the full budget and only reconciled the aggregate
+        # afterwards, letting one small document force N large decodes before
+        # the eventual rejection (budget-before-work invariant restored).
+        pixel_budget = max(0, int(remaining_pixels))
         for name, data in content.images:
             # Extracted images pass through the exact same raster pipeline as
             # top-level image packets (magic, dimensions, single frame, Pillow
             # verify/load); any failure rejects the whole document.
-            width, height = _verify_raster(data, None, remaining_pixels, caps)
+            width, height = _verify_raster(data, None, pixel_budget, caps)
+            pixel_budget -= width * height
             extracted_images.append(SanitizedPacket(
                 modality="image",
                 ref_kind="inline",
