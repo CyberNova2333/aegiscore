@@ -1033,8 +1033,11 @@ export async function apply(ctx, cfg = {}) {
           ? ensureWellFormedUtf16(output.text)
           : '';
         const reasoningEvent = output.type === 'reasoning';
+        if (reasoningEvent && state.reasoningTail.length + captionText.length > 2000) {
+          return failStream(meta, 'FENCE-STREAM-REASONING-OVERSIZED', 'Reasoning event exceeded the bounded inspection window.');
+        }
         const reasoningContext = reasoningEvent && state.reasoningTail
-          ? (state.reasoningTail + captionText).slice(-2000)
+          ? (state.reasoningTail + captionText).toWellFormed()
           : captionText;
         if (reasoningContext) {
           const req = buildContentInspectRequest({
@@ -1082,7 +1085,7 @@ export async function apply(ctx, cfg = {}) {
             state.anyRedacted = true;
           }
           if (reasoningEvent) {
-            state.reasoningTail = (mediaEvent.text || '').slice(-REASONING_OVERLAP_CHARS).toWellFormed();
+            state.reasoningTail = (state.reasoningTail + (mediaEvent.text || '')).slice(-REASONING_OVERLAP_CHARS).toWellFormed();
           }
           if (verdict.decision !== 'allow') {
             state.lastNonAllowVerdict = pickHigherVerdict(state.lastNonAllowVerdict, verdict);
@@ -1108,6 +1111,7 @@ export async function apply(ctx, cfg = {}) {
       const chunkText = typeof output?.text === 'string'
         ? output.text
         : (typeof output === 'string' ? output : '');
+      if (chunkText.length > 0) state.reasoningTail = '';
       const incomingRedacted = Boolean(output && typeof output === 'object' && output.redacted === true);
 
       if (!chunkText.length) {

@@ -349,8 +349,16 @@ export class StreamInspectSession {
         });
       }
       const reasoningEvent = obj.type === 'reasoning' && typeof obj.text === 'string' && obj.text.length > 0;
+      if (reasoningEvent && this.#reasoningOverlapTail.length + obj.text.length > 2000) {
+        return this.#latchBlock(toBlockResult({
+          protocolVersion: 2, decision: 'block', failClosed: true,
+          ruleId: 'MODERATION-STREAM-REASONING-OVERSIZED',
+          categories: ['moderation.fail_closed'],
+          reason: 'Reasoning event exceeded the bounded inspection window.',
+        }));
+      }
       const inspectionText = reasoningEvent
-        ? (this.#reasoningOverlapTail + obj.text).slice(-2000).toWellFormed()
+        ? (this.#reasoningOverlapTail + obj.text).toWellFormed()
         : obj.text;
       if (typeof inspectionText === 'string' && inspectionText.length > 0) {
         packets.push({
@@ -380,13 +388,13 @@ export class StreamInspectSession {
             text: redacted,
             redacted: true,
           }, this.#maxPendingBytes, Buffer.byteLength(this.#pendingText, 'utf8'));
-          if (reasoningEvent) this.#reasoningOverlapTail = redacted.slice(-REASONING_EVENT_OVERLAP_CHARS);
+          if (reasoningEvent) this.#reasoningOverlapTail = (this.#reasoningOverlapTail + redacted).slice(-REASONING_EVENT_OVERLAP_CHARS).toWellFormed();
         } catch {
           return this.#bufferLimitResult();
         }
       }
       if (reasoningEvent && chunkVerdict.decision !== 'redact') {
-        this.#reasoningOverlapTail = obj.text.slice(-REASONING_EVENT_OVERLAP_CHARS).toWellFormed();
+        this.#reasoningOverlapTail = (this.#reasoningOverlapTail + obj.text).slice(-REASONING_EVENT_OVERLAP_CHARS).toWellFormed();
       }
       // An event does not end the logical text stream. Its owned snapshot stays
       // at the original text offset until the preceding text can be released.
@@ -398,6 +406,7 @@ export class StreamInspectSession {
   }
 
   async #pushTextChunk(text, rawChunk, inspectFn, { deferTextInspection = false } = {}) {
+    if (text.length > 0) this.#reasoningOverlapTail = '';
     const incomingRedacted = Boolean(rawChunk && typeof rawChunk === 'object' && rawChunk.redacted === true);
     if (!text.length) {
       if (incomingRedacted) this.#pendingRedactedFlag = true;
@@ -590,8 +599,17 @@ export function applyInlineResultRedaction(result, verdict) {
       ...result,
       choices: result.choices.map(c => {
         if (!c?.message) return c;
-        const message = { ...c.message, content: replacement };
-        if (typeof c.message.reasoning_content === 'string') message.reasoning_content = replacement;
+        const hasContent = typeof c.message.content === 'string';
+        const hasReasoning = typeof c.message.reasoning_content === 'string';
+        const message = { ...c.message };
+        if (hasContent && hasReasoning) {
+          message.content = '[REDACTED]';
+          message.reasoning_content = '[REDACTED]';
+        } else if (hasReasoning) {
+          message.reasoning_content = '[REDACTED]';
+        } else {
+          message.content = replacement;
+        }
         return { ...c, message };
       }),
     };

@@ -23,10 +23,11 @@ class SecurityPolicyError(ValueError):
 
 
 HYBRID_TLS_GROUP = "X25519MLKEM768"
-# Scoped interoperability exception approved 2026-12-09: Aliyun Green public and
-# VPC endpoints reject X25519MLKEM768 with TLS handshake_failure while supporting
-# TLS 1.3 + classical X25519. This policy is opt-in, limited to green-cip hosts,
-# and never used by the LLM upstream, OTLP, or other provider paths.
+# Scoped interoperability exception approved 2026-12-09: public Aliyun Green
+# green-cip.<region>.aliyuncs.com endpoints reject X25519MLKEM768 with a TLS
+# handshake_failure while supporting TLS 1.3 + classical X25519. VPC and OSS
+# bucket hostnames stay out of scope. This policy is opt-in, limited to those
+# public Green hosts, and never used by the LLM upstream, OTLP, or alerts.
 ALIYUN_GREEN_TLS_POLICY = "aliyun-green-x25519"
 ALIYUN_COMPAT_TLS_GROUP = "X25519"
 ALIYUN_REGION_LABEL = r"(?:cn|ap|eu|us|me|af|sa)-[a-z0-9-]+"

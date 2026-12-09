@@ -28,7 +28,7 @@ function mockUpstream(server) {
     if (body.stream === true) {
       res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
       const deltas = prompt === 'SPLIT'
-        ? [{ reasoning_content: 'AKIA' }, { reasoning_content: 'IOSFODNN7EXAMPLE' }, { content: 'OK' }]
+        ? [{ reasoning_content: 'AKIA' }, { reasoning_content: 'IOSF' }, { reasoning_content: 'ODNN7' }, { reasoning_content: 'EXAMPLE' }, { content: 'OK' }]
         : [{ reasoning_content: '先' }, { reasoning_content: '思考' }, { content: '最终' }, { content: '答案' }];
       for (const delta of deltas) {
         res.write('data: ' + JSON.stringify({

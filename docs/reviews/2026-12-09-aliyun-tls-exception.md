@@ -51,7 +51,7 @@ openssl s_client -connect <host>:443 -servername <host> -tls1_3 -brief
 
 - Python 单元：`plugins/llm-guard/test/aliyun_tls_suite.py` 7 项通过（默认混合组、显式开关、公网 green-cip 主机限制、VPC/OSS bucket 拒绝、非法模式 fail-closed、provider 策略映射、`http_requester` 互斥与组选择）。
 - 真实阿里云 AI 安全护栏调用（2026-12-09，`AEGIS_ALIYUN_TLS_MODE=x25519`、`ai-guardrails`、`cn-shanghai`）：正常文本返回 `allow` / `0.04` / `cloud-aliyun`。
-- 全量门禁：Node 工作区 154 项、Python llm-guard 128 项 + rule-fence 19 项通过；`check`、`layering`、RPM 校验通过（RPM `sha256:f990856d8c793b53f489aae3b1aa8a7e512d40ed49aca8fd5f7790bfeee2deab`）。
+- 全量门禁：Node 工作区 155 项、Python llm-guard 128 项 + rule-fence 19 项通过；`check`、`layering`、RPM 校验通过（RPM `sha256:cfd7255344f5e41e5db64a55d00b3b8193761babb12fbe3da9e2e38a239c2111`）。
 
 ## 代码位置
 

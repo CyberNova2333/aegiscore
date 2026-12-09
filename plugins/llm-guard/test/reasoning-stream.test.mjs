@@ -11,12 +11,12 @@ test('reasoning events preserve their channel and inspect with overlap', async (
     inspected.push(request.modalityPackets?.[0]?.inlineData || '');
     return { decision: 'allow' };
   };
-  let result = await session.pushChunk({ type: 'reasoning', text: 'AKIA' }, inspect);
-  released.push(...(result.releaseChunks || []));
-  result = await session.pushChunk({ type: 'reasoning', text: 'IOSFODNN7EXAMPLE' }, inspect);
-  released.push(...(result.releaseChunks || []));
-  assert.ok(inspected[1].includes('AKIA'), 'second reasoning inspection must include the previous tail');
-  assert.equal(released.length, 2);
+  for (const text of ['AKIA', 'IOSF', 'ODNN7', 'EXAMPLE']) {
+    const result = await session.pushChunk({ type: 'reasoning', text }, inspect);
+    released.push(...(result.releaseChunks || []));
+  }
+  assert.ok(inspected.some(text => text.includes('AKIAIOSFODNN7EXAMPLE')), 'rolling overlap must eventually cover the split secret');
+  assert.equal(released.length, 4);
   assert.ok(released.every(chunk => chunk.type === 'reasoning'), 'reasoning must not be relabelled as content');
   assert.equal(released.map(chunk => chunk.text).join(''), 'AKIAIOSFODNN7EXAMPLE');
 });
@@ -31,4 +31,14 @@ test('redacted reasoning keeps its reasoning channel', async () => {
   assert.ok(chunk, 'redacted reasoning event must be released as a reasoning event');
   assert.equal(chunk.text, '[REDACTED]');
   assert.equal(chunk.redacted, true);
+});
+
+test('oversized reasoning events fail closed before release', async () => {
+  const session = new StreamInspectSession({ streamId: 'reasoning-oversized', requestId: 'reasoning-oversized' });
+  const result = await session.pushChunk(
+    { type: 'reasoning', text: 'x'.repeat(2001) },
+    async () => ({ decision: 'allow' }),
+  );
+  assert.equal(result.blocked, true);
+  assert.equal(result.rule, 'MODERATION-STREAM-REASONING-OVERSIZED');
 });
