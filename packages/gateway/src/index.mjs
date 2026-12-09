@@ -91,6 +91,7 @@ export async function apply(ctx, config = {}) {
 
   const gatewaySecrets = secretsStore.bindUnit('gateway-upstream');
   const adminSecrets = secretsStore.bindUnit('gateway-admin');
+  const observabilitySecrets = secretsStore.bindUnit('gateway-observability');
   let httpServer = null;
   if (config.enableHttpServer !== false) {
     httpServer = await createAegisHttpServer({
@@ -110,6 +111,9 @@ export async function apply(ctx, config = {}) {
         });
       },
       getUpstreamApiKey: () => config.upstreamApiKey || gatewaySecrets.getSecret('UPSTREAM_API_KEY') || null,
+      // OTLP collector auth tokens live in the 0600 plugin-secrets vault under
+      // the dedicated gateway-observability unit, never in config files.
+      getObservabilitySecrets: () => observabilitySecrets,
       getGatewayApiKey: () => config.gatewayApiKey || gatewaySecrets.getSecret('GATEWAY_API_KEY') || null,
       getGatewayApiKeyPrevious: () => (
         config.gatewayApiKey

@@ -163,6 +163,7 @@ docker compose up -d --build
 
 - **入站 PQC 反向代理**（[deploy/reverse-proxy/](./deploy/reverse-proxy/README.md)）：提供强制 `TLS 1.3 + X25519MLKEM768` 的 Caddy（`Caddyfile.aegis-core`）与 Nginx（`nginx.aegis-core.conf`）配置模板（仅代理网关 `:18800`，不暴露控制台 `:18897`）。
 - **监控告警模板**：提供 Prometheus 告警规则（`deploy/monitoring/prometheus-alerts.yaml`）与 Grafana 大盘（`deploy/monitoring/grafana-dashboard.json`）；Worker 存活告警仅在存在活跃审查流量时触发，空闲期懒启动 Worker 的停机不会误报告警。
+- **OTLP 导出与追踪上下文（Opt-In）**：策略配置 `observability.otlpExporter` 显式开启后，网关按配置周期把与 `/v1/metrics` 同源的结构化快照以 OTLP/HTTP JSON（`/v1/metrics`）推送到自建 Collector（零 OTel SDK 依赖、零 fabricate histogram，分位以 gauge 输出）；出站复用 LLM 反代同一套 DNS 固定、`blockedOrigins` 与 `TLS 1.3 + X25519MLKEM768` 管线，导出失败仅计数不阻断业务，Bearer 令牌存放于密钥库 `gateway-observability` 单元。开启 `observability.propagateTraceparent` 后，合法 W3C `traceparent` 头将以 `X-Aegis-Trace-Id` 回显并原样透传上游 LLM（不写入审计、不进入审查载荷，非法格式静默忽略）。多租户隔离属产品化方向、保持延期，本仓库定位为单租户网关。
 
 根插件的冻结摘要现在覆盖完整 `src/` 源文件树；从旧版本升级后，须在验证源码和控制台构建后重新生成 `rpm.json`。
 

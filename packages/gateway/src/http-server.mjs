@@ -16,6 +16,7 @@ import {
   normalizeTextStreamDelta,
 } from './proxy-contract.mjs';
 import { sanitizeRawStreamChunk } from './pipeline.mjs';
+import { createOtlpMetricsExporter, parseTraceparent } from './otel-export.mjs';
 import {
   ContentBlockedError,
   assertSafeTargetUrl,
@@ -419,7 +420,7 @@ export async function createAegisHttpServer({
   host = '127.0.0.1',
   port = DEFAULT_GATEWAY_PORT,
   dispatch,
-  getModerationConfig,
+  getModerationConfig = () => null,
   getUpstreamApiKey = () => null,
   getGatewayApiKey = () => null,
   getGatewayApiKeyPrevious = () => null,
@@ -433,6 +434,7 @@ export async function createAegisHttpServer({
   getInjectionAlerts = () => ({ activeCount: 0, items: [] }),
   getAlertDeliveries = () => [],
   getWorkerMetrics = () => ({}),
+  getObservabilitySecrets = null,
 } = {}) {
   if (!dispatch) throw new Error('createAegisHttpServer requires a moderation dispatch pipeline.');
   let boundPort = port;
@@ -471,11 +473,53 @@ export async function createAegisHttpServer({
     return matched;
   }
 
+  const collectObservabilitySnapshot = () => {
+    let workers = {};
+    let workerMetricsAvailable = true;
+    try { workers = getWorkerMetrics() || {}; }
+    catch { workerMetricsAvailable = false; }
+    return {
+      uptimeSec: Math.round(((Date.now() - startedAt) / 1000) * 1000) / 1000,
+      inFlight: activeRequests,
+      maxInFlightRequests,
+      telemetry: dispatch.getTelemetry(),
+      workers,
+      workerMetricsAvailable,
+    };
+  };
+
+  const otlpExporter = createOtlpMetricsExporter({
+    getModerationConfig,
+    collectSnapshot: collectObservabilitySnapshot,
+    getAuthToken: typeof getObservabilitySecrets === 'function'
+      ? secretKey => getObservabilitySecrets()?.getSecret(secretKey) ?? null
+      : null,
+    forwardJson: (endpoint, opts) => forwardUpstreamJson(endpoint, {
+      ...opts,
+      proxyOpts: {
+        ...opts.proxyOpts,
+        blockedOrigins: getBlockedOrigins(),
+      },
+    }),
+  });
+  otlpExporter.start();
+
   const server = http.createServer(async (req, res) => {
     const requestId = `aegis-${crypto.randomUUID()}`;
     let admitted = false;
     const reqAbort = new AbortController();
     res.once('close', () => { if (!res.writableEnded) reqAbort.abort(); });
+    // W3C trace context (opt-in): parse, echo and forward the opaque hex
+    // identifiers only; malformed values are ignored without side effects.
+    // A corrupt or unreadable moderation config must not fail every request
+    // here — trace propagation silently disables for that request instead.
+    let traceParent = null;
+    try {
+      if (getModerationConfig?.()?.observability?.propagateTraceparent === true) {
+        traceParent = parseTraceparent(req.headers.traceparent);
+        if (traceParent) res.setHeader('X-Aegis-Trace-Id', traceParent.traceId);
+      }
+    } catch {}
     try {
       const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${boundPort || 80}`);
       const pathname = reqUrl.pathname;
@@ -514,30 +558,32 @@ export async function createAegisHttpServer({
         });
       }
 
-      if (req.method === 'GET' && pathname === '/v1/metrics') {
-        const telemetry = dispatch.getTelemetry();
-        let workers = {};
-        let workerMetricsAvailable = true;
-        try { workers = getWorkerMetrics() || {}; }
-        catch { workerMetricsAvailable = false; }
-        const uptimeSec = Math.round(((Date.now() - startedAt) / 1000) * 1000) / 1000;
+  if (req.method === 'GET' && pathname === '/v1/metrics') {
+        const snapshot = collectObservabilitySnapshot();
+        const telemetry = snapshot.telemetry;
         if (reqUrl.searchParams.get('format') === 'prometheus') {
           return sendText(
             res,
             200,
-            renderPrometheusMetrics({ uptimeSec, inFlight: activeRequests, maxInFlightRequests, telemetry, workers }),
+            renderPrometheusMetrics({
+              uptimeSec: snapshot.uptimeSec,
+              inFlight: snapshot.inFlight,
+              maxInFlightRequests: snapshot.maxInFlightRequests,
+              telemetry,
+              workers: snapshot.workers,
+            }),
             'text/plain; version=0.0.4; charset=utf-8',
           );
         }
         return sendJson(res, 200, {
           status: 'ok',
           service: 'aegis-core',
-          uptimeSec,
-          inFlight: activeRequests,
-          maxInFlightRequests,
+          uptimeSec: snapshot.uptimeSec,
+          inFlight: snapshot.inFlight,
+          maxInFlightRequests: snapshot.maxInFlightRequests,
           telemetry,
-          workers,
-          workerMetricsAvailable,
+          workers: snapshot.workers,
+          workerMetricsAvailable: snapshot.workerMetricsAvailable,
         });
       }
 
@@ -731,6 +777,7 @@ export async function createAegisHttpServer({
         const extracted = extractOpenAiModalityPackets(body.messages || [], { chatTools: body.tools });
         const upstreamUrl = buildUpstreamUrl(proxyCfg.baseUrl, '/v1/chat/completions');
         const upstreamHeaders = {};
+        if (traceParent) upstreamHeaders.traceparent = traceParent.raw;
         const storedKey = getUpstreamApiKey();
         if (storedKey) upstreamHeaders.Authorization = `Bearer ${storedKey}`;
 
@@ -959,7 +1006,9 @@ export async function createAegisHttpServer({
     host: actualHost,
     port: boundPort,
     url,
+    otlpExporter,
     close: () => new Promise(resolve => {
+      otlpExporter.stop();
       server.closeIdleConnections?.();
       server.close(resolve);
     }),

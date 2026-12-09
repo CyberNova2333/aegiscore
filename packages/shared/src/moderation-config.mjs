@@ -107,6 +107,18 @@ export const DEFAULT_MODERATION_CONFIG = Object.freeze({
     channelThreshold: 3,
     globalThreshold: 10,
   }),
+  observability: Object.freeze({
+    otlpExporter: Object.freeze({
+      enabled: false,
+      endpoint: null,
+      intervalMs: 15_000,
+      timeoutMs: 5_000,
+      allowLoopbackHttp: false,
+      allowPrivateNetwork: false,
+      authTokenSecret: null,
+    }),
+    propagateTraceparent: false,
+  }),
   thresholds: Object.freeze({
     grayZoneLow: 0.25,
     grayZoneHigh: 0.8,
@@ -331,6 +343,35 @@ export function validateModerationConfig(raw = {}, { blockedOrigins = [] } = {})
     injectionAlerts[field] = value;
   }
 
+  const rawObservability = raw.observability && typeof raw.observability === 'object' && !Array.isArray(raw.observability)
+    ? raw.observability : {};
+  const rawOtlp = rawObservability.otlpExporter && typeof rawObservability.otlpExporter === 'object' && !Array.isArray(rawObservability.otlpExporter)
+    ? rawObservability.otlpExporter : {};
+  const otlpAllowLoopback = rawOtlp.allowLoopbackHttp === true;
+  const otlpAllowPrivate = rawOtlp.allowPrivateNetwork === true;
+  const authTokenSecret = rawOtlp.authTokenSecret ?? null;
+  if (authTokenSecret !== null && (typeof authTokenSecret !== 'string' || !/^[A-Z0-9_]{1,64}$/.test(authTokenSecret))) {
+    throw new Error(`Invalid observability.otlpExporter.authTokenSecret: ${String(authTokenSecret)}`);
+  }
+  const observability = Object.freeze({
+    otlpExporter: Object.freeze({
+      enabled: rawOtlp.enabled === true,
+      endpoint: normalizeEndpoint(
+        rawOtlp.endpoint,
+        { allowLoopbackHttp: otlpAllowLoopback, allowPrivateNetwork: otlpAllowPrivate, blockedOrigins },
+        'observability.otlpExporter.endpoint',
+      ),
+      intervalMs: clampInt(rawOtlp.intervalMs, 5_000, 3_600_000, DEFAULT_MODERATION_CONFIG.observability.otlpExporter.intervalMs),
+      timeoutMs: clampInt(rawOtlp.timeoutMs, 1_000, 30_000, DEFAULT_MODERATION_CONFIG.observability.otlpExporter.timeoutMs),
+      allowLoopbackHttp: otlpAllowLoopback,
+      allowPrivateNetwork: otlpAllowPrivate,
+      authTokenSecret,
+    }),
+    // W3C traceparent ingress parsing, response echo and upstream forwarding
+    // stay opt-in; trace ids are hex identifiers and never carry payloads.
+    propagateTraceparent: rawObservability.propagateTraceparent === true,
+  });
+
   const rawMedia = raw.media && typeof raw.media === 'object' ? raw.media : {};
   const overrides = {};
   if (raw.perRouteOverrides !== undefined) {
@@ -379,6 +420,7 @@ export function validateModerationConfig(raw = {}, { blockedOrigins = [] } = {})
     mode,
     policyProfile,
     injectionAlerts: Object.freeze(injectionAlerts),
+    observability,
     defaultScope,
     cloudOptIn: raw.cloudOptIn === true,
     cloudProvider,

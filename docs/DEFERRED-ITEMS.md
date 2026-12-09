@@ -56,9 +56,11 @@
 
 ## D-07 · OpenTelemetry 与生产级观测、多租户隔离
 
-- **现状：** `/v1/metrics` 输出结构化 JSON 与 Prometheus exposition（含 p50/p95/p99 与 Worker 遥测）；审计日志与 SQLite 告警为零明文设计。
-- **前置条件：** OTel Metrics/Tracing 导出器、追踪上下文传播边界（不得引入明文载荷）、多租户密钥与策略隔离设计。
-- **涉及位置：** `packages/gateway/src/http-server.mjs`（metrics 端点）、`packages/shared/src/alert-config.mjs`。
+> **状态更新（2026-12-09）：** 观测部分完成、多租户明确延期——`observability.otlpExporter`（默认关闭）以 OTLP/HTTP JSON 推送与 `/v1/metrics` 同源快照至自建 Collector（零 OTel SDK 依赖、分位以 gauge 输出不伪造 histogram、复用反代 DNS 固定/blockedOrigins/PQC TLS 出站、失败仅计数不阻断、Bearer 令牌隔离于 `gateway-observability` 密钥库单元）；`observability.propagateTraceparent`（默认关闭）提供 W3C traceparent 解析、`X-Aegis-Trace-Id` 回显与上游透传（不进审计与审查载荷）。**多租户隔离维持延期**：单租户环回定位，属产品化方向变更，不作为工程轮次实施。回归与边界见[完成报告](./reviews/2026-12-09-otel-observability.md)。
+
+- **现状：** Prometheus 拉取、OTLP 推送与 W3C 追踪上下文三种观测出口并存且同源；导出与传播均为显式 Opt-In，默认零变化。
+- **前置条件：** 多租户如未来立项，须先定义租户模型（密钥命名空间、策略分片、审计隔离），作为独立设计轮执行。
+- **涉及位置：** `packages/gateway/src/otel-export.mjs`、`packages/gateway/src/http-server.mjs`、`packages/shared/src/moderation-config.mjs`。
 
 ## D-08 · 评测集扩展与授权云端联调
 
@@ -82,7 +84,7 @@
 | 4 | `D-04` | 有价值但不紧迫：含图 PDF 当前走拒绝路径本身即安全正确行为，需求面窄，沙箱内解码工程量大。（已于 2026-12-08 完成，见条目状态更新） |
 | 5 | `D-02` | 首字节延迟用户可感知，但前置协议重，失败模式（跨阶段上下文丢失）属安全语义，不可仓促。（已于 2026-12-09 按合并协议完成，见条目状态更新） |
 | 6 | `D-01` | 2026-12-08 轮的 payload 占位剥离与 IPC 上限调整已部分缓解传输压力，紧迫性最低而协议复杂度（会话绑定、重启恢复）最高。 （协议设计已于 2026-12-09 随合并轮定稿，实施待下一轮） |
-| 7 | `D-07` | Prometheus + Grafana 模板已交付，OTel 为成熟度增强；多租户与单租户环回网关定位有距离。 |
+| 7 | `D-07` | Prometheus + Grafana 模板已交付，OTel 为成熟度增强；多租户与单租户环回网关定位有距离。（观测部分已于 2026-12-09 完成——OTLP 导出与 W3C 追踪上下文；多租户明确维持延期） |
 | 8 | `D-06` | 看门狗自愈与懒启动已覆盖当前部署形态；无真实高并发压力前实施属超前建设。 |
 
 排序中的两个结构性判断：
