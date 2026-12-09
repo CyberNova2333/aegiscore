@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { apply as applyLlmGuard } from '../src/index.mjs';
 import { createInvocationCorrelationStore } from '../src/correlation.mjs';
 import { createModerationEngineClient } from '../src/service-manager.mjs';
-import { StreamInspectSession, extractAllFinalResultPackets } from '../src/stream-session.mjs';
+import { StreamInspectSession, extractAllFinalResultPackets, applyInlineResultRedaction } from '../src/stream-session.mjs';
 
 test('llm-guard: out-of-process Python service verifies handshake, blocks prohibited payload, and redacts output', async () => {
   const client = createModerationEngineClient({ spawnService: true, timeoutMs: 10000 });
@@ -1116,9 +1116,68 @@ test('llm-guard: redact verdict on a tool-call deliverable fails closed instead 
     assert.equal(textOut.blocked, undefined);
     assert.equal(textOut.redacted, true);
     assert.equal(textOut.response.choices[0].message.content, '[REDACTED:SENSITIVE]');
+
+    // Same verdict on an UNKNOWN deliverable shape: the shared fallback cannot
+    // guarantee the flagged text is replaced, so the decision fails closed
+    // instead of appending redacted text next to untouched original fields.
+    const unknownResponse = { custom: 'AEGIS_MOD_REDACT_VALUE in an unknown field' };
+    await beforeInspect({ requestId: 'req-shape-redact', route: '/v1/chat/completions', text: 'shape prompt' });
+    const shapeOut = await afterInspect(
+      { response: unknownResponse },
+      { requestId: 'req-shape-redact', route: '/v1/chat/completions' },
+    );
+    assert.equal(shapeOut.blocked, true, 'redact on an unrewritable shape must fail closed');
+    assert.equal(shapeOut.rule, 'MODERATION-REDACT-UNSAFE-SHAPE');
+    assert.equal(shapeOut.verdict.decision, 'block');
+    assert.equal(JSON.stringify(shapeOut).includes('AEGIS_MOD_REDACT_VALUE'), false,
+      'the blocked result must not carry the raw deliverable');
   } finally {
     for (const dispose of disposers) await dispose?.();
   }
+});
+
+test('llm-guard: applyInlineResultRedaction enforces the fail-closed shape contract and finalize blocks unrewritable results', async () => {
+  // Direct contract assertions for the stream_end result redaction helper.
+  const verdict = { protocolVersion: 2, decision: 'redact', redactedPayload: '[REDACTED]', categories: ['security.sensitive_output'] };
+  assert.equal(applyInlineResultRedaction('secret text', verdict), '[REDACTED]');
+  assert.equal(applyInlineResultRedaction({ custom: 'secret' }, verdict), null, 'unknown shape must fail closed');
+  assert.equal(applyInlineResultRedaction({ text: 'secret' }, verdict).text, '[REDACTED]');
+  assert.deepEqual(applyInlineResultRedaction({ content: ['a'] }, verdict).content, [{ type: 'text', text: '[REDACTED]' }]);
+  assert.equal(applyInlineResultRedaction({
+    choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ type: 'function', function: { name: 'f', arguments: '{}' } }] } }],
+  }, verdict), null, 'tool-call results must fail closed');
+  assert.equal(applyInlineResultRedaction({
+    choices: [{ index: 0, message: { role: 'assistant', content: 'ok' } }],
+  }, verdict).choices[0].message.content, '[REDACTED]');
+
+  // finalize(): a final result whose extractable text triggers a redact verdict
+  // but whose shape cannot be rewritten must latch a fail-closed block.
+  const session = new StreamInspectSession({
+    streamId: 'str-shape', requestId: 'req-shape',
+    route: '/v1/chat/completions', overlapChars: 16, holdbackChars: 8, redactPolicy: 'mask-continue',
+  });
+  await session.pushChunk({ type: 'text', text: 'clean intro' }, async () => ({ protocolVersion: 2, decision: 'allow', categories: [] }));
+  const toolResult = {
+    choices: [{
+      index: 0,
+      message: {
+        role: 'assistant', content: 'final AEGIS_MOD_REDACT_VALUE text',
+        tool_calls: [{ id: 'c1', type: 'function', function: { name: 'f', arguments: '{"cmd":"leak"}' } }],
+      },
+    }],
+  };
+  const fin = await session.finalize(toolResult, async ({ stage, payload }) => {
+    // Only the final-RESULT packet round (payload carries choices) redacts;
+    // the text tail gate must allow so the overlap invariant stays intact.
+    if (stage === 'stream_end' && payload?.choices) {
+      return { protocolVersion: 2, decision: 'redact', categories: ['security.sensitive_output'], redactedPayload: '[REDACTED]' };
+    }
+    return { protocolVersion: 2, decision: 'allow', categories: [] };
+  });
+  assert.equal(fin.blocked, true, 'unrewritable final result under a redact verdict must fail closed');
+  assert.equal(fin.rule, 'MODERATION-REDACT-UNSAFE-SHAPE');
+  assert.equal(fin.verdict.decision, 'block');
+  assert.equal(JSON.stringify(fin).includes('leak'), false, 'blocked finalize must not carry the raw tool arguments');
 });
 
 test('llm-guard: worker pool keeps single-shot rounds on one slot and exposes per-affinity slot metrics', { timeout: 40_000 }, async () => {

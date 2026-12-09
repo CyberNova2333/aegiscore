@@ -750,6 +750,21 @@ export async function apply(ctx, cfg = {}) {
       if (verdict.decision === 'allow') return output;
       if (verdict.decision === 'redact') {
         let redactedResponse = applyOutputRedaction(output?.response ?? output, verdict, { stage: 'output' });
+        if (redactedResponse === null) {
+          // Fail-closed shape contract (2026-12-09 cyclic review follow-up):
+          // the deliverable cannot be structurally rewritten, so appending a
+          // redacted text field next to untouched original fields would pass
+          // the flagged content through. Degrade to a block and do not carry
+          // the raw deliverable on the blocked result.
+          const { redactedPayload, redactions, ...blockVerdict } = verdict;
+          return {
+            blocked: true,
+            code: 'FENCE_FAIL_CLOSED',
+            rule: verdict.ruleId || 'FENCE-REDACT-UNSAFE-SHAPE',
+            reason: 'Response shape cannot be structurally redacted; failing closed.',
+            verdict: { ...blockVerdict, decision: 'block', ruleId: verdict.ruleId || 'FENCE-REDACT-UNSAFE-SHAPE' },
+          };
+        }
         const nextModalityPackets = rewriteInlineTextPackets(output?.modalityPackets, verdict.redactedPayload);
         if (redactedResponse && typeof redactedResponse === 'object') {
           const nextResponsePackets = rewriteInlineTextPackets(redactedResponse.modalityPackets, verdict.redactedPayload);
@@ -910,6 +925,11 @@ export async function apply(ctx, cfg = {}) {
               };
             }
             if (verdict.decision === 'redact' && typeof verdict.redactedPayload === 'string') {
+              // Fail-closed shape contract: an unrewritable result object is
+              // delivered as null instead of keeping its original fields under
+              // a redact label. The stream's deliverable text is the flushed
+              // buffer, which has already been redacted into releaseChunks;
+              // the result field is auxiliary control metadata.
               redactedResult = typeof output.result === 'string'
                 ? verdict.redactedPayload
                 : applyOutputRedaction(output.result, verdict, { stage: 'stream_end' });

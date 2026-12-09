@@ -1131,3 +1131,57 @@ test('rule-fence: worker pool keeps single-shot rounds on one slot', { timeout: 
     assert.equal(client.isClosed(), true);
   }
 });
+
+test('rule-fence: output redaction fails closed on unrewritable response shapes', async () => {
+  const env = makeTestContext();
+  const config = validateFenceConfig({
+    enabled: true,
+    redactPatterns: [{ pattern: 'SECRET_SHAPE_TOKEN', replacement: '[MASKED]', ruleId: 'FENCE-SHAPE-TOK' }],
+  });
+  const mockClient = {
+    inspect: async () => ({
+      verdict: {
+        protocolVersion: 2,
+        decision: 'redact',
+        categories: ['security.sensitive_output'],
+        ruleId: 'FENCE-SHAPE-TOK',
+        redactedPayload: '[MASKED]',
+      },
+    }),
+    validateRegexes: async () => ({ ok: true }),
+    checkWorkerMemory: async () => ({ checked: false, recycled: false, deferred: false, rssBytes: 0 }),
+    getMetrics: () => ({ running: false, managed: false }),
+    close: async () => {},
+    isClosed: () => true,
+  };
+  await applyRuleFence(env.ctx, { client: mockClient, inlineConfig: config, preferInlineConfig: true });
+  try {
+    // Unknown response shape (deliverable text only inside modalityPackets):
+    // the redact verdict cannot structurally rewrite the object, so the fence
+    // must fail closed instead of appending redacted text next to the
+    // untouched original fields.
+    const shapeOut = await env.inspectSlot.run(
+      { requestId: 'req-fence-shape', route: '/v1/chat/completions' },
+      () => ({
+        response: { modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: 'leaked SECRET_SHAPE_TOKEN' }] },
+      }),
+    );
+    assert.equal(shapeOut.blocked, true, 'redact on an unrewritable response shape must fail closed');
+    assert.equal(shapeOut.rule, 'FENCE-SHAPE-TOK');
+    assert.equal(shapeOut.code, 'FENCE_FAIL_CLOSED');
+    assert.equal(shapeOut.verdict.decision, 'block');
+    assert.equal(JSON.stringify(shapeOut).includes('SECRET_SHAPE_TOKEN'), false,
+      'the blocked result must not carry the raw deliverable');
+
+    // Control: a known text-field shape is still redacted in place.
+    const textOut = await env.inspectSlot.run(
+      { requestId: 'req-fence-text', route: '/v1/chat/completions' },
+      () => ({ response: { text: 'leaked SECRET_SHAPE_TOKEN tail' } }),
+    );
+    assert.equal(textOut.blocked, undefined);
+    assert.equal(textOut.redacted, true);
+    assert.equal(textOut.response.text, '[MASKED]');
+  } finally {
+    await env.dispose();
+  }
+});

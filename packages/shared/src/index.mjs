@@ -68,6 +68,7 @@ export {
   extractOpenAiModalityPackets,
   stripInternalInspectControlFields,
   applyOutputRedaction,
+  carriesAnyStringValue,
 } from './content-guard.mjs';
 export {
   classifyIpv4Octets,

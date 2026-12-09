@@ -568,13 +568,12 @@ export async function apply(ctx, cfg = {}) {
         };
       }
       if (verdict.decision === 'redact') {
-        if (responseCarriesToolCallPayload(rawResponse)) {
-          // Structured tool-call payloads cannot be safely rewritten in place;
-          // delivering the original arguments under a redact label would be
-          // fail-open. Degrade the decision to a Fail-Closed block. The raw
-          // deliverable must NOT be carried on the blocked result: only the
-          // scalar context fields survive, so the offending arguments cannot
-          // resurface anywhere downstream.
+        // Fail-closed redaction contract (2026-12-09 cyclic review follow-up):
+        // a redact verdict names the offending text, but the deliverable must
+        // be structurally rewritten or the decision degrades to a block. The
+        // blocked result never carries the raw deliverable, so offending
+        // content cannot resurface anywhere downstream.
+        const failClosedRedactBlock = (ruleId, reason) => {
           const { redactedPayload, redactions, ...blockVerdict } = verdict;
           return {
             ...(output && typeof output === 'object' ? {
@@ -584,13 +583,25 @@ export async function apply(ctx, cfg = {}) {
             } : {}),
             blocked: true,
             code: 'MODERATION_FAIL_CLOSED',
-            rule: 'MODERATION-TOOL-REDACT-BLOCKED',
-            reason: 'Redaction cannot be applied to tool-call payloads; failing closed.',
-            verdict: { ...blockVerdict, decision: 'block', ruleId: verdict.ruleId || 'MODERATION-TOOL-REDACT-BLOCKED' },
+            rule: ruleId,
+            reason,
+            verdict: { ...blockVerdict, decision: 'block', ruleId: verdict.ruleId || ruleId },
             telemetry,
           };
+        };
+        if (responseCarriesToolCallPayload(rawResponse)) {
+          // Structured tool-call payloads cannot be safely rewritten in place;
+          // delivering the original arguments under a redact label would be
+          // fail-open.
+          return failClosedRedactBlock('MODERATION-TOOL-REDACT-BLOCKED', 'Redaction cannot be applied to tool-call payloads; failing closed.');
         }
         const redactedResponse = applyOutputRedaction(rawResponse, verdict, { stage });
+        if (redactedResponse === null) {
+          // Unknown deliverable shape: applyOutputRedaction cannot guarantee
+          // the flagged text is replaced, so fail closed instead of appending a
+          // redacted text field next to untouched original fields.
+          return failClosedRedactBlock('MODERATION-REDACT-UNSAFE-SHAPE', 'Response shape cannot be structurally redacted; failing closed.');
+        }
         return {
           ...(output && typeof output === 'object' ? output : {}),
           response: redactedResponse,

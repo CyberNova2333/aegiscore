@@ -127,6 +127,30 @@ test('shared: ContentInspect v2 protocol enforces input/output decision boundari
   );
   assert.equal(redacted.choices[0].message.content, 'secret [REDACTED]');
 
+  // Fail-closed shape contract (2026-12-09 cyclic review follow-up): shapes
+  // that cannot be structurally rewritten return null so callers degrade to a
+  // block; string deliverables are replaced as a whole.
+  const redactVerdict = { protocolVersion: 2, decision: 'redact', redactedPayload: '[REDACTED]' };
+  assert.equal(applyOutputRedaction({ custom: 'secret sk-12345' }, redactVerdict, { stage: 'output' }), null,
+    'unknown object shape must not be delivered under a redact label');
+  assert.equal(applyOutputRedaction('secret sk-12345', redactVerdict, { stage: 'output' }), '[REDACTED]');
+  assert.equal(applyOutputRedaction(
+    { choices: [{ index: 0, weird: true }] }, redactVerdict, { stage: 'output' }), null,
+    'choices entries without a message object must fail closed');
+  assert.equal(applyOutputRedaction(
+    { choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'c', type: 'function', function: { name: 'f', arguments: '{}' } }] } }] },
+    redactVerdict, { stage: 'output' }), null,
+    'messages carrying tool_calls must fail closed');
+  // Unknown shapes without any string content keep the legacy cosmetic
+  // fallback (nothing can hold the flagged text); unknown shapes with any
+  // string field fail closed.
+  const harmless = applyOutputRedaction({ harmless: true, count: 3 }, redactVerdict, { stage: 'output' });
+  assert.deepEqual(harmless, { harmless: true, count: 3, text: '[REDACTED]', redacted: true });
+  assert.deepEqual(applyOutputRedaction(
+    { content: ['a', 'b'] }, redactVerdict, { stage: 'output' }).content,
+    [{ type: 'text', text: '[REDACTED]' }]);
+  assert.equal(applyOutputRedaction({ text: 'secret' }, redactVerdict, { stage: 'output' }).text, '[REDACTED]');
+
   const extracted = extractOpenAiModalityPackets([
     {
       role: 'user',

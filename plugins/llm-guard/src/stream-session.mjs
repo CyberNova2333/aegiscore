@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Stateful streaming holdback and overlap window manager for content:stream@1 incremental moderation.
-import { OrderedStreamEvents } from '@aegis/shared';
+import { OrderedStreamEvents, carriesAnyStringValue } from '@aegis/shared';
 
 function safeUtf16Boundary(text, desiredIndex) {
   if (desiredIndex <= 0) return 0;
@@ -430,6 +430,12 @@ export class StreamInspectSession {
           return this.#latchBlock(toBlockResult({ ...packetVerdict, decision: 'block' }, 'MODERATION-STREAM-STRICT-REDACT'));
         }
         finalResult = applyInlineResultRedaction(rawFinalResult, packetVerdict);
+        if (finalResult === null) {
+          // Fail-closed shape contract: the final result carries extractable
+          // text but its shape cannot be structurally rewritten, so delivering
+          // it under a redact label would pass the original fields through.
+          return this.#latchBlock(toBlockResult({ ...packetVerdict, decision: 'block' }, 'MODERATION-REDACT-UNSAFE-SHAPE'));
+        }
       }
       endVerdict = pickHigherVerdict(endVerdict, packetVerdict);
     }
@@ -489,6 +495,12 @@ export function extractAllFinalResultPackets(result) {
   return packets;
 }
 
+/**
+ * Apply a stream_end packet redaction verdict to the final result object.
+ * Same fail-closed shape contract as `applyOutputRedaction`: known-safe
+ * shapes are rewritten in place; unknown shapes return `null` so the caller
+ * fails closed instead of delivering unrewritten fields under a redact label.
+ */
 export function applyInlineResultRedaction(result, verdict) {
   const replacement = typeof verdict?.redactedPayload === 'string'
     ? verdict.redactedPayload
@@ -504,11 +516,31 @@ export function applyInlineResultRedaction(result, verdict) {
     }
     return { ...result, content: nextContent };
   }
+  if (Array.isArray(result.content)) {
+    return { ...result, content: [{ type: 'text', text: replacement }] };
+  }
   if (Array.isArray(result.choices)) {
+    for (const choice of result.choices) {
+      const message = choice && typeof choice === 'object' ? choice.message : null;
+      if (!message || typeof message !== 'object'
+          || Array.isArray(message.tool_calls)
+          || (message.function_call && typeof message.function_call === 'object')) {
+        return null;
+      }
+    }
     return {
       ...result,
       choices: result.choices.map(c => (c?.message ? { ...c, message: { ...c.message, content: replacement } } : c)),
     };
   }
-  return { ...result, text: replacement, content: [{ type: 'text', text: replacement }] };
+  if (typeof result.text === 'string') {
+    return { ...result, text: replacement };
+  }
+  // Unknown shape: no string content anywhere means nothing in the result can
+  // hold the flagged text, so the legacy cosmetic fallback is provably safe;
+  // any string field means the flagged text may survive unrewritten.
+  if (!carriesAnyStringValue(result)) {
+    return { ...result, text: replacement, content: [{ type: 'text', text: replacement }] };
+  }
+  return null;
 }

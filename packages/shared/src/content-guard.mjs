@@ -454,32 +454,79 @@ export function extractOpenAiModalityPackets(inputOrMessages, options = {}) {
   };
 }
 
+/**
+ * Bounded deep scan: does the value carry ANY string content anywhere? Used
+ * by the redaction fallback to distinguish shapes that provably cannot hold
+ * the flagged text (no strings at all) from shapes whose unknown string
+ * fields might survive an attempted rewrite.
+ */
+export function carriesAnyStringValue(value, depth = 0, seen = new Set()) {
+  if (typeof value === 'string') return value.length > 0;
+  if (depth > 8 || value === null || typeof value !== 'object') return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    if (value.length > 64) value = value.slice(0, 64);
+    for (const item of value) {
+      if (carriesAnyStringValue(item, depth + 1, seen)) return true;
+    }
+    return false;
+  }
+  let visited = 0;
+  for (const child of Object.values(value)) {
+    visited += 1;
+    if (visited > 128) return false;
+    if (carriesAnyStringValue(child, depth + 1, seen)) return true;
+  }
+  return false;
+}
+
+/**
+ * Apply an output-stage redaction verdict to a deliverable response.
+ *
+ * Fail-closed shape contract (2026-12-09 cyclic review follow-up): the return
+ * value is either a structurally rewritten response whose flagged text is
+ * guaranteed replaced, or `null` when the shape cannot be safely rewritten —
+ * the caller must then degrade the decision to a Fail-Closed block. The
+ * previous generic fallback appended a redacted `text` field while keeping
+ * every original field verbatim, which silently delivered the offending
+ * content under a "redact" label. Unknown shapes that provably carry no
+ * string content anywhere keep the legacy cosmetic fallback (nothing can hold
+ * the flagged text); unknown shapes with any string field fail closed.
+ */
 export function applyOutputRedaction(responseObj, verdict, { stage = 'output' } = {}) {
   const checked = validateContentInspectVerdict(verdict, { stage });
   if (checked.decision !== 'redact') return responseObj;
-  if (!responseObj || typeof responseObj !== 'object') return responseObj;
 
   const replacement = typeof checked.redactedPayload === 'string'
     ? checked.redactedPayload
     : JSON.stringify(checked.redactedPayload ?? '[REDACTED]');
 
-  // OpenAI Chat Completion response shape
+  // A string deliverable IS the offending text as a whole; replacing it is
+  // structurally complete.
+  if (typeof responseObj === 'string') return replacement;
+  if (!responseObj || typeof responseObj !== 'object') return responseObj;
+
+  // OpenAI Chat Completion response shape. Entries without a message object,
+  // or messages carrying tool_calls/function_call payloads, cannot be fully
+  // rewritten in place — signal the caller to fail closed instead.
   if (Array.isArray(responseObj.choices)) {
+    const nextChoices = [];
+    for (const choice of responseObj.choices) {
+      const message = choice && typeof choice === 'object' ? choice.message : null;
+      if (!message || typeof message !== 'object'
+          || Array.isArray(message.tool_calls)
+          || (message.function_call && typeof message.function_call === 'object')) {
+        return null;
+      }
+      nextChoices.push({
+        ...choice,
+        message: { ...message, content: replacement },
+      });
+    }
     return {
       ...responseObj,
-      choices: responseObj.choices.map(choice => {
-        if (!choice || typeof choice !== 'object') return choice;
-        if (choice.message && typeof choice.message === 'object') {
-          return {
-            ...choice,
-            message: {
-              ...choice.message,
-              content: replacement,
-            },
-          };
-        }
-        return choice;
-      }),
+      choices: nextChoices,
     };
   }
 
@@ -504,7 +551,14 @@ export function applyOutputRedaction(responseObj, verdict, { stage = 'output' } 
     return { ...responseObj, text: replacement };
   }
 
-  return { ...responseObj, text: replacement, redacted: true };
+  // Unknown object shape. No string content anywhere means nothing in the
+  // deliverable can hold the flagged text, so the legacy cosmetic fallback is
+  // provably safe. Any string field means the flagged text may survive an
+  // attempted rewrite unrewritten — fail closed instead.
+  if (!carriesAnyStringValue(responseObj)) {
+    return { ...responseObj, text: replacement, redacted: true };
+  }
+  return null;
 }
 
 /**
