@@ -8,6 +8,7 @@ import {
   isAliyunReviewComplete,
   validateConsolePanelDecl,
 } from '@aegis/shared';
+import { randomUUID } from 'node:crypto';
 import { contract } from './contract.mjs';
 import {
   loadEffectiveModerationConfig,
@@ -651,9 +652,13 @@ export async function apply(ctx, cfg = {}) {
       }
 
       const scopedConfig = scopedModerationConfig(config, policy);
+      // SC-1: the stream_end round runs after the active-stream entry has been
+      // removed; the removed entry's digest reference is carried through the
+      // end round so the final tail/result inspections can keep referencing.
+      let carriedStreamEntry = null;
       const runStreamInspect = async ({ stage, streamId, requestId, route, model, seq, payload, modalityPackets }) => {
         const correlated = policy.scope === 'combined' ? correlation.peekInput(requestId) : null;
-        const req = buildContentInspectRequest({
+        const buildRequest = digestFields => buildContentInspectRequest({
           protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
           stage,
           requestId,
@@ -661,16 +666,52 @@ export async function apply(ctx, cfg = {}) {
           seq,
           route: route || 'default',
           model: model || null,
-          payload: correlated ? { inputDigest: correlated.textDigest, chunk: payload } : payload,
+          payload: correlated && digestFields ? { ...digestFields, chunk: payload } : payload,
           modalityPackets: modalityPackets || null,
           metadata: { mode: policy.mode, policyProfile: policy.policyProfile, scope: policy.scope },
         });
-        const { verdict } = await inspectWithConfig(req, scopedConfig, {
+        const runInspect = digestFields => inspectWithConfig(buildRequest(digestFields), scopedConfig, {
           signal: meta.signal,
           alertContext: meta.alertContext,
           includesInput: Boolean(correlated),
         });
-        return verdict;
+        if (!correlated) return (await runInspect(null)).verdict;
+        // SC-1 (context-sharing protocol): with reuseInputDigest enabled, the
+        // first combined round registers the full digest under a fresh
+        // unpredictable cache id bound to this request; later rounds send only
+        // the reference. The id is pinned to the observed worker generation,
+        // and any miss falls back to one re-registration before failing
+        // closed — never to skipping the combined-context semantics.
+        const reuseDigest = scopedConfig.streaming?.reuseInputDigest === true;
+        const streamEntry = meta.phase === 'stream_end' ? carriedStreamEntry : activeStreams.get(streamId);
+        if (!reuseDigest || !streamEntry) {
+          return (await runInspect({ inputDigest: correlated.textDigest })).verdict;
+        }
+        const currentPid = typeof client.getMetrics === 'function' ? (client.getMetrics()?.pid ?? null) : null;
+        let ref = streamEntry.digestRef && streamEntry.digestRef.workerPid === currentPid ? streamEntry.digestRef : null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (ref) {
+            const out = await runInspect({ inputDigestRef: ref.id });
+            if (out.verdict?.ruleId !== 'MODERATION-DIGEST-MISS') return out.verdict;
+            // Cache dropped or worker rotated: rebuild the registration.
+            streamEntry.digestRef = null;
+            ref = null;
+            continue;
+          }
+          const id = randomUUID();
+          const out = await runInspect({ inputDigest: correlated.textDigest, digestCacheId: id });
+          if (out.verdict?.ruleId !== 'MODERATION-DIGEST-MISS') {
+            streamEntry.digestRef = { id, workerPid: currentPid };
+            return out.verdict;
+          }
+          // A miss on a registration round is abnormal; one retry with a
+          // fresh id, then the loop ends and fails closed below.
+        }
+        return buildFailClosedModerationVerdict(stage, 'Input digest reference could not be established; failing closed.', {
+          ruleId: 'MODERATION-DIGEST-MISS',
+          requestId,
+          decision: 'block',
+        });
       };
 
       if (meta.phase === 'stream_start') {
@@ -714,7 +755,7 @@ export async function apply(ctx, cfg = {}) {
           meta.signal.addEventListener('abort', onAbort, { once: true });
           cleanup = () => meta.signal.removeEventListener('abort', onAbort);
         }
-        activeStreams.set(meta.streamId, { session, cleanup });
+        activeStreams.set(meta.streamId, { session, cleanup, digestRef: null });
         return output;
       }
 
@@ -816,6 +857,7 @@ export async function apply(ctx, cfg = {}) {
 
       if (meta.phase === 'stream_end') {
         const session = removeActiveStream(meta.streamId);
+        carriedStreamEntry = session || null;
         correlation.markStreamHandled(meta.requestId);
         try {
           if (!session || meta.signal?.aborted) return inactiveStreamResult();
@@ -865,6 +907,7 @@ export async function apply(ctx, cfg = {}) {
             ...(anyRedacted ? { redacted: true } : {}),
           };
         } finally {
+          carriedStreamEntry = null;
           detachCorrelationAbort(meta.requestId);
           correlation.clearInput(meta.requestId);
         }

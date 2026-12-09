@@ -825,3 +825,136 @@ test('llm-guard: 413 payload limit blocks hard even under escalate fallback and 
   assert.equal(abortedResult.rule, 'MODERATION-STREAM-ABORTED');
   assert.equal(abortedResult.releaseChunks?.length ?? 0, 0);
 });
+
+test('llm-guard: SC-1 digest reference registers once, reuses per round, and re-registers on miss', async () => {
+  const streamHooks = { before: [], after: [] };
+  const inspectHooks = { before: [], after: [] };
+  const disposers = [];
+  const captured = [];
+  const registeredIds = new Set();
+  let missOnce = false;
+  const fakeCtx = {
+    get(slot) {
+      if (slot === 'content:inspect@1') return { hook(phase, fn) { inspectHooks[phase].push(fn); } };
+      if (slot === 'content:stream@1') return { hook(phase, fn) { streamHooks[phase].push(fn); } };
+      return null;
+    },
+    effect(fn) { disposers.push(fn()); },
+  };
+
+  await applyLlmGuard(fakeCtx, {
+    inlineConfig: {
+      mode: 'local-only',
+      defaultScope: 'combined',
+      streaming: { overlapChars: 16, holdbackChars: 0, maxPendingBytes: 65536, redactPolicy: 'mask-continue', reuseInputDigest: true },
+    },
+    preferInlineConfig: true,
+    inspectTransport: async ({ request }) => {
+      captured.push(request);
+      const payload = request.payload || {};
+      if (typeof payload.inputDigestRef === 'string') {
+        if (!missOnce) {
+          missOnce = true;
+          return { verdict: { protocolVersion: 2, decision: 'block', categories: ['moderation.fail_closed'], ruleId: 'MODERATION-DIGEST-MISS', failClosed: true } };
+        }
+        if (!registeredIds.has(payload.inputDigestRef)) {
+          return { verdict: { protocolVersion: 2, decision: 'block', categories: ['moderation.fail_closed'], ruleId: 'MODERATION-DIGEST-MISS', failClosed: true } };
+        }
+        return { verdict: { protocolVersion: 2, decision: 'allow', categories: [] } };
+      }
+      if (typeof payload.digestCacheId === 'string') {
+        registeredIds.add(payload.digestCacheId);
+      }
+      return { verdict: { protocolVersion: 2, decision: 'allow', categories: [] } };
+    },
+  });
+
+  try {
+    const seedInput = { requestId: 'sc1-r', route: '/v1/chat/completions', stage: 'input', text: 'seed input text', payload: { text: 'seed input text' }, alertContext: {} };
+    const inputVerdict = await inspectHooks.before[0](seedInput);
+    assert.equal(inputVerdict.inputVerdict?.decision, 'allow');
+
+    const afterStream = streamHooks.after[0];
+    await afterStream({ ok: true }, { phase: 'stream_start', streamId: 'sc1-s', requestId: 'sc1-r', route: '/v1/chat/completions' });
+    // The first chunk must exceed the session's short-token batching step so
+    // this round actually reaches the engine and registers the digest.
+    const longChunk = 'chunk one with enough characters to pass the batching step. ';
+    await afterStream({ type: 'text', text: longChunk, releaseChunks: [{ type: 'text', text: longChunk }] }, { phase: 'stream_chunk', streamId: 'sc1-s', requestId: 'sc1-r', route: '/v1/chat/completions' });
+    const streamPayloads = captured.filter(r => r.stage === 'stream_chunk');
+    assert.ok(streamPayloads.length >= 1);
+    const registration = streamPayloads.find(r => typeof r.payload?.digestCacheId === 'string');
+    assert.ok(registration, 'first combined round must register the full digest');
+    assert.equal(registration.payload.inputDigest, 'seed input text');
+    const cacheId = registration.payload.digestCacheId;
+    assert.match(cacheId, /[0-9a-f-]{36}/);
+
+    await afterStream({ type: 'text', text: 'chunk two', releaseChunks: [{ type: 'text', text: 'chunk two' }] }, { phase: 'stream_chunk', streamId: 'sc1-s', requestId: 'sc1-r', route: '/v1/chat/completions' });
+    // The second round is below the batching step, so drive one more long
+    // chunk to exercise the reference path: the mock answers the first
+    // reference with a miss, so the plugin must fall back to a re-registration
+    // (full digest + fresh id) within the same round.
+    const thirdChunk = 'chunk three again long enough to pass the batching step for the reference round. ';
+    await afterStream({ type: 'text', text: thirdChunk, releaseChunks: [{ type: 'text', text: thirdChunk }] }, { phase: 'stream_chunk', streamId: 'sc1-s', requestId: 'sc1-r', route: '/v1/chat/completions' });
+    const missRound = captured.filter(r => r.stage === 'stream_chunk');
+    const refs = missRound.filter(r => typeof r.payload?.inputDigestRef === 'string');
+    assert.equal(refs.length, 1);
+    assert.equal(refs[0].payload.inputDigestRef, cacheId);
+    assert.equal('inputDigest' in refs[0].payload, false, 'reference rounds must not re-send the full digest');
+    const reRegister = missRound.filter(r => typeof r.payload?.digestCacheId === 'string');
+    assert.equal(reRegister.length, 2);
+    assert.notEqual(reRegister[1].payload.digestCacheId, cacheId);
+    assert.equal(reRegister[1].payload.inputDigest, 'seed input text');
+
+    await afterStream(
+      { result: { text: 'done' }, text: 'chunk two', releaseChunks: [{ type: 'text', text: 'chunk two' }], verdict: { protocolVersion: 2, decision: 'allow', categories: [] } },
+      { phase: 'stream_end', streamId: 'sc1-s', requestId: 'sc1-r' },
+    );
+    const endRound = captured.filter(r => r.stage === 'stream_end');
+    assert.ok(endRound.length >= 1, 'stream_end must inspect; captured stages: ' + JSON.stringify(captured.map(r => r.stage)));
+    assert.ok(endRound.every(r => typeof r.payload?.inputDigestRef === 'string' || typeof r.payload?.digestCacheId === 'string'),
+      'stream_end payloads: ' + JSON.stringify(endRound.map(r => r.payload)));
+  } finally {
+    for (const dispose of disposers) await dispose();
+  }
+});
+
+test('llm-guard: SC-1 digest registration and reference round-trip against the real Python worker', async () => {
+  const client = createModerationEngineClient({ spawnService: true, timeoutMs: 10000 });
+  try {
+    await client.ensureRunning();
+    const seedDigest = 'User asked about the water cycle and cloud formation.';
+    const register = await client.inspect({
+      protocolVersion: 2,
+      stage: 'stream_chunk',
+      requestId: 'sc1-real-1',
+      route: '/v1/chat/completions',
+      payload: { chunk: 'Water evaporates and forms clouds.', inputDigest: seedDigest, digestCacheId: 'sc1-real-cache-1' },
+      modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: 'Water evaporates and forms clouds.' }],
+    }, { mode: 'local-only', policyProfile: 'balanced' });
+    assert.equal(register.verdict.decision, 'allow');
+
+    const reference = await client.inspect({
+      protocolVersion: 2,
+      stage: 'stream_chunk',
+      requestId: 'sc1-real-1',
+      route: '/v1/chat/completions',
+      payload: { chunk: 'Then it rains.', inputDigestRef: 'sc1-real-cache-1' },
+      modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: 'Then it rains.' }],
+    }, { mode: 'local-only', policyProfile: 'balanced' });
+    assert.equal(reference.verdict.decision, 'allow', JSON.stringify(reference.verdict));
+
+    const stolen = await client.inspect({
+      protocolVersion: 2,
+      stage: 'stream_chunk',
+      requestId: 'sc1-real-other',
+      route: '/v1/chat/completions',
+      payload: { chunk: 'Then it rains.', inputDigestRef: 'sc1-real-cache-1' },
+      modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: 'Then it rains.' }],
+    }, { mode: 'local-only', policyProfile: 'balanced' });
+    assert.equal(stolen.verdict.decision, 'block');
+    assert.equal(stolen.verdict.ruleId, 'MODERATION-DIGEST-MISS');
+    assert.equal(stolen.verdict.failClosed, true);
+  } finally {
+    await client.close();
+  }
+});

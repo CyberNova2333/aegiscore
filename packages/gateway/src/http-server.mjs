@@ -26,6 +26,7 @@ import {
   isLoopbackHost,
   normalizeConversationContext,
   normalizeModalityPackets,
+  stripInternalInspectControlFields,
 } from '@aegis-core/shared';
 
 export const DEFAULT_GATEWAY_PORT = 18800;
@@ -591,7 +592,7 @@ export async function createAegisHttpServer({
             packets: mergedPackets,
           };
         }
-        const rawPayload = body.payload !== undefined ? body.payload : null;
+        const rawPayload = body.payload !== undefined ? stripInternalInspectControlFields(body.payload) : null;
         if (extracted.text && extracted.packets === null && rawPayload && typeof rawPayload === 'object' && rawPayload.text !== extracted.text) {
           extracted.packets = [{ modality: 'text', refKind: 'inline', inlineData: extracted.text }];
         }

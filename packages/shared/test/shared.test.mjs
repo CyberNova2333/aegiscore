@@ -15,6 +15,7 @@ import {
   createFrozenRpm,
   extractConversationFromHeaders,
   extractOpenAiModalityPackets,
+  stripInternalInspectControlFields,
   isBlockedResolvedTarget,
   isRpmShape,
   matchTargetedChannelRules,
@@ -154,6 +155,21 @@ test('shared: network-policy SSRF classifier and moderation/fence configs', () =
   assert.equal(modCfg.fallback.onAllFailedInput, 'block');
   // The proxy multimodal opt-in defaults closed and only a strict boolean opens it.
   assert.equal(modCfg.upstreamProxy.allowMultimodalInputs, false);
+  // SC-1 digest reuse follows the same strict-boolean rule and stays closed by default.
+  assert.equal(modCfg.streaming.reuseInputDigest, false);
+  const modReuse = validateModerationConfig({ streaming: { reuseInputDigest: true } });
+  assert.equal(modReuse.streaming.reuseInputDigest, true);
+  const modReuseFalsy = validateModerationConfig({ streaming: { reuseInputDigest: 'yes' } });
+  assert.equal(modReuseFalsy.streaming.reuseInputDigest, false);
+  // Internal SC-1 / LA-1 control fields are stripped from client payloads.
+  const stripped = stripInternalInspectControlFields({
+    text: 'visible', inputDigestRef: 'c1', digestCacheId: 'c2',
+    streamHoldbackAppliedChars: 160, streamLookaheadTail: 'x', lookaheadTailLength: 4,
+  });
+  assert.deepEqual(stripped, { text: 'visible' });
+  assert.deepEqual(stripInternalInspectControlFields({ text: 'kept' }), { text: 'kept' });
+  assert.equal(stripInternalInspectControlFields(null), null);
+  assert.deepEqual(stripInternalInspectControlFields(['arr']), ['arr']);
   const modMm = validateModerationConfig({
     upstreamProxy: { allowMultimodalInputs: true },
   });

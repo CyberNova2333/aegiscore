@@ -28,6 +28,8 @@ const STREAM_CONTROL_KEYS = new Set([
   'result',
   'streamHoldbackAppliedChars',
   'streamLookaheadTail',
+  'digestCacheId',
+  'inputDigestRef',
 ]);
 
 export function sanitizeRawStreamChunk(raw, { strict = false } = {}) {

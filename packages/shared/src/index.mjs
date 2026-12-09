@@ -66,6 +66,7 @@ export {
   buildContentInspectRequest,
   validateContentInspectVerdict,
   extractOpenAiModalityPackets,
+  stripInternalInspectControlFields,
   applyOutputRedaction,
 } from './content-guard.mjs';
 export {

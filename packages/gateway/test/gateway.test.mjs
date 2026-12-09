@@ -1228,7 +1228,7 @@ test('streaming guardExchange preserves input escalate verdict, ruleId, telemetr
 
 test('dual-plugin LA-1 lookahead shares the withheld tail as a hint and protects llm-only cross-cut matches', { timeout: 25_000 }, async () => {
   const { sanitizeRawStreamChunk } = await import('../src/pipeline.mjs');
-  const sanitized = sanitizeRawStreamChunk({ type: 'text', text: 'safe', streamHoldbackAppliedChars: 160, streamLookaheadTail: 'untrusted' }, { strict: true });
+  const sanitized = sanitizeRawStreamChunk({ type: 'text', text: 'safe', streamHoldbackAppliedChars: 160, streamLookaheadTail: 'untrusted', digestCacheId: 'c1', inputDigestRef: 'c1' }, { strict: true });
   assert.deepEqual(sanitized, { type: 'text', text: 'safe' });
 
   for (const dedupEnabled of [false, true]) {

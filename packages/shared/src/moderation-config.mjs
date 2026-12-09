@@ -122,6 +122,7 @@ export const DEFAULT_MODERATION_CONFIG = Object.freeze({
     maxPendingBytes: 256 * 1024,
     redactPolicy: 'mask-continue',
     deduplicateUpstreamHoldback: false,
+    reuseInputDigest: false,
   }),
   media: Object.freeze({
     maxImageBytes: 20 * 1024 * 1024,
@@ -399,6 +400,9 @@ export function validateModerationConfig(raw = {}, { blockedOrigins = [] } = {})
       maxPendingBytes: clampInt(rawStream.maxPendingBytes, 16_384, 2 * 1024 * 1024, DEFAULT_MODERATION_CONFIG.streaming.maxPendingBytes),
       redactPolicy,
       deduplicateUpstreamHoldback: rawStream.deduplicateUpstreamHoldback === true,
+      // SC-1 (context-sharing protocol): strict-boolean opt-in for referring
+      // to a registered in-stream input digest instead of re-sending it.
+      reuseInputDigest: rawStream.reuseInputDigest === true,
     }),
     media: Object.freeze({
       maxImageBytes: clampInt(rawMedia.maxImageBytes, 1024, 32 * 1024 * 1024, DEFAULT_MODERATION_CONFIG.media.maxImageBytes),

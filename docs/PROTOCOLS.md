@@ -69,6 +69,7 @@
 
 ### 2.2 协议设计
 
+- **配置面**：显式开关 `streaming.reuseInputDigest`（默认 `false`，仅严格布尔生效）。关闭时每轮照旧全量重传 `inputDigest`；开启后按下述注册 / 引用语义执行。与 LA-1 的 `deduplicateUpstreamHoldback` 相互独立。
 - **注册轮**：`stream_start`（或首个 combined 轮）由网关生成不可预测 `digestCacheId`（128-bit 随机），请求携带**完整** `inputDigest` 与该 `cacheId`；Stage 2 服务端缓存 `(cacheId → digest)` 并绑定 `requestId`。
 - **引用轮**：后续 combined 轮携带 `inputDigestRef: cacheId` 而非全文；服务端校验 `(cacheId, requestId)` 匹配后以缓存摘要联合判定。**引用不改变检查范围**（`I-2`）：摘要文本在引用轮与注册轮语义等同。
 - **并发隔离**（`I-6`）：缓存条目绑定 `(cacheId, requestId)`；并发流各自独立；沿用既有 ContextVar 请求隔离。
@@ -80,12 +81,14 @@
 - **入口剥离**：`digestCacheId` / `inputDigestRef` 列入内部控制字段，`sanitizeRawStreamChunk` 与 `/v1/inspect` 入口同步剥离（`I-3`）。
 - **收益边界**：仅减少 IPC 字节数，不减少联合判定语义；灰区 / Canary / 云后端继续收到等同文本。
 
-### 2.3 实施前提（下一轮）
+### 2.3 实施前提（已满足，2026-12-09 落地）
 
-1. 协议字段与剥离固化（shared contracts + 入口剥离回归）；
-2. Stage 2 服务端缓存与 miss Fail-Closed 回归（真实双 Worker）；
-3. 网关侧世代跟踪与回退重传回归（复用 2026-12-08 轮 `readActivePreviousSecret` 式的「以实际观测为准」模式与既有 Worker 世代 token 机制）；
-4. 并发流 1024 容量与逐出回归。
+1. 协议字段与剥离固化：`sanitizeRawStreamChunk` 与 `stripInternalInspectControlFields`（`/v1/inspect` payload 级剥离）均已落地并含回归；
+2. Stage 2 服务端缓存与 miss Fail-Closed 回归（router 级 3 组 + 真实双 Worker IPC 往返）；
+3. 网关侧世代跟踪与回退重传回归（引用轮 miss 同轮降级为重新注册，重试失败才 Fail-Closed；`stream_end` 轮通过 carried entry 维持引用）；
+4. 并发流 1024 容量与 LRU 逐出回归。
+
+**实施补充语义**（与 §2.2 的差异澄清）：`stream_end` 进入时活跃流条目已被移除，其 `digestRef` 以 carried entry 形式贯穿终局轮，保证最终尾部与结果检查继续引用而非退回全量；`stream_end` 成功后在服务端释放该请求的全部缓存条目（Python 侧实现），失败路径由 LRU 容量兜底。
 
 ---
 
@@ -99,4 +102,5 @@ LA-1 与 SC-1 的共享状态均为**单实例会话态**（流内快照与单�
 
 ## 4. 变更记录
 
-- 2026-12-09：LA-1 实施落地（rule-fence 快照生产、llm-guard 只读消费与 `W_eff` 缩减、redact 延迟规则、终局轮忽略、入口剥离既有字段复用）；`deduplicateUpstreamHoldback` 恢复实际缩减语义；SC-1 设计定稿待实施。
+- 2026-12-09：LA-1 实施落地（rule-fence 快照生产、llm-guard 只读消费与 `W_eff` 缩减、redact 延迟规则、终局轮忽略、入口剥离既有字段复用）；`deduplicateUpstreamHoldback` 恢复实际缩减语义。
+- 2026-12-09：SC-1 实施落地（`streaming.reuseInputDigest` 显式开关、注册 / 引用轮、`stream_end` 释放与 carried entry、LRU 1024 容量、入口 payload 级剥离、miss 同轮重注册回退）；`MODERATION-DIGEST-MISS` Fail-Closed 固化。

@@ -20,6 +20,7 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from engine import doc_sandbox
+from engine import router as engine_router
 
 from engine.backends import cloud_baidu
 from engine.backends.cloud_baidu import clear_baidu_token_cache
@@ -2125,6 +2126,96 @@ class EngineTransportRegressionSuite(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class Sc1DigestReferenceTests(unittest.TestCase):
+    @staticmethod
+    def _req(stage, request_id, payload):
+        return {
+            "protocolVersion": 2,
+            "stage": stage,
+            "requestId": request_id,
+            "route": "/v1/chat/completions",
+            "payload": payload,
+            "modalityPackets": [{"modality": "text", "refKind": "inline", "inlineData": str(payload.get("chunk", ""))}],
+        }
+
+    def setUp(self):
+        with engine_router._DIGEST_CACHE_LOCK:
+            engine_router._DIGEST_CACHE.clear()
+
+    def test_sc1_register_reference_and_stream_end_release(self):
+        cfg = {"mode": "local-only", "policyProfile": "balanced"}
+        register = engine_router.evaluate_inspection(
+            inspect_request=self._req("stream_chunk", "sc1-a", {"chunk": "answer", "inputDigest": "seed digest", "digestCacheId": "c-sc1-a"}),
+            config=cfg,
+        )
+        self.assertEqual(register["verdict"]["decision"], "allow")
+        # Reference round resolves to the registered digest with identical semantics.
+        reference = engine_router.evaluate_inspection(
+            inspect_request=self._req("stream_chunk", "sc1-a", {"chunk": "more", "inputDigestRef": "c-sc1-a"}),
+            config=cfg,
+        )
+        self.assertEqual(reference["verdict"]["decision"], "allow")
+        # stream_end releases the per-request cache entry; a later reference misses.
+        closing = engine_router.evaluate_inspection(
+            inspect_request=self._req("stream_end", "sc1-a", {"chunk": "tail", "inputDigestRef": "c-sc1-a"}),
+            config=cfg,
+        )
+        self.assertEqual(closing["verdict"]["decision"], "allow")
+        missed = engine_router.evaluate_inspection(
+            inspect_request=self._req("stream_chunk", "sc1-a", {"chunk": "post", "inputDigestRef": "c-sc1-a"}),
+            config=cfg,
+        )
+        self.assertEqual(missed["verdict"]["decision"], "block")
+        self.assertEqual(missed["verdict"]["ruleId"], "MODERATION-DIGEST-MISS")
+        self.assertTrue(missed["verdict"].get("failClosed"))
+
+    def test_sc1_miss_cross_request_and_contradiction_fail_closed(self):
+        cfg = {"mode": "local-only", "policyProfile": "balanced"}
+        unknown = engine_router.evaluate_inspection(
+            inspect_request=self._req("stream_chunk", "sc1-b", {"chunk": "x", "inputDigestRef": "never-registered"}),
+            config=cfg,
+        )
+        self.assertEqual(unknown["verdict"]["ruleId"], "MODERATION-DIGEST-MISS")
+        engine_router.evaluate_inspection(
+            inspect_request=self._req("stream_chunk", "sc1-c", {"chunk": "x", "inputDigest": "d", "digestCacheId": "c-sc1-c"}),
+            config=cfg,
+        )
+        stolen = engine_router.evaluate_inspection(
+            inspect_request=self._req("stream_chunk", "sc1-d", {"chunk": "x", "inputDigestRef": "c-sc1-c"}),
+            config=cfg,
+        )
+        self.assertEqual(stolen["verdict"]["ruleId"], "MODERATION-DIGEST-MISS")
+        both = engine_router.evaluate_inspection(
+            inspect_request=self._req("stream_chunk", "sc1-c", {"chunk": "x", "inputDigest": "d", "inputDigestRef": "c-sc1-c"}),
+            config=cfg,
+        )
+        self.assertEqual(both["verdict"]["ruleId"], "MODERATION-DIGEST-MISS")
+        # After the failed cross-request probe the suspect entry is dropped.
+        again = engine_router.evaluate_inspection(
+            inspect_request=self._req("stream_chunk", "sc1-c", {"chunk": "x", "inputDigestRef": "c-sc1-c"}),
+            config=cfg,
+        )
+        self.assertEqual(again["verdict"]["ruleId"], "MODERATION-DIGEST-MISS")
+
+    def test_sc1_lru_capacity_evicts_oldest(self):
+        cfg = {"mode": "local-only", "policyProfile": "balanced"}
+        for idx in range(engine_router._DIGEST_CACHE_LIMIT + 1):
+            engine_router.evaluate_inspection(
+                inspect_request=self._req("stream_chunk", f"sc1-lru-{idx}", {"chunk": "x", "inputDigest": "d", "digestCacheId": f"c-lru-{idx}"}),
+                config=cfg,
+            )
+        oldest = engine_router.evaluate_inspection(
+            inspect_request=self._req("stream_chunk", "sc1-lru-0", {"chunk": "x", "inputDigestRef": "c-lru-0"}),
+            config=cfg,
+        )
+        self.assertEqual(oldest["verdict"]["ruleId"], "MODERATION-DIGEST-MISS")
+        newest = engine_router.evaluate_inspection(
+            inspect_request=self._req("stream_chunk", f"sc1-lru-{engine_router._DIGEST_CACHE_LIMIT}", {"chunk": "x", "inputDigestRef": f"c-lru-{engine_router._DIGEST_CACHE_LIMIT}"}),
+            config=cfg,
+        )
+        self.assertEqual(newest["verdict"]["decision"], "allow")
 
 
 if __name__ == "__main__":

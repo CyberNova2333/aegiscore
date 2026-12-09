@@ -10,11 +10,11 @@
 
 ## D-01 · inputDigest 重复传输优化（原 `74-10` 性能遗留）
 
-> **状态更新（2026-12-09）：** 前置协议设计完成——[上下文共享协议](./PROTOCOLS.md) SC-1 定稿：`digestCacheId` 注册轮 / `inputDigestRef` 引用轮、单流生命周期缓存、`(cacheId, requestId)` 并发绑定、容量逐出、Worker 世代检测回退重传、引用 miss 一律 Fail-Closed（`MODERATION-DIGEST-MISS`）。**实施待下一轮**，按协议 §2.3 前提执行。
+> **状态更新（2026-12-09）：** 完成——[上下文共享协议](./PROTOCOLS.md) SC-1 落地：`streaming.reuseInputDigest` 显式开关（默认 `false`）下，首个 combined 轮以不可预测 `digestCacheId` 注册完整输入摘要并绑定请求，后续轮仅携带 `inputDigestRef`；`stream_end` 释放该请求条目，LRU 1024 容量兜底，引用 miss 同轮降级重注册、重试失败一律 `MODERATION-DIGEST-MISS` Fail-Closed；外部入口 payload 级剥离控制字段。router 级回归（注册 / 引用 / 释放 / miss / 跨请求 / 矛盾 / LRU）与真实 Worker IPC 往返见[验收记录](./reviews/2026-12-09-digest-reference.md)。
 
-- **现状：** `combined` 模式在每次逐次审查请求中传递完整输入摘要，保持"输入上下文与输出内容一起判断"的语义；两阶段各自独立发送，同一请求内存在重复传输。
-- **前置条件：** 已由 PROTOCOLS.md SC-1 完成；实施需协议字段剥离固化、服务端缓存与 miss 回归、网关世代跟踪回退回归、并发容量回归。
-- **涉及位置：** `plugins/llm-guard/src/index.mjs`（combined 载荷构造）、`plugins/llm-guard/src/correlation.mjs`、`plugins/llm-guard/src/stream-session.mjs`。
+- **现状：** combined 载荷传输优化已交付；引用轮语义与全量重传完全等同（联合判定文本一致），仅减少 IPC 字节数。
+- **前置条件：** 已全部满足；`D-06` 水平扩展须遵守 PROTOCOLS.md §3 流亲和性硬约束（摘要缓存为单实例会话态）。
+- **涉及位置：** `plugins/llm-guard/src/index.mjs`、`plugins/llm-guard/engine/router.py`、`packages/shared/src/content-guard.mjs`（剥离合约）、`packages/gateway/src/http-server.mjs`（入口剥离）。
 
 ## D-02 · 共享只读流式前瞻窗口协议
 

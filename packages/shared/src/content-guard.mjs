@@ -27,6 +27,13 @@ const MIME_TYPE_RE = /^[a-z0-9][a-z0-9.+-]{0,31}\/[a-z0-9][a-z0-9.+-]{0,63}$/i;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 const INLINE_SAFE_LIMIT_BYTES = 24 * 1024 * 1024;
 const DATA_URI_RE = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+)(?:;[a-z0-9._=-]+)*;base64,([A-Za-z0-9+/=\s]+)$/i;
+const INTERNAL_INSPECT_CONTROL_FIELDS = Object.freeze([
+  'inputDigestRef',
+  'digestCacheId',
+  'streamHoldbackAppliedChars',
+  'streamLookaheadTail',
+  'lookaheadTailLength',
+]);
 
 function clampReason(value, maxLen = 240) {
   if (typeof value !== 'string') return '';
@@ -498,4 +505,18 @@ export function applyOutputRedaction(responseObj, verdict, { stage = 'output' } 
   }
 
   return { ...responseObj, text: replacement, redacted: true };
+}
+
+/**
+ * SC-1 (context-sharing protocol) ingress contract: internal digest-reference
+ * control fields are produced by the in-process gateway plugins and must never
+ * be accepted from external clients. Strip them from any client-supplied
+ * inspection payload before the request enters the moderation pipeline.
+ */
+export function stripInternalInspectControlFields(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  if (!INTERNAL_INSPECT_CONTROL_FIELDS.some(field => Object.hasOwn(payload, field))) return payload;
+  const next = { ...payload };
+  for (const field of INTERNAL_INSPECT_CONTROL_FIELDS) delete next[field];
+  return next;
 }

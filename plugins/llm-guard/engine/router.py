@@ -7,6 +7,7 @@ import atexit
 import json
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from typing import Any, Dict, List, Optional, Tuple
@@ -136,6 +137,80 @@ def _extract_packet_text(raw_payload: Any, packets: List[SanitizedPacket]) -> st
                 if rest:
                     parts.append(json.dumps(rest, ensure_ascii=False)[:12000])
     return "\n".join(parts)
+
+
+class DigestReferenceError(ValueError):
+    """SC-1: a digest reference could not be resolved; the request fails closed."""
+
+
+_DIGEST_CACHE_LIMIT = 1024
+_DIGEST_CACHE_MAX_CHARS = 2 * 1024 * 1024
+_DIGEST_CACHE_ID_MAX = 128
+_DIGEST_CACHE_LOCK = threading.Lock()
+# cacheId -> (requestId, digest); OrderedDict provides LRU eviction order.
+_DIGEST_CACHE: "OrderedDict[str, Tuple[str, str]]" = OrderedDict()
+
+
+def _digest_cache_store(cache_id: str, request_id: str, digest: str) -> None:
+    with _DIGEST_CACHE_LOCK:
+        _DIGEST_CACHE[cache_id] = (request_id, digest)
+        _DIGEST_CACHE.move_to_end(cache_id)
+        while len(_DIGEST_CACHE) > _DIGEST_CACHE_LIMIT:
+            _DIGEST_CACHE.popitem(last=False)
+
+
+def _digest_cache_release_request(request_id: str) -> None:
+    with _DIGEST_CACHE_LOCK:
+        stale = [cid for cid, (rid, _digest) in _DIGEST_CACHE.items() if rid == request_id]
+        for cid in stale:
+            _DIGEST_CACHE.pop(cid, None)
+
+
+def _resolve_digest_reference(raw_payload: Any, *, stage: str, request_id: str) -> Any:
+    """Resolve SC-1 registration / reference payloads into an equivalent inline
+    digest payload. Returns a shallow copy with control fields stripped; the
+    input object is never mutated. Raises DigestReferenceError on any mismatch,
+    contradiction or cache miss — the caller fails closed (I-4)."""
+    if not isinstance(raw_payload, dict):
+        return raw_payload
+    ref = raw_payload.get("inputDigestRef")
+    cache_id = raw_payload.get("digestCacheId")
+    digest = raw_payload.get("inputDigest")
+
+    if ref is not None and digest is not None:
+        raise DigestReferenceError("Payload may not carry both inputDigest and inputDigestRef.")
+    if cache_id is not None:
+        if not isinstance(cache_id, str) or not 0 < len(cache_id) <= _DIGEST_CACHE_ID_MAX:
+            raise DigestReferenceError("Invalid digest cache id.")
+    if ref is not None:
+        if not isinstance(ref, str) or not 0 < len(ref) <= _DIGEST_CACHE_ID_MAX:
+            raise DigestReferenceError("Invalid input digest reference.")
+        with _DIGEST_CACHE_LOCK:
+            entry = _DIGEST_CACHE.get(ref)
+            if entry is None:
+                raise DigestReferenceError("Referenced digest is not registered for this worker generation.")
+            bound_request, cached_digest = entry
+            _DIGEST_CACHE.move_to_end(ref)
+        if bound_request != request_id:
+            # A reference from a different request is a cross-stream injection
+            # attempt (I-6); drop the suspect entry and fail closed.
+            with _DIGEST_CACHE_LOCK:
+                _DIGEST_CACHE.pop(ref, None)
+            raise DigestReferenceError("Referenced digest is bound to a different request.")
+        clean = {k: v for k, v in raw_payload.items() if k not in ("inputDigestRef", "digestCacheId")}
+        clean["inputDigest"] = cached_digest
+        if stage in ("stream_end", "combined"):
+            _digest_cache_release_request(request_id)
+        return clean
+
+    if cache_id is not None:
+        if not isinstance(digest, str) or not digest.strip():
+            raise DigestReferenceError("Digest registration requires the full inline inputDigest.")
+        if len(digest) > _DIGEST_CACHE_MAX_CHARS:
+            raise DigestReferenceError("Digest exceeds the registration size limit.")
+        _digest_cache_store(cache_id, request_id, digest)
+        return {k: v for k, v in raw_payload.items() if k != "digestCacheId"}
+    return raw_payload
 
 
 def _extract_combined_text(raw_payload: Any, packets: List[SanitizedPacket]) -> str:
@@ -597,6 +672,26 @@ def _evaluate_inspection_scoped(
             )
 
         raw_payload = inspect_request.get("payload")
+        # SC-1 (context-sharing protocol): resolve a registered digest
+        # reference into an equivalent inline digest before any extraction, and
+        # register newly supplied digests bound to this request. Reference or
+        # registration failures fail closed with MODERATION-DIGEST-MISS.
+        try:
+            raw_payload = _resolve_digest_reference(raw_payload, stage=stage, request_id=request_id)
+        except DigestReferenceError as exc:
+            return _format_verdict(
+                BackendResult(
+                    decision="block",
+                    score=0.99,
+                    categories=["moderation.fail_closed"],
+                    rule_id="MODERATION-DIGEST-MISS",
+                    reason=str(exc),
+                    engine_name="digest-reference-guard",
+                    fail_closed=True,
+                ),
+                request_id=request_id,
+                stage=stage,
+            )
         output_text = _extract_packet_text(raw_payload, packets)
         combined_text = _extract_combined_text(raw_payload, packets)
         has_input_digest = bool(
