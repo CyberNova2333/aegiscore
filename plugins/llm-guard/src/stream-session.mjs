@@ -359,9 +359,10 @@ export class StreamInspectSession {
           inlineData: inspectionText,
         });
       }
+      const inspectionPayload = reasoningEvent ? { text: inspectionText } : obj;
       const chunkVerdict = await inspectFn({
         stage: 'stream_chunk', streamId: this.#streamId, requestId: this.#requestId,
-        route: this.#route, model: this.#model, seq, payload: obj, modalityPackets: packets.length > 0 ? packets : null,
+        route: this.#route, model: this.#model, seq, payload: inspectionPayload, modalityPackets: packets.length > 0 ? packets : null,
       });
       if (this.#aborted) return this.#abortResult;
       if (chunkVerdict.decision === 'block') return this.#latchBlock(toBlockResult(chunkVerdict));
