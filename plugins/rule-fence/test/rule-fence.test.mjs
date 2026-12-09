@@ -1160,14 +1160,15 @@ test('rule-fence: output redaction fails closed on unrewritable response shapes'
   };
   await applyRuleFence(env.ctx, { client: mockClient, inlineConfig: config, preferInlineConfig: true });
   try {
-    // Unknown response shape (deliverable text only inside modalityPackets):
-    // the redact verdict cannot structurally rewrite the object, so the fence
-    // must fail closed instead of appending redacted text next to the
-    // untouched original fields.
+    // Unknown response shape (flagged text in an arbitrary field): the redact
+    // verdict cannot structurally rewrite the object, so the fence must fail
+    // closed instead of appending redacted text next to untouched fields.
+    // (modalityPackets are rewritten by the fence separately and are not part
+    // of this unrewritable-shape case.)
     const shapeOut = await env.inspectSlot.run(
       { requestId: 'req-fence-shape', route: '/v1/chat/completions' },
       () => ({
-        response: { modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: 'leaked SECRET_SHAPE_TOKEN' }] },
+        response: { custom: 'leaked SECRET_SHAPE_TOKEN' },
       }),
     );
     assert.equal(shapeOut.blocked, true, 'redact on an unrewritable response shape must fail closed');

@@ -10,6 +10,7 @@ import {
   extractOpenAiModalityPackets,
   normalizeConversationContext,
   normalizeModalityPackets,
+  stripInternalInspectControlFields,
 } from '@aegis-core/shared';
 import {
   applySecurityHeaders,
@@ -53,6 +54,9 @@ const PLAYGROUND_STREAM_CONTROL_KEYS = new Set([
   'result',
   'streamHoldbackAppliedChars',
   'streamLookaheadTail',
+  'lookaheadTailLength',
+  'digestCacheId',
+  'inputDigestRef',
 ]);
 
 function sanitizePlaygroundStreamChunk(raw) {
@@ -607,7 +611,18 @@ export async function createUnifiedConsoleServer({
 
       if (req.method === 'GET' && reqUrl.pathname === '/api/moderation/config') {
         if (!verifyFetchSiteSameOriginOrNone(req, false)) return sendJson(res, 403, { error: 'Cross-site request rejected.' });
-        return sendJson(res, 200, { ok: true, config: readModerationConfig() });
+        try {
+          return sendJson(res, 200, { ok: true, config: readModerationConfig() });
+        } catch (error) {
+          // A semantically-invalid stored config must not lock the operator out
+          // of the config page: show validated defaults plus the error so a
+          // corrected save can replace the corrupt file.
+          return sendJson(res, 200, {
+            ok: true,
+            config: DEFAULT_MODERATION_CONFIG,
+            configError: error?.message || 'Stored moderation configuration is invalid.',
+          });
+        }
       }
 
       if (req.method === 'POST' && reqUrl.pathname === '/api/moderation/config') {
@@ -744,7 +759,7 @@ export async function createUnifiedConsoleServer({
             }
             extracted = { text: textParts.join('\n'), packets: mergedPackets };
           }
-          const rawPayload = body.payload !== undefined ? body.payload : null;
+          const rawPayload = body.payload !== undefined ? stripInternalInspectControlFields(body.payload) : null;
           if (extracted.text && extracted.packets === null && rawPayload && typeof rawPayload === 'object' && rawPayload.text !== extracted.text) {
             extracted.packets = [{ modality: 'text', refKind: 'inline', inlineData: extracted.text }];
           }

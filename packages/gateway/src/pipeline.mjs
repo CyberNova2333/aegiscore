@@ -28,6 +28,7 @@ const STREAM_CONTROL_KEYS = new Set([
   'result',
   'streamHoldbackAppliedChars',
   'streamLookaheadTail',
+  'lookaheadTailLength',
   'digestCacheId',
   'inputDigestRef',
 ]);

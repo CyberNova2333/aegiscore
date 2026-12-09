@@ -276,6 +276,11 @@ function extractExplicitText(value) {
   return parts.filter(Boolean).join('\n');
 }
 
+function lookaheadSnapshot(pendingText) {
+  const text = typeof pendingText === 'string' ? pendingText : '';
+  return text.length > 2048 ? text.slice(-2048).toWellFormed() : text;
+}
+
 function extractTextFromOutputAndPackets(output) {
   const parts = [];
   const seen = new Set();
@@ -749,7 +754,21 @@ export async function apply(ctx, cfg = {}) {
 
       if (verdict.decision === 'allow') return output;
       if (verdict.decision === 'redact') {
-        let redactedResponse = applyOutputRedaction(output?.response ?? output, verdict, { stage: 'output' });
+        // modalityPackets are rewritten by the fence separately; keep them out
+        // of the shared shape allowlist and reattach the rewritten list after.
+        const rawResponse = output?.response ?? output;
+        const packetCarrier = rawResponse && typeof rawResponse === 'object' && !Array.isArray(rawResponse)
+          ? rawResponse.modalityPackets : undefined;
+        let responseForRedaction = rawResponse;
+        if (packetCarrier !== undefined) {
+          const { modalityPackets, ...rest } = rawResponse;
+          responseForRedaction = rest;
+        }
+        let redactedResponse = applyOutputRedaction(responseForRedaction, verdict, { stage: 'output' });
+        if (packetCarrier !== undefined && redactedResponse !== null) {
+          const rewritten = rewriteInlineTextPackets(packetCarrier, verdict.redactedPayload);
+          redactedResponse = { ...redactedResponse, modalityPackets: rewritten ?? packetCarrier };
+        }
         if (redactedResponse === null) {
           // Fail-closed shape contract (2026-12-09 cyclic review follow-up):
           // the deliverable cannot be structurally rewritten, so appending a
@@ -924,15 +943,13 @@ export async function apply(ctx, cfg = {}) {
                 verdict,
               };
             }
-            if (verdict.decision === 'redact' && typeof verdict.redactedPayload === 'string') {
-              // Fail-closed shape contract: an unrewritable result object is
-              // delivered as null instead of keeping its original fields under
-              // a redact label. The stream's deliverable text is the flushed
-              // buffer, which has already been redacted into releaseChunks;
-              // the result field is auxiliary control metadata.
-              redactedResult = typeof output.result === 'string'
-                ? verdict.redactedPayload
-                : applyOutputRedaction(output.result, verdict, { stage: 'stream_end' });
+            if (verdict.decision === 'redact') {
+              // Fail-closed shape contract: every redact decision (including
+              // redactions-only verdicts without a redactedPayload string) must
+              // rewrite the result; an unrewritable object is delivered as null
+              // instead of keeping its original fields under a redact label.
+              // Strings without a payload rewrite to the canonical placeholder.
+              redactedResult = applyOutputRedaction(output.result, verdict, { stage: 'stream_end' });
               resultRedacted = true;
               state.anyRedacted = true;
             }
@@ -1064,7 +1081,7 @@ export async function apply(ctx, cfg = {}) {
           verdict: pickHigherVerdict(state.lastNonAllowVerdict, mediaVerdict),
           ...streamMeta,
           // LA-1: expose the withheld tail as a read-only inspection hint.
-          streamLookaheadTail: state.pendingText,
+          streamLookaheadTail: lookaheadSnapshot(state.pendingText),
         };
       }
       const chunkText = typeof output?.text === 'string'
@@ -1084,7 +1101,7 @@ export async function apply(ctx, cfg = {}) {
           releaseChunks: [],
           verdict: null,
           ...streamMeta,
-          streamLookaheadTail: state.pendingText,
+          streamLookaheadTail: lookaheadSnapshot(state.pendingText),
         };
       }
 
@@ -1128,7 +1145,7 @@ export async function apply(ctx, cfg = {}) {
           releaseChunks: [],
           verdict: null,
           ...streamMeta,
-          streamLookaheadTail: state.pendingText,
+          streamLookaheadTail: lookaheadSnapshot(state.pendingText),
         };
       }
 
@@ -1149,7 +1166,7 @@ export async function apply(ctx, cfg = {}) {
             ? stepVerdict
             : (state.lastNonAllowVerdict || stepVerdict),
           ...streamMeta,
-          streamLookaheadTail: state.pendingText,
+          streamLookaheadTail: lookaheadSnapshot(state.pendingText),
         };
       }
 
@@ -1166,7 +1183,7 @@ export async function apply(ctx, cfg = {}) {
             ? stepVerdict
             : (state.lastNonAllowVerdict || stepVerdict),
           ...streamMeta,
-          streamLookaheadTail: state.pendingText,
+          streamLookaheadTail: lookaheadSnapshot(state.pendingText),
         };
       }
 
@@ -1184,7 +1201,7 @@ export async function apply(ctx, cfg = {}) {
         releaseChunks: state.events.release(released, chunkRedacted),
         verdict: releaseVerdict,
         ...streamMeta,
-        streamLookaheadTail: state.pendingText,
+        streamLookaheadTail: lookaheadSnapshot(state.pendingText),
       };
     }, { order: 10 });
   }

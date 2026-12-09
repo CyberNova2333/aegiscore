@@ -144,7 +144,7 @@ class DigestReferenceError(ValueError):
 
 
 _DIGEST_CACHE_LIMIT = 1024
-_DIGEST_CACHE_MAX_CHARS = 2 * 1024 * 1024
+_DIGEST_CACHE_MAX_CHARS = 16 * 1024
 _DIGEST_CACHE_ID_MAX = 128
 _DIGEST_CACHE_LOCK = threading.Lock()
 # cacheId -> (requestId, digest); OrderedDict provides LRU eviction order.
@@ -199,7 +199,13 @@ def _resolve_digest_reference(raw_payload: Any, *, stage: str, request_id: str) 
             raise DigestReferenceError("Referenced digest is bound to a different request.")
         clean = {k: v for k, v in raw_payload.items() if k not in ("inputDigestRef", "digestCacheId")}
         clean["inputDigest"] = cached_digest
-        if stage in ("stream_end", "combined"):
+        # Only the single-round non-streaming combined path releases at
+        # resolution time. A stream_end may run multiple inspection rounds
+        # (tail gate + final result packet); releasing on the first reference
+        # would turn the next round into a miss and force a full re-register.
+        # Stream-end entries stay bounded by the LRU limit and the 16 KiB
+        # per-entry cap (~16 MiB theoretical) and expire via eviction.
+        if stage == "combined":
             _digest_cache_release_request(request_id)
         return clean
 

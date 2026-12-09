@@ -64,6 +64,7 @@ export class StreamInspectSession {
   #upstreamLookaheadTail = '';
   #redactedSpans = [];
   #pendingRedactedFlag = false;
+  #deferredRedact = false;
   #uninspectedChars = 0;
   #seq = 0;
   #aborted = false;
@@ -143,6 +144,8 @@ export class StreamInspectSession {
 
   get upstreamLookaheadLength() { return this.#upstreamLookaheadTail.length; }
 
+  hasDeferredRedact() { return this.#deferredRedact; }
+
   #recordRedactedSpan(start, end) {
     if (end <= start) return;
     const last = this.#redactedSpans[this.#redactedSpans.length - 1];
@@ -193,6 +196,7 @@ export class StreamInspectSession {
   drainPending() {
     if (this.#aborted || this.#finalized) return [];
     this.#finalized = true;
+    this.#deferredRedact = false;
     const pending = this.#pendingText.toWellFormed();
     const wasRedacted = this.#consumeAllRedacted();
     this.#pendingText = '';
@@ -274,9 +278,13 @@ export class StreamInspectSession {
         // later tail-free round or the final tail gate and keep holding —
         // the conservative direction for release timing. The final tail gate
         // itself is never deferred: it runs with an empty snapshot and must
-        // apply the rewrite so the stream can complete.
+        // apply the rewrite so the stream can complete. The deferred state is
+        // persisted so a hot config change that disables Stage 2 cannot drain
+        // this pending buffer as if it were clean.
+        this.#deferredRedact = true;
         return { blocked: false, heldBack: true, releaseChunks: [], verdict };
       }
+      this.#deferredRedact = false;
       if (this.#redactPolicy === 'strict-block') {
         return this.#latchBlock(toBlockResult({ ...verdict, decision: 'block',
           reason: verdict.reason || 'Redacted stream segment rejected under strict-block policy.',
@@ -495,11 +503,24 @@ export function extractAllFinalResultPackets(result) {
   return packets;
 }
 
+const INLINE_CHAT_RESPONSE_KEYS = new Set(['id', 'object', 'created', 'model', 'choices', 'usage']);
+const INLINE_CHAT_CHOICE_KEYS = new Set(['index', 'message', 'finish_reason']);
+const INLINE_CHAT_MESSAGE_KEYS = new Set(['role', 'content']);
+const INLINE_CONTENT_KEYS = new Set(['content', 'text', 'id', 'object', 'model', 'created', 'usage', 'role', 'type', 'finish_reason']);
+const INLINE_TEXT_KEYS = new Set(['text', 'id', 'object', 'model', 'created', 'usage', 'role', 'type', 'finish_reason']);
+
+function hasOnlyKeys(value, allowed) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).every(key => allowed.has(key));
+}
+
 /**
  * Apply a stream_end packet redaction verdict to the final result object.
- * Same fail-closed shape contract as `applyOutputRedaction`: known-safe
- * shapes are rewritten in place; unknown shapes return `null` so the caller
- * fails closed instead of delivering unrewritten fields under a redact label.
+ * Same fail-closed shape contract as `applyOutputRedaction`: known shapes must
+ * match their strict field allowlists (sibling string fields could carry the
+ * flagged text unrewritten), content and text are rewritten together when
+ * both exist, and unknown shapes return `null` unless a bounded scan proves
+ * there is no string content anywhere.
  */
 export function applyInlineResultRedaction(result, verdict) {
   const replacement = typeof verdict?.redactedPayload === 'string'
@@ -507,22 +528,33 @@ export function applyInlineResultRedaction(result, verdict) {
     : JSON.stringify(verdict?.redactedPayload ?? '[REDACTED]');
   if (typeof result === 'string') return replacement;
   if (!result || typeof result !== 'object') return result;
-  if (Array.isArray(verdict?.redactions) && Array.isArray(result.content)) {
-    const nextContent = result.content.map(item => (item && typeof item === 'object' ? { ...item } : item));
-    for (const entry of verdict.redactions) {
-      if (entry.index >= 0 && entry.index < nextContent.length) {
-        nextContent[entry.index] = { type: 'text', text: entry.replacementText };
-      }
-    }
-    return { ...result, content: nextContent };
-  }
   if (Array.isArray(result.content)) {
-    return { ...result, content: [{ type: 'text', text: replacement }] };
+    if (!hasOnlyKeys(result, INLINE_CONTENT_KEYS)) return null;
+    if (Object.hasOwn(result, 'text') && typeof result.text !== 'string') return null;
+    let nextContent;
+    if (Array.isArray(verdict?.redactions) && verdict.redactions.length > 0) {
+      nextContent = result.content.map(item => (item && typeof item === 'object' ? { ...item } : item));
+      for (const entry of verdict.redactions) {
+        if (entry.index >= 0 && entry.index < nextContent.length) {
+          nextContent[entry.index] = { type: 'text', text: entry.replacementText };
+        }
+      }
+    } else {
+      nextContent = [{ type: 'text', text: replacement }];
+    }
+    return {
+      ...result,
+      content: nextContent,
+      ...(typeof result.text === 'string' ? { text: replacement } : {}),
+    };
   }
   if (Array.isArray(result.choices)) {
+    if (!hasOnlyKeys(result, INLINE_CHAT_RESPONSE_KEYS)) return null;
     for (const choice of result.choices) {
       const message = choice && typeof choice === 'object' ? choice.message : null;
       if (!message || typeof message !== 'object'
+          || !hasOnlyKeys(choice, INLINE_CHAT_CHOICE_KEYS)
+          || !hasOnlyKeys(message, INLINE_CHAT_MESSAGE_KEYS)
           || Array.isArray(message.tool_calls)
           || (message.function_call && typeof message.function_call === 'object')) {
         return null;
@@ -534,11 +566,11 @@ export function applyInlineResultRedaction(result, verdict) {
     };
   }
   if (typeof result.text === 'string') {
+    if (!hasOnlyKeys(result, INLINE_TEXT_KEYS)) return null;
     return { ...result, text: replacement };
   }
-  // Unknown shape: no string content anywhere means nothing in the result can
-  // hold the flagged text, so the legacy cosmetic fallback is provably safe;
-  // any string field means the flagged text may survive unrewritten.
+  // Unknown shape: no string content anywhere (and no scan limit) means nothing
+  // in the result can hold the flagged text; anything else fails closed.
   if (!carriesAnyStringValue(result)) {
     return { ...result, text: replacement, content: [{ type: 'text', text: replacement }] };
   }

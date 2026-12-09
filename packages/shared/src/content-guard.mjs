@@ -458,15 +458,17 @@ export function extractOpenAiModalityPackets(inputOrMessages, options = {}) {
  * Bounded deep scan: does the value carry ANY string content anywhere? Used
  * by the redaction fallback to distinguish shapes that provably cannot hold
  * the flagged text (no strings at all) from shapes whose unknown string
- * fields might survive an attempted rewrite.
+ * fields might survive an attempted rewrite. Any scan limit (depth, array
+ * length, key count, cycle) is treated as "cannot prove absence" → true, so
+ * truncation can never be mistaken for a clean bill of health.
  */
 export function carriesAnyStringValue(value, depth = 0, seen = new Set()) {
   if (typeof value === 'string') return value.length > 0;
   if (depth > 8 || value === null || typeof value !== 'object') return false;
-  if (seen.has(value)) return false;
+  if (seen.has(value)) return true;
   seen.add(value);
   if (Array.isArray(value)) {
-    if (value.length > 64) value = value.slice(0, 64);
+    if (value.length > 64) return true;
     for (const item of value) {
       if (carriesAnyStringValue(item, depth + 1, seen)) return true;
     }
@@ -475,11 +477,25 @@ export function carriesAnyStringValue(value, depth = 0, seen = new Set()) {
   let visited = 0;
   for (const child of Object.values(value)) {
     visited += 1;
-    if (visited > 128) return false;
+    if (visited > 128) return true;
     if (carriesAnyStringValue(child, depth + 1, seen)) return true;
   }
   return false;
 }
+
+function hasOnlyKeys(value, allowed) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).every(key => allowed.has(key));
+}
+
+// Known-shape field allowlists. Anything outside the allowlist could carry
+// unrewritten text (reasoning_content, refusal, logprobs, ...), so the shape
+// contract fails closed instead of silently delivering it under "redact".
+const CHAT_RESPONSE_KEYS = new Set(['id', 'object', 'created', 'model', 'choices', 'usage']);
+const CHAT_CHOICE_KEYS = new Set(['index', 'message', 'finish_reason']);
+const CHAT_MESSAGE_KEYS = new Set(['role', 'content']);
+const CONTENT_RESPONSE_KEYS = new Set(['content', 'text', 'id', 'object', 'model', 'created', 'usage', 'role', 'type', 'finish_reason']);
+const TEXT_RESPONSE_KEYS = new Set(['text', 'id', 'object', 'model', 'created', 'usage', 'role', 'type', 'finish_reason']);
 
 /**
  * Apply an output-stage redaction verdict to a deliverable response.
@@ -487,12 +503,10 @@ export function carriesAnyStringValue(value, depth = 0, seen = new Set()) {
  * Fail-closed shape contract (2026-12-09 cyclic review follow-up): the return
  * value is either a structurally rewritten response whose flagged text is
  * guaranteed replaced, or `null` when the shape cannot be safely rewritten —
- * the caller must then degrade the decision to a Fail-Closed block. The
- * previous generic fallback appended a redacted `text` field while keeping
- * every original field verbatim, which silently delivered the offending
- * content under a "redact" label. Unknown shapes that provably carry no
- * string content anywhere keep the legacy cosmetic fallback (nothing can hold
- * the flagged text); unknown shapes with any string field fail closed.
+ * the caller must then degrade the decision to a Fail-Closed block. Known
+ * shapes must match their strict field allowlists; unknown shapes may only
+ * keep the legacy cosmetic fallback when a bounded scan can prove they carry
+ * no string content anywhere (scan limits count as "cannot prove").
  */
 export function applyOutputRedaction(responseObj, verdict, { stage = 'output' } = {}) {
   const checked = validateContentInspectVerdict(verdict, { stage });
@@ -508,13 +522,17 @@ export function applyOutputRedaction(responseObj, verdict, { stage = 'output' } 
   if (!responseObj || typeof responseObj !== 'object') return responseObj;
 
   // OpenAI Chat Completion response shape. Entries without a message object,
-  // or messages carrying tool_calls/function_call payloads, cannot be fully
-  // rewritten in place — signal the caller to fail closed instead.
+  // messages carrying tool_calls/function_call payloads, or any field outside
+  // the strict allowlist cannot be fully rewritten in place — signal the
+  // caller to fail closed instead.
   if (Array.isArray(responseObj.choices)) {
+    if (!hasOnlyKeys(responseObj, CHAT_RESPONSE_KEYS)) return null;
     const nextChoices = [];
     for (const choice of responseObj.choices) {
       const message = choice && typeof choice === 'object' ? choice.message : null;
       if (!message || typeof message !== 'object'
+          || !hasOnlyKeys(choice, CHAT_CHOICE_KEYS)
+          || !hasOnlyKeys(message, CHAT_MESSAGE_KEYS)
           || Array.isArray(message.tool_calls)
           || (message.function_call && typeof message.function_call === 'object')) {
         return null;
@@ -530,31 +548,37 @@ export function applyOutputRedaction(responseObj, verdict, { stage = 'output' } 
     };
   }
 
-  // Generic content array shape
+  // Generic content array shape. When both content and text are present they
+  // are rewritten together; anything outside the allowlist fails closed.
   if (Array.isArray(responseObj.content)) {
+    if (!hasOnlyKeys(responseObj, CONTENT_RESPONSE_KEYS)) return null;
+    if (Object.hasOwn(responseObj, 'text') && typeof responseObj.text !== 'string') return null;
+    let nextContent;
     if (Array.isArray(checked.redactions) && checked.redactions.length > 0) {
-      const nextContent = responseObj.content.map(item => (item && typeof item === 'object' ? { ...item } : item));
+      nextContent = responseObj.content.map(item => (item && typeof item === 'object' ? { ...item } : item));
       for (const entry of checked.redactions) {
         if (entry.index < nextContent.length) {
           nextContent[entry.index] = { type: 'text', text: entry.replacementText };
         }
       }
-      return { ...responseObj, content: nextContent };
+    } else {
+      nextContent = [{ type: 'text', text: replacement }];
     }
     return {
       ...responseObj,
-      content: [{ type: 'text', text: replacement }],
+      content: nextContent,
+      ...(typeof responseObj.text === 'string' ? { text: replacement } : {}),
     };
   }
 
   if (typeof responseObj.text === 'string') {
+    if (!hasOnlyKeys(responseObj, TEXT_RESPONSE_KEYS)) return null;
     return { ...responseObj, text: replacement };
   }
 
   // Unknown object shape. No string content anywhere means nothing in the
-  // deliverable can hold the flagged text, so the legacy cosmetic fallback is
-  // provably safe. Any string field means the flagged text may survive an
-  // attempted rewrite unrewritten — fail closed instead.
+  // deliverable can hold the flagged text. Any string field (or any scan limit)
+  // means the flagged text may survive an attempted rewrite — fail closed.
   if (!carriesAnyStringValue(responseObj)) {
     return { ...responseObj, text: replacement, redacted: true };
   }

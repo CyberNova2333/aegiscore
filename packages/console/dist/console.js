@@ -352,6 +352,12 @@
       suggestedKeys: ["GATEWAY_ADMIN_API_KEY"]
     },
     {
+      unitId: "gateway-observability",
+      title: "gateway-observability \xB7 OTLP \u5BFC\u51FA\u51ED\u636E",
+      desc: "OTLP Collector \u7684 Bearer \u4EE4\u724C\uFF08\u5982 OTLP_AUTH_TOKEN\uFF09\u4EC5\u5728\u542F\u7528 observability.otlpExporter \u65F6\u8BFB\u53D6\uFF0C\u660E\u6587\u4E0D\u843D\u914D\u7F6E\u6587\u4EF6\u3001\u6C38\u4E0D\u56DE\u663E\u3002",
+      suggestedKeys: ["OTLP_AUTH_TOKEN"]
+    },
+    {
       unitId: "alert-notifier",
       title: "alert-notifier \xB7 \u81EA\u52A8\u544A\u8B66\u7B7E\u540D\u5BC6\u94A5",
       desc: "\u4F9B\u5168\u5C40/\u6E20\u9053/\u4F1A\u8BDD\u9608\u503C\u81EA\u52A8\u544A\u8B66\u4F7F\u7528\uFF08HMAC-SHA256 \u7B7E\u540D\u6216\u673A\u5668\u4EBA\u52A0\u7B7E\u5BC6\u94A5\uFF0C\u4EC5\u5199\u5165 0600 \u6587\u4EF6\uFF0C\u6C38\u4E0D\u56DE\u663E\uFF09\u3002",
@@ -1270,6 +1276,22 @@
     if (!cfg) return el("div", { className: "ag-empty" }, "\u6B63\u5728\u52A0\u8F7D LLM \u5BA1\u67E5\u914D\u7F6E\u2026");
     const editor = state.moderationDraft ||= createModerationEditorDraft(cfg);
     const draft = editor.config;
+    if (!draft.observability?.otlpExporter) {
+      draft.observability = {
+        ...draft.observability || {},
+        otlpExporter: {
+          enabled: false,
+          endpoint: null,
+          intervalMs: 15e3,
+          timeoutMs: 5e3,
+          allowLoopbackHttp: false,
+          allowPrivateNetwork: false,
+          authTokenSecret: null,
+          ...draft.observability?.otlpExporter || {}
+        },
+        propagateTraceparent: draft.observability?.propagateTraceparent === true
+      };
+    }
     const saveConfig = async () => {
       if (state.moderationSaving) return;
       try {
@@ -1555,7 +1577,15 @@
         el("input", { type: "checkbox", checked: draft.streaming.deduplicateUpstreamHoldback === true, onChange: (e) => {
           draft.streaming.deduplicateUpstreamHoldback = e.target.checked;
         } }),
-        "\u6263\u7559\u53BB\u91CD\u517C\u5BB9\u9009\u9879\uFF08\u5F53\u524D\u4FDD\u7559\u72EC\u7ACB\u5B89\u5168\u7A97\u53E3\uFF0C\u4E0D\u51CF\u5C11\u7B2C\u4E8C\u9636\u6BB5\u6263\u7559\uFF09"
+        "\u6263\u7559\u53BB\u91CD\uFF08LA-1 \u5171\u4EAB\u524D\u77BB\uFF09\uFF1A\u5F00\u542F\u540E Stage 1 \u7684\u6263\u7559\u5C3E\u90E8\u5FEB\u7167\u5E76\u5165\u6BCF\u8F6E Stage 2 \u68C0\u67E5\u8303\u56F4\uFF08\u68C0\u67E5\u8303\u56F4\u53EA\u589E\u4E0D\u51CF\uFF09\uFF0C\u5E76\u6309\u5FEB\u7167\u957F\u5EA6\u6536\u7F29\u6709\u6548\u6263\u7559\u7A97\u53E3\uFF1B\u5FEB\u7167\u4E3A\u53EA\u8BFB\u63D0\u793A\uFF0C\u7EDD\u4E0D\u4F5C\u4E3A\u653E\u884C\u4F9D\u636E\u3002"
+      ),
+      el(
+        "label",
+        { className: "ag-check" },
+        el("input", { type: "checkbox", checked: draft.streaming.reuseInputDigest === true, onChange: (e) => {
+          draft.streaming.reuseInputDigest = e.target.checked;
+        } }),
+        "\u8DE8\u8F6E\u8F93\u5165\u6458\u8981\u5F15\u7528\uFF08SC-1\uFF09\uFF1A\u9996\u4E2A combined \u8F6E\u6CE8\u518C\u5B8C\u6574\u8F93\u5165\u6458\u8981\uFF0C\u540E\u7EED\u8F6E\u4EC5\u4F20\u5F15\u7528\uFF1B\u5F15\u7528\u4E22\u5931\u540C\u8F6E\u81EA\u52A8\u56DE\u9000\u91CD\u6CE8\u518C\uFF0C\u91CD\u8BD5\u5931\u8D25\u4E00\u5F8B Fail-Closed \u963B\u65AD\u3002"
       ),
       el(
         "div",
@@ -1628,6 +1658,107 @@
             el("option", { value: "tencent-tms", selected: draft.cloudProvider === "tencent-tms" }, "tencent-tms \xB7 \u817E\u8BAF\u4E91 TMS/IMS/AMS"),
             el("option", { value: "baidu-aip", selected: draft.cloudProvider === "baidu-aip" }, "baidu-aip \xB7 \u767E\u5EA6\u667A\u80FD\u4E91\u5185\u5BB9\u5BA1\u6838")
           )
+        )
+      ),
+      el("hr", { className: "ag-divider" }),
+      el("h3", { className: "ag-card-title" }, "\u53EF\u89C2\u6D4B\u6027\u5BFC\u51FA\uFF08OTLP \u4E0E\u8FFD\u8E2A\u4E0A\u4E0B\u6587\uFF0C\u9ED8\u8BA4\u5173\u95ED\uFF09"),
+      el("p", { className: "ag-hint" }, "OTLP \u5BFC\u51FA\u590D\u7528 LLM \u53CD\u4EE3\u7684\u5B89\u5168\u51FA\u7AD9\u7BA1\u7EBF\uFF08DNS \u56FA\u5B9A\u3001blockedOrigins\u3001TLS 1.3 + X25519MLKEM768\uFF09\uFF1BCollector \u4F4D\u4E8E\u73AF\u56DE http:// \u65F6\u987B\u663E\u5F0F\u5141\u8BB8\u73AF\u56DE\u3002Bearer \u4EE4\u724C\u5B58\u300Cgateway-observability\u300D\u5BC6\u94A5\u5E93\u5355\u5143\uFF08\u5982 OTLP_AUTH_TOKEN\uFF09\uFF0C\u660E\u6587\u4E0D\u843D\u914D\u7F6E\u6587\u4EF6\u3002"),
+      el(
+        "label",
+        { className: "ag-check" },
+        el("input", { type: "checkbox", checked: draft.observability.otlpExporter.enabled === true, onChange: (e) => {
+          draft.observability.otlpExporter.enabled = e.target.checked;
+        } }),
+        "\u542F\u7528 OTLP/HTTP JSON \u6307\u6807\u5BFC\u51FA\uFF08\u4E0E /v1/metrics \u540C\u6E90\u5FEB\u7167\uFF0C\u8FD0\u884C\u671F\u5F00\u542F\u5373\u523B\u751F\u6548\uFF09"
+      ),
+      el(
+        "label",
+        { className: "ag-check" },
+        el("input", { type: "checkbox", checked: draft.observability.propagateTraceparent === true, onChange: (e) => {
+          draft.observability.propagateTraceparent = e.target.checked;
+        } }),
+        "W3C traceparent \u4F20\u64AD\uFF08\u5408\u6CD5\u5934\u4EE5 X-Aegis-Trace-Id \u56DE\u663E\u5E76\u539F\u6837\u900F\u4F20\u4E0A\u6E38\uFF1B\u4E0D\u5199\u5165\u5BA1\u8BA1\u4E0E\u5BA1\u67E5\u8F7D\u8377\uFF09"
+      ),
+      el(
+        "div",
+        { className: "ag-grid-3" },
+        el(
+          "div",
+          { className: "ag-field" },
+          el("label", { className: "ag-label" }, "OTLP Collector \u7AEF\u70B9"),
+          el("input", {
+            className: "ag-input ag-mono",
+            type: "text",
+            placeholder: "https://collector.internal:4318",
+            value: draft.observability.otlpExporter.endpoint || "",
+            onInput: (e) => {
+              draft.observability.otlpExporter.endpoint = e.target.value.trim() || null;
+            }
+          })
+        ),
+        el(
+          "div",
+          { className: "ag-field" },
+          el("label", { className: "ag-label" }, "\u5BFC\u51FA\u95F4\u9694 (intervalMs)"),
+          el("input", {
+            className: "ag-input ag-mono",
+            type: "number",
+            min: 5e3,
+            max: 36e5,
+            value: String(draft.observability.otlpExporter.intervalMs),
+            onInput: (e) => {
+              draft.observability.otlpExporter.intervalMs = Number(e.target.value) || 15e3;
+            }
+          })
+        ),
+        el(
+          "div",
+          { className: "ag-field" },
+          el("label", { className: "ag-label" }, "\u5BFC\u51FA\u8D85\u65F6 (timeoutMs)"),
+          el("input", {
+            className: "ag-input ag-mono",
+            type: "number",
+            min: 1e3,
+            max: 3e4,
+            value: String(draft.observability.otlpExporter.timeoutMs),
+            onInput: (e) => {
+              draft.observability.otlpExporter.timeoutMs = Number(e.target.value) || 5e3;
+            }
+          })
+        )
+      ),
+      el(
+        "div",
+        { className: "ag-grid-3" },
+        el(
+          "div",
+          { className: "ag-field" },
+          el("label", { className: "ag-label" }, "Bearer \u4EE4\u724C\u952E\u540D (gateway-observability \u5355\u5143)"),
+          el("input", {
+            className: "ag-input ag-mono",
+            type: "text",
+            placeholder: "OTLP_AUTH_TOKEN",
+            value: draft.observability.otlpExporter.authTokenSecret || "",
+            onInput: (e) => {
+              draft.observability.otlpExporter.authTokenSecret = e.target.value.trim() || null;
+            }
+          })
+        ),
+        el(
+          "label",
+          { className: "ag-check" },
+          el("input", { type: "checkbox", checked: draft.observability.otlpExporter.allowLoopbackHttp === true, onChange: (e) => {
+            draft.observability.otlpExporter.allowLoopbackHttp = e.target.checked;
+          } }),
+          "\u5141\u8BB8\u73AF\u56DE http:// Collector"
+        ),
+        el(
+          "label",
+          { className: "ag-check" },
+          el("input", { type: "checkbox", checked: draft.observability.otlpExporter.allowPrivateNetwork === true, onChange: (e) => {
+            draft.observability.otlpExporter.allowPrivateNetwork = e.target.checked;
+          } }),
+          "\u5141\u8BB8\u79C1\u7F51\u5730\u5740 Collector\uFF08\u8C28\u614E\uFF09"
         )
       ),
       el(

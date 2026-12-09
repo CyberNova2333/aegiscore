@@ -142,8 +142,10 @@ export function createOtlpMetricsExporter({
         const token = getAuthToken(exporterCfg.authTokenSecret);
         if (typeof token === 'string' && token.length) headers.Authorization = `Bearer ${token}`;
       }
-      const endpoint = exporterCfg.endpoint.replace(/\/+$/, '') + '/v1/metrics';
-      await forwardJson(endpoint, {
+      const base = new URL(exporterCfg.endpoint);
+      if (base.search || base.hash) throw new Error('OTLP collector endpoint must not include a query or fragment.');
+      const endpoint = new URL('/v1/metrics', base.origin + base.pathname.replace(/\/+$/, '')).href;
+      const res = await forwardJson(endpoint, {
         method: 'POST',
         body: payload,
         headers,
@@ -153,6 +155,9 @@ export function createOtlpMetricsExporter({
           allowPrivateNetwork: exporterCfg.allowPrivateNetwork === true,
         },
       });
+      if (!res || !Number.isInteger(res.status) || res.status < 200 || res.status >= 300) {
+        throw new Error('OTLP collector returned HTTP ' + String(res?.status ?? 'unknown') + '.');
+      }
       stats.sent += 1;
       stats.lastSentAt = Date.now();
       stats.lastError = null;

@@ -364,6 +364,28 @@ export async function apply(ctx, cfg = {}) {
     });
   }
 
+  function readConfigOrError(stage, requestId = '') {
+    try {
+      return { config: getConfig(), error: null };
+    } catch {
+      const verdict = buildFailClosedModerationVerdict(stage, 'Moderation configuration is invalid; failing closed.', {
+        ruleId: 'MODERATION-CONFIG-ERROR',
+        requestId,
+        decision: 'block',
+      });
+      return {
+        config: null,
+        error: {
+          blocked: true,
+          code: 'MODERATION_FAIL_CLOSED',
+          rule: 'MODERATION-CONFIG-ERROR',
+          reason: 'Moderation configuration is invalid; failing closed.',
+          verdict,
+        },
+      };
+    }
+  }
+
   function recordVerdict(stage, route, verdict, telemetry) {
     if (stage === 'input') stats.inspectedInput += 1;
     else if (stage === 'combined') stats.inspectedCombined += 1;
@@ -435,7 +457,9 @@ export async function apply(ctx, cfg = {}) {
     // Runs strictly AFTER offline rule-fence (order: 10).
     inspectSlot.hook('before', async input => {
       if (input.skipInput === true) return input;
-      const config = getConfig();
+      const cfgRead = readConfigOrError('input', input.requestId);
+      if (cfgRead.error) return { ...input, ...cfgRead.error };
+      const config = cfgRead.config;
       const policy = resolveRouteModerationPolicy(config, input.route);
       if (!policy.enabled || policy.exempt) return input;
 
@@ -523,7 +547,13 @@ export async function apply(ctx, cfg = {}) {
         correlation.clearInput(input.requestId);
         return output;
       }
-      const config = getConfig();
+      const cfgRead = readConfigOrError(input.forceStage === 'combined' ? 'combined' : 'output', input.requestId);
+      if (cfgRead.error) {
+        detachCorrelationAbort(input.requestId);
+        correlation.clearInput(input.requestId);
+        return cfgRead.error;
+      }
+      const config = cfgRead.config;
       const policy = resolveRouteModerationPolicy(config, input.route);
       if (!policy.enabled || policy.exempt || (policy.scope === 'input-only' && !input.forceStage)) {
         detachCorrelationAbort(input.requestId);
@@ -636,7 +666,14 @@ export async function apply(ctx, cfg = {}) {
         }
         return output;
       }
-      const config = getConfig();
+      const cfgRead = readConfigOrError(meta.phase === 'stream_end' ? 'stream_end' : 'stream_chunk', meta.requestId);
+      if (cfgRead.error) {
+        removeActiveStream(meta.streamId)?.abort('Moderation configuration is invalid; failing closed.');
+        detachCorrelationAbort(meta.requestId);
+        correlation.clearInput(meta.requestId);
+        return cfgRead.error;
+      }
+      const config = cfgRead.config;
       const policy = resolveRouteModerationPolicy(config, meta.route);
       if (meta.signal?.aborted) {
         removeActiveStream(meta.streamId)?.abort('Content stream aborted before completion.');
@@ -658,6 +695,16 @@ export async function apply(ctx, cfg = {}) {
           if (meta.signal?.aborted) {
             existingSession.abort('Content stream aborted before completion.');
             return inactiveStreamResult();
+          }
+          // A hot config change must not release a buffer that is still
+          // holding a deferred redaction: fail closed instead of draining it.
+          if (typeof existingSession.hasDeferredRedact === 'function' && existingSession.hasDeferredRedact()) {
+            return {
+              blocked: true,
+              code: 'MODERATION_FAIL_CLOSED',
+              rule: 'MODERATION-STREAM-REDACT-PENDING',
+              reason: 'Stream held a deferred redaction when the review policy changed; failing closed.',
+            };
           }
           const drained = existingSession.drainPending();
           if (meta.phase === 'stream_chunk') {
@@ -926,8 +973,12 @@ export async function apply(ctx, cfg = {}) {
       }
 
       if (meta.phase === 'stream_end') {
+        // SC-1: capture the entry (which owns digestRef) before removal; the
+        // removed session alone has no digestRef, which previously forced the
+        // first stream_end round to re-register the full digest.
+        const closingEntry = activeStreams.get(meta.streamId) || null;
         const session = removeActiveStream(meta.streamId);
-        carriedStreamEntry = session || null;
+        carriedStreamEntry = closingEntry ? { digestRef: closingEntry.digestRef ?? null } : null;
         correlation.markStreamHandled(meta.requestId);
         try {
           if (!session || meta.signal?.aborted) return inactiveStreamResult();
@@ -996,7 +1047,17 @@ export async function apply(ctx, cfg = {}) {
       order: 20,
       executionBoundary: 'out-of-process',
       getSnapshot() {
-        const config = getConfig();
+        let config;
+        try {
+          config = getConfig();
+        } catch {
+          return {
+            status: 'error',
+            summary: [{ label: '配置状态', value: 'moderation 配置无效（Fail-Closed）', tone: 'danger' }],
+            notices: [{ tone: 'danger', text: '存储的 moderation 配置未通过校验；审查路径将一律 Fail-Closed 阻断，请在控制台修正后重试。' }],
+            table: { columns: ['时间', '路由', '阶段', '动作', '规则码', '执行引擎'], rows: [] },
+          };
+        }
         const totalInspected = stats.inspectedInput + stats.inspectedOutput + stats.inspectedCombined;
         const status = stats.failClosed > 0
           ? 'error'

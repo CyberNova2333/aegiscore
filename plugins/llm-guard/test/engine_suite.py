@@ -2144,7 +2144,7 @@ class Sc1DigestReferenceTests(unittest.TestCase):
         with engine_router._DIGEST_CACHE_LOCK:
             engine_router._DIGEST_CACHE.clear()
 
-    def test_sc1_register_reference_and_stream_end_release(self):
+    def test_sc1_register_reference_and_stream_end_retains_until_eviction(self):
         cfg = {"mode": "local-only", "policyProfile": "balanced"}
         register = engine_router.evaluate_inspection(
             inspect_request=self._req("stream_chunk", "sc1-a", {"chunk": "answer", "inputDigest": "seed digest", "digestCacheId": "c-sc1-a"}),
@@ -2157,19 +2157,20 @@ class Sc1DigestReferenceTests(unittest.TestCase):
             config=cfg,
         )
         self.assertEqual(reference["verdict"]["decision"], "allow")
-        # stream_end releases the per-request cache entry; a later reference misses.
+        # A stream_end may run multiple inspection rounds; resolving a
+        # reference there must NOT release the entry mid-flight (that would
+        # force a full re-registration on the next end round). Boundedness is
+        # covered by the LRU test below.
         closing = engine_router.evaluate_inspection(
             inspect_request=self._req("stream_end", "sc1-a", {"chunk": "tail", "inputDigestRef": "c-sc1-a"}),
             config=cfg,
         )
         self.assertEqual(closing["verdict"]["decision"], "allow")
-        missed = engine_router.evaluate_inspection(
-            inspect_request=self._req("stream_chunk", "sc1-a", {"chunk": "post", "inputDigestRef": "c-sc1-a"}),
+        follow_up = engine_router.evaluate_inspection(
+            inspect_request=self._req("stream_end", "sc1-a", {"chunk": "result", "inputDigestRef": "c-sc1-a"}),
             config=cfg,
         )
-        self.assertEqual(missed["verdict"]["decision"], "block")
-        self.assertEqual(missed["verdict"]["ruleId"], "MODERATION-DIGEST-MISS")
-        self.assertTrue(missed["verdict"].get("failClosed"))
+        self.assertEqual(follow_up["verdict"]["decision"], "allow")
 
     def test_sc1_miss_cross_request_and_contradiction_fail_closed(self):
         cfg = {"mode": "local-only", "policyProfile": "balanced"}

@@ -150,6 +150,31 @@ test('shared: ContentInspect v2 protocol enforces input/output decision boundari
     { content: ['a', 'b'] }, redactVerdict, { stage: 'output' }).content,
     [{ type: 'text', text: '[REDACTED]' }]);
   assert.equal(applyOutputRedaction({ text: 'secret' }, redactVerdict, { stage: 'output' }).text, '[REDACTED]');
+  // Strict known-shape allowlists: sibling fields that could carry the flagged
+  // text must fail closed instead of riding along under the redact label.
+  assert.equal(applyOutputRedaction(
+    { choices: [{ index: 0, message: { role: 'assistant', content: 'secret', reasoning_content: 'secret' } }] },
+    redactVerdict, { stage: 'output' }), null,
+    'message sibling string fields must fail closed');
+  assert.equal(applyOutputRedaction(
+    { choices: [{ index: 0, message: { role: 'assistant', content: 'secret' }, logprobs: 'secret' }] },
+    redactVerdict, { stage: 'output' }), null,
+    'choice sibling fields must fail closed');
+  assert.equal(applyOutputRedaction(
+    { choices: [{ index: 0, message: { role: 'assistant', content: 'secret' } }], system_fingerprint: 'secret' },
+    redactVerdict, { stage: 'output' }), null,
+    'response sibling fields must fail closed');
+  assert.equal(applyOutputRedaction(
+    { content: ['a'], note: 'secret' }, redactVerdict, { stage: 'output' }), null,
+    'content-array sibling fields must fail closed');
+  const bothCarriers = applyOutputRedaction({ content: ['a'], text: 'secret' }, redactVerdict, { stage: 'output' });
+  assert.equal(bothCarriers.text, '[REDACTED]', 'coexisting text must be rewritten together with content');
+  assert.deepEqual(bothCarriers.content, [{ type: 'text', text: '[REDACTED]' }]);
+  // Scan limits must be conservative: a string hidden past the array cap cannot
+  // be mistaken for "no strings anywhere".
+  const cappedArray = { items: Array.from({ length: 65 }, (_, i) => (i === 64 ? 'secret' : i)) };
+  assert.equal(applyOutputRedaction(cappedArray, redactVerdict, { stage: 'output' }), null,
+    'scan cap must fail closed, not fall back to decorative passthrough');
 
   const extracted = extractOpenAiModalityPackets([
     {
@@ -207,6 +232,7 @@ test('shared: network-policy SSRF classifier and moderation/fence configs', () =
   assert.equal(modCfg.media.maxDocumentBytes, 256 * 1024);
   assert.equal(validateModerationConfig({ media: { maxDocumentBytes: 8 * 1024 * 1024 } }).media.maxDocumentBytes, 8 * 1024 * 1024);
   assert.equal(validateModerationConfig({ media: { maxDocumentBytes: 1 } }).media.maxDocumentBytes, 16 * 1024);
+  assert.equal(validateModerationConfig({ media: { maxDocumentBytes: 64 * 1024 * 1024 } }).media.maxDocumentBytes, 16 * 1024 * 1024);
   assert.equal(validateModerationConfig({ media: { maxDocumentBytes: 'big' } }).media.maxDocumentBytes, 256 * 1024);
 
   const fenceCfg = validateFenceConfig({ blockedKeywords: ['forbidden-term'], outputSecretAction: 'redact' });

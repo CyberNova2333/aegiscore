@@ -911,8 +911,10 @@ test('llm-guard: SC-1 digest reference registers once, reuses per round, and re-
     );
     const endRound = captured.filter(r => r.stage === 'stream_end');
     assert.ok(endRound.length >= 1, 'stream_end must inspect; captured stages: ' + JSON.stringify(captured.map(r => r.stage)));
-    assert.ok(endRound.every(r => typeof r.payload?.inputDigestRef === 'string' || typeof r.payload?.digestCacheId === 'string'),
-      'stream_end payloads: ' + JSON.stringify(endRound.map(r => r.payload)));
+    assert.ok(endRound.every(r => typeof r.payload?.inputDigestRef === 'string'),
+      'stream_end must keep using the digest reference (no re-registration): ' + JSON.stringify(endRound.map(r => r.payload)));
+    assert.equal(endRound.filter(r => typeof r.payload?.digestCacheId === 'string').length, 0,
+      'the carried entry must reuse the digest reference through the end rounds');
   } finally {
     for (const dispose of disposers) await dispose();
   }
@@ -1149,6 +1151,14 @@ test('llm-guard: applyInlineResultRedaction enforces the fail-closed shape contr
   assert.equal(applyInlineResultRedaction({
     choices: [{ index: 0, message: { role: 'assistant', content: 'ok' } }],
   }, verdict).choices[0].message.content, '[REDACTED]');
+  assert.equal(applyInlineResultRedaction({
+    choices: [{ index: 0, message: { role: 'assistant', content: null, reasoning_content: 'secret' } }],
+  }, verdict), null, 'inline result sibling message fields must fail closed');
+  assert.equal(applyInlineResultRedaction({ content: ['a'], note: 'secret' }, verdict), null,
+    'inline content sibling fields must fail closed');
+  const inlineBoth = applyInlineResultRedaction({ content: ['a'], text: 'secret' }, verdict);
+  assert.equal(inlineBoth.text, '[REDACTED]');
+  assert.deepEqual(inlineBoth.content, [{ type: 'text', text: '[REDACTED]' }]);
 
   // finalize(): a final result whose extractable text triggers a redact verdict
   // but whose shape cannot be rewritten must latch a fail-closed block.
@@ -1242,4 +1252,52 @@ test('llm-guard: worker pool keeps single-shot rounds on one slot and exposes pe
     await client.close();
     assert.equal(client.isClosed(), true);
   }
+});
+
+
+test('llm-guard: invalid stored moderation config fails closed instead of surfacing an error', async () => {
+  const inspectHooks = { before: [], after: [] };
+  const streamHooks = { before: [], after: [] };
+  const disposers = [];
+  const fakeCtx = {
+    get(slot) {
+      if (slot === 'content:inspect@1') return { hook(phase, fn) { inspectHooks[phase].push(fn); } };
+      if (slot === 'content:stream@1') return { hook(phase, fn) { streamHooks[phase].push(fn); } };
+      return null;
+    },
+    effect(fn) { disposers.push(fn()); },
+  };
+  await applyLlmGuard(fakeCtx, {
+    readStoredConfig: () => { throw new Error('Invalid moderation policyProfile: bogus'); },
+    preferInlineConfig: false,
+    inspectTransport: async () => ({ verdict: { protocolVersion: 2, decision: 'allow', categories: [] } }),
+  });
+  try {
+    const out = await inspectHooks.before[0]({ requestId: 'cfg-err-1', route: '/v1/inspect', text: 'benign text' });
+    assert.equal(out.blocked, true, 'an invalid stored config must fail closed, not throw');
+    assert.equal(out.rule, 'MODERATION-CONFIG-ERROR');
+    assert.equal(out.verdict?.decision, 'block');
+    assert.equal(out.verdict?.failClosed, true);
+    const streamOut = await streamHooks.after[0](
+      { type: 'text', text: 'chunk' },
+      { phase: 'stream_chunk', streamId: 'cfg-err-s', requestId: 'cfg-err-2', route: '/v1/inspect' },
+    );
+    assert.equal(streamOut.blocked, true);
+    assert.equal(streamOut.rule, 'MODERATION-CONFIG-ERROR');
+  } finally {
+    for (const dispose of disposers) await dispose();
+  }
+});
+
+test('llm-guard: LA-1 deferred redaction is persisted for hot-config fail-closed handling', async () => {
+  const session = new StreamInspectSession({
+    streamId: 'defer-1', requestId: 'defer-r1', route: '/v1/chat/completions',
+    overlapChars: 16, holdbackChars: 32, redactPolicy: 'mask-continue',
+  });
+  session.noteUpstreamLookahead('upstream withheld tail');
+  const res = await session.pushChunk({ type: 'text', text: 'x'.repeat(64) + ' SECRET_TOKEN' }, async () => ({
+    protocolVersion: 2, decision: 'redact', categories: ['security.sensitive_output'], redactedPayload: '[REDACTED]',
+  }));
+  assert.equal(res.heldBack, true, 'a redact received with a lookahead snapshot must be deferred');
+  assert.equal(session.hasDeferredRedact(), true, 'the deferred state must be observable for the disable guard');
 });

@@ -86,7 +86,7 @@ test('createOtlpMetricsExporter forwards OTLP JSON via the injected pinned trans
     getModerationConfig: cfg,
     collectSnapshot: () => ({ uptimeSec: 1, telemetry: { totalRequests: 0 }, workers: {} }),
     getAuthToken: key => (key === 'OTLP_AUTH_TOKEN' ? 'vault-token-value' : null),
-    forwardJson: async (endpoint, opts) => { calls.push({ endpoint, opts }); },
+    forwardJson: async (endpoint, opts) => { calls.push({ endpoint, opts }); return { status: 200, data: {} }; },
   });
   const started = exporter.start();
   assert.equal(started, true);
@@ -108,6 +108,29 @@ test('createOtlpMetricsExporter forwards OTLP JSON via the injected pinned trans
   assert.equal(stats.failed, 1);
   assert.match(stats.lastError, /collector down/);
 
+  // Non-2xx collector responses must count as failures, not successes.
+  const rejected = createOtlpMetricsExporter({
+    getModerationConfig: cfg,
+    collectSnapshot: () => ({}),
+    forwardJson: async () => ({ status: 401, data: {} }),
+  });
+  const rejectedStats = await rejected.exportOnce();
+  assert.equal(rejectedStats.failed, 1);
+  assert.equal(rejectedStats.sent, 0);
+  assert.match(rejectedStats.lastError, /401/);
+
+  // Query/fragment endpoints cannot be combined with the /v1/metrics path.
+  const queryExporter = createOtlpMetricsExporter({
+    getModerationConfig: () => ({
+      observability: { otlpExporter: { enabled: true, endpoint: 'http://127.0.0.1:4318?x=1', allowLoopbackHttp: true } },
+    }),
+    collectSnapshot: () => ({}),
+    forwardJson: async () => ({ status: 200, data: {} }),
+  });
+  const queryStats = await queryExporter.exportOnce();
+  assert.equal(queryStats.failed, 1);
+  assert.match(queryStats.lastError, /query or fragment/);
+
   // Disabled or unconfigured exporters export nothing.
   const disabled = createOtlpMetricsExporter({
     getModerationConfig: () => ({ observability: { otlpExporter: { enabled: false, endpoint: null } } }),
@@ -127,7 +150,7 @@ test('createOtlpMetricsExporter picks up a runtime-enabled config through the di
   const exporter = createOtlpMetricsExporter({
     getModerationConfig: () => mutableCfg,
     collectSnapshot: () => ({ uptimeSec: 1, telemetry: { totalRequests: 0 }, workers: {} }),
-    forwardJson: async () => { calls.push(Date.now()); },
+    forwardJson: async () => { calls.push(Date.now()); return { status: 200, data: {} }; },
     disabledPollMs: 15,
   });
   assert.equal(exporter.start(), true);

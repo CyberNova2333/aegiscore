@@ -36,7 +36,7 @@
 - **窗口缩减**：有效扣留 `W_eff = max(0, W_lg - tailLen)`。正确性论证：任一字符被 Stage 1 释放前，必然已作为某轮快照尾部进入 Stage 2 的检查输入；因此当 Stage 1 实际释放它时，Stage 2 无需再为它保留前瞻。
 - **释放边界不变**：Stage 2 只释放「上游已释放文本」中已被自身检查的前缀；快照文本永远不进入可释放缓冲，客户端顺序契约保持。
 - **以实际为准**：窗口缩减按**快照实际长度**计算，不信任上游声明值（`streamHoldbackAppliedChars` 仅作监控）；快照缺失或过短只导致高估扣留（保守方向，`I-5`）。
-- **redact 延迟规则**：redact 改写作用于整段送检文本；带非空快照的轮次收到 redact 决策时**不执行改写、转为持有**（延迟到快照空轮或终局轮正常应用），避免把仅作提示的快照字节混入可释放缓冲。
+- **redact 延迟规则**：redact 改写作用于整段送检文本；带非空快照的轮次收到 redact 决策时**不执行改写、转为持有**（延迟到快照空轮或终局轮正常应用），避免把仅作提示的快照字节混入可释放缓冲。延迟状态在会话中持久化：运行期禁用 Stage 2、路由改为 exempt 或 scope 改为 input-only 时，遗留缓冲**不放行**，按 `MODERATION-STREAM-REDACT-PENDING` Fail-Closed 阻断。
 - **终局轮**：`stream_end` 在上游 flush 之后运行，此时快照文本已全部转为已释放文本进入 pending；终局轮**忽略快照**（等效清零）且**不延迟 redact**，保证流必然能完成收尾。
 - **快照上限**：会话侧截断保留最近 2048 字符并 `toWellFormed()` 规整；异常巨大的上游状态不能撑爆送检载荷。
 
@@ -107,4 +107,5 @@ LA-1 与 SC-1 的共享状态均为**单实例会话态**（流内快照与单�
 - 2026-12-09：LA-1 实施落地（rule-fence 快照生产、llm-guard 只读消费与 `W_eff` 缩减、redact 延迟规则、终局轮忽略、入口剥离既有字段复用）；`deduplicateUpstreamHoldback` 恢复实际缩减语义。
 - 2026-12-09：SC-1 实施落地（`streaming.reuseInputDigest` 显式开关、注册 / 引用轮、`stream_end` 释放与 carried entry、LRU 1024 容量、入口 payload 级剥离、miss 同轮重注册回退）；`MODERATION-DIGEST-MISS` Fail-Closed 固化。
 - 2026-12-09：§3 约束随 D-06 水平 Worker 池落地（`AEGIS_WORKER_POOL_SIZE` Opt-In、FNV-1a 流亲和分片、按最小在途的无键分配与压力唤醒、逐实例看门狗与回收、聚合指标兼容）。
+- 2026-12-09（循环审查修正）：`stream_end` 引用不再解析即释放（终局多轮），摘要单条上限对齐 16 KiB；LA-1 延迟 redact 状态持久化，热禁用/改 scope 时遗留缓冲 Fail-Closed；fence 侧快照按协议截断 2048；池亲和键按 128 字符线格式规范化。
 - 2026-12-09（循环审查修正）：池亲和收窄为仅流阶段（单发轮次按最小在途，低流量收敛单实例）；世代观测改为按亲和槽位 `getMetricsForAffinity`；本节生命周期措辞与实现对齐（chunk 阶段 block/abort 依赖 LRU 兜底，条目 ≤ 16 KiB）。

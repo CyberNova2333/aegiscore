@@ -185,7 +185,9 @@ export function createRuleFenceClient(options = {}) {
 
   function pickSlot(affinityKey) {
     if (typeof affinityKey === 'string' && affinityKey) {
-      return slots[fnv1a32(affinityKey) % slots.length];
+      // Stage 2 truncates requestId/streamId to 128 chars on the wire; hash
+      // the same normalized key so generation observation matches routing.
+      return slots[fnv1a32(affinityKey.slice(0, 128)) % slots.length];
     }
     let bestStarted = null;
     for (const slot of slots) {
@@ -220,7 +222,7 @@ export function createRuleFenceClient(options = {}) {
     },
     getMetricsForAffinity(affinityKey) {
       if (typeof affinityKey !== 'string' || !affinityKey) return pool.getMetrics();
-      return slots[fnv1a32(affinityKey) % slots.length].getMetrics();
+      return slots[fnv1a32(affinityKey.slice(0, 128)) % slots.length].getMetrics();
     },
     // Regex validation is a global configuration operation: always the primary slot.
     async validateRegexes(patterns, { signal } = {}) { return slots[0].validateRegexes(patterns, { signal }); },

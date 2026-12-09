@@ -455,7 +455,7 @@ export function validateModerationConfig(raw = {}, { blockedOrigins = [] } = {})
       // every deployment at the 256 KiB default. The key is now part of the
       // media schema so the document inspection ceiling can be raised
       // explicitly alongside the PDF image-extraction opt-in.
-      maxDocumentBytes: clampInt(rawMedia.maxDocumentBytes, 16 * 1024, 32 * 1024 * 1024, DEFAULT_MODERATION_CONFIG.media.maxDocumentBytes),
+      maxDocumentBytes: clampInt(rawMedia.maxDocumentBytes, 16 * 1024, 16 * 1024 * 1024, DEFAULT_MODERATION_CONFIG.media.maxDocumentBytes),
       maxAudioSec: clampInt(rawMedia.maxAudioSec, 5, 600, DEFAULT_MODERATION_CONFIG.media.maxAudioSec),
       maxVideoSec: clampInt(rawMedia.maxVideoSec, 5, 300, DEFAULT_MODERATION_CONFIG.media.maxVideoSec),
       maxVideoFrames: clampInt(rawMedia.maxVideoFrames, 1, 32, DEFAULT_MODERATION_CONFIG.media.maxVideoFrames),
