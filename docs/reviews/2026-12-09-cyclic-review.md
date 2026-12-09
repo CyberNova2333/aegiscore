@@ -76,6 +76,6 @@
 
 ## 5. 后续建议（未纳入本轮）
 
-1. `applyOutputRedaction` 通用兜底的「只追加 text、保留原字段」对 SDK 自定义形状同样不完整（见 H-1 残留观察）——建议统一「无法结构化重写即降级 block」。
-2. observability 配置段与 `gateway-observability` 密钥单元均无控制台/CLI 入口（策略文件 + 裸 API 配置）——建议补控制台编辑面与密钥库清单项。
+1. ~~`applyOutputRedaction` 通用兜底的「只追加 text、保留原字段」对 SDK 自定义形状同样不完整（见 H-1 残留观察）——建议统一「无法结构化重写即降级 block」~~ **已完成（2026-12-09 改造轮）**：`applyOutputRedaction` / `applyInlineResultRedaction` 统一 Fail-Closed 形状契约（未知形状返回 `null`，字符串整体替换，choices 携带 `tool_calls` 拒绝）；llm-guard 输出钩子、流终局 `finalize` 与 rule-fence 输出/流终局四处调用点全部接住 `null` 并降级 block（`MODERATION-REDACT-UNSAFE-SHAPE` / `FENCE-REDACT-UNSAFE-SHAPE`，fence 流终局以 `result: null` 交付避免误伤已放行流）；shared 合同断言、插件级与 finalize 级判别回归齐备。
+2. ~~observability 配置段与 `gateway-observability` 密钥单元均无控制台/CLI 入口（策略文件 + 裸 API 配置）——建议补控制台编辑面与密钥库清单项~~ **已完成（2026-12-09 改造轮）**：控制台「LLM 审查策略」新增「可观测性导出」编辑区（OTLP 开关、端点、间隔、超时、环回/私网允许、令牌键名、traceparent 传播；含旧草稿归一化）；密钥库清单新增 `gateway-observability` 单元（建议键 `OTLP_AUTH_TOKEN`）；CLI `secrets` 帮助列出标准单元；draft-ui 真渲染回归覆盖控件存在性与草稿编辑传播。
 3. 真实云端联调（含高并发压测）维持既有约定，待授权凭据统一执行。

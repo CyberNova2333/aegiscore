@@ -254,6 +254,10 @@ function printHelp() {
     set    --unit <id> --key <KEY> (--value-stdin | --from-env <VAR> | --value <VAL>) [--dry-run]
     delete --unit <id> --key <KEY> [--dry-run]
     rotate --target <gateway|admin> [--grace-seconds <0..86400>] [--dry-run] [--print-once]
+                                   标准单元: gateway-upstream (UPSTREAM_API_KEY/GATEWAY_API_KEY)
+                                             gateway-admin (GATEWAY_ADMIN_API_KEY)
+                                             gateway-observability (OTLP_AUTH_TOKEN 等 OTLP 导出 Bearer 令牌)
+                                             alert-notifier (webhook/飞书/钉钉签名密钥)
 
   aegis-core config <show|validate> [--kind all|fence|moderation|alert] [--state-dir <path>]
                                    查看（脱敏）或校验已持久化策略配置
@@ -296,6 +300,8 @@ function printHelp() {
     AEGIS_WORKER_POOL_SIZE         每插件进程外 Worker 实例数 (默认 1，上限 8；按 streamId 亲和分片，仅对本地 spawn 生效)
     AEGIS_FENCE_USE_RE2            设为 1 启用可选 google-re2 线性正则后端 (需安装 .[regex])
     AEGIS_SANDBOX_PDF_EXTRACT      设为 1 启用受限 -B -I 子进程纯文本 PDF 沙箱 (需安装 .[pdf])
+    (观测配置)                     OTLP 导出与 W3C traceparent 传播经 moderation 策略文件 observability 段开启
+                                   (控制台「LLM 审查策略」可编辑)；OTLP Bearer 令牌存 gateway-observability 密钥库单元
 `);
 }
 

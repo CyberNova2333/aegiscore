@@ -67,6 +67,31 @@ for (const variant of ['fence', 'moderation']) {
         selector.value = 'ai-guardrails';
         selector.events.change({ target: selector });
       }
+      if (variant === 'moderation') {
+        // Observability section (2026-12-09 transformation): the OTLP controls
+        // render from the validated config draft and edits propagate into the
+        // draft object, surviving re-renders like every other field.
+        const obsLabel = find(form, node => node.tag === 'label' && node.textContent.includes('启用 OTLP/HTTP JSON 指标导出'))[0];
+        assert.ok(obsLabel, 'OTLP enable control exists');
+        const obsToggle = obsLabel.children[0];
+        obsToggle.checked = true;
+        obsToggle.events.change({ target: obsToggle });
+        assert.equal(ui.state.moderationDraft.config.observability.otlpExporter.enabled, true);
+        const obsEndpoint = find(form, node => node.tag === 'input' && node.placeholder === 'https://collector.internal:4318')[0];
+        assert.ok(obsEndpoint, 'OTLP endpoint control exists');
+        obsEndpoint.value = 'http://127.0.0.1:4318';
+        obsEndpoint.events.input({ target: obsEndpoint });
+        assert.equal(ui.state.moderationDraft.config.observability.otlpExporter.endpoint, 'http://127.0.0.1:4318');
+        const traceLabel = find(form, node => node.tag === 'label' && node.textContent.includes('W3C traceparent 传播'))[0];
+        assert.ok(traceLabel, 'traceparent control exists');
+        const secretInput = find(form, node => node.tag === 'input' && node.placeholder === 'OTLP_AUTH_TOKEN')[0];
+        assert.ok(secretInput, 'authTokenSecret control exists');
+        secretInput.value = 'OTLP_AUTH_TOKEN';
+        secretInput.events.input({ target: secretInput });
+        assert.equal(ui.state.moderationDraft.config.observability.otlpExporter.authTokenSecret, 'OTLP_AUTH_TOKEN');
+        form = renderEditor();
+        assert.equal(ui.state.moderationDraft.config.observability.otlpExporter.enabled, true, 'observability draft edits survive re-render');
+      }
       let input = inputOf(form);
       assert.ok(input);
       input.value = sent;

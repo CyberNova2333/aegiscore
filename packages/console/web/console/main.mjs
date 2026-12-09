@@ -59,6 +59,12 @@ const SECRET_PRESETS = [
     suggestedKeys: ['GATEWAY_ADMIN_API_KEY'],
   },
   {
+    unitId: 'gateway-observability',
+    title: 'gateway-observability · OTLP 导出凭据',
+    desc: 'OTLP Collector 的 Bearer 令牌（如 OTLP_AUTH_TOKEN）仅在启用 observability.otlpExporter 时读取，明文不落配置文件、永不回显。',
+    suggestedKeys: ['OTLP_AUTH_TOKEN'],
+  },
+  {
     unitId: 'alert-notifier',
     title: 'alert-notifier · 自动告警签名密钥',
     desc: '供全局/渠道/会话阈值自动告警使用（HMAC-SHA256 签名或机器人加签密钥，仅写入 0600 文件，永不回显）。',
@@ -866,6 +872,19 @@ function renderModerationPolicy() {
 
   const editor = state.moderationDraft ||= createModerationEditorDraft(cfg);
   const draft = editor.config;
+  // Observability section normalization: validated configs always carry the
+  // segment, but older drafts (or hand-built SDK objects) may not.
+  if (!draft.observability?.otlpExporter) {
+    draft.observability = {
+      ...(draft.observability || {}),
+      otlpExporter: {
+        enabled: false, endpoint: null, intervalMs: 15000, timeoutMs: 5000,
+        allowLoopbackHttp: false, allowPrivateNetwork: false, authTokenSecret: null,
+        ...(draft.observability?.otlpExporter || {}),
+      },
+      propagateTraceparent: draft.observability?.propagateTraceparent === true,
+    };
+  }
 
   const saveConfig = async () => {
     if (state.moderationSaving) return;
@@ -1117,6 +1136,71 @@ function renderModerationPolicy() {
           el('option', { value: 'tencent-tms', selected: draft.cloudProvider === 'tencent-tms' }, 'tencent-tms · 腾讯云 TMS/IMS/AMS'),
           el('option', { value: 'baidu-aip', selected: draft.cloudProvider === 'baidu-aip' }, 'baidu-aip · 百度智能云内容审核'),
         ),
+      ),
+    ),
+    el('hr', { className: 'ag-divider' }),
+    el('h3', { className: 'ag-card-title' }, '可观测性导出（OTLP 与追踪上下文，默认关闭）'),
+    el('p', { className: 'ag-hint' }, 'OTLP 导出复用 LLM 反代的安全出站管线（DNS 固定、blockedOrigins、TLS 1.3 + X25519MLKEM768）；Collector 位于环回 http:// 时须显式允许环回。Bearer 令牌存「gateway-observability」密钥库单元（如 OTLP_AUTH_TOKEN），明文不落配置文件。'),
+    el('label', { className: 'ag-check' },
+      el('input', { type: 'checkbox', checked: draft.observability.otlpExporter.enabled === true, onChange: e => { draft.observability.otlpExporter.enabled = e.target.checked; } }),
+      '启用 OTLP/HTTP JSON 指标导出（与 /v1/metrics 同源快照，运行期开启即刻生效）',
+    ),
+    el('label', { className: 'ag-check' },
+      el('input', { type: 'checkbox', checked: draft.observability.propagateTraceparent === true, onChange: e => { draft.observability.propagateTraceparent = e.target.checked; } }),
+      'W3C traceparent 传播（合法头以 X-Aegis-Trace-Id 回显并原样透传上游；不写入审计与审查载荷）',
+    ),
+    el('div', { className: 'ag-grid-3' },
+      el('div', { className: 'ag-field' },
+        el('label', { className: 'ag-label' }, 'OTLP Collector 端点'),
+        el('input', {
+          className: 'ag-input ag-mono',
+          type: 'text',
+          placeholder: 'https://collector.internal:4318',
+          value: draft.observability.otlpExporter.endpoint || '',
+          onInput: e => { draft.observability.otlpExporter.endpoint = e.target.value.trim() || null; },
+        }),
+      ),
+      el('div', { className: 'ag-field' },
+        el('label', { className: 'ag-label' }, '导出间隔 (intervalMs)'),
+        el('input', {
+          className: 'ag-input ag-mono',
+          type: 'number',
+          min: 5000,
+          max: 3600000,
+          value: String(draft.observability.otlpExporter.intervalMs),
+          onInput: e => { draft.observability.otlpExporter.intervalMs = Number(e.target.value) || 15000; },
+        }),
+      ),
+      el('div', { className: 'ag-field' },
+        el('label', { className: 'ag-label' }, '导出超时 (timeoutMs)'),
+        el('input', {
+          className: 'ag-input ag-mono',
+          type: 'number',
+          min: 1000,
+          max: 30000,
+          value: String(draft.observability.otlpExporter.timeoutMs),
+          onInput: e => { draft.observability.otlpExporter.timeoutMs = Number(e.target.value) || 5000; },
+        }),
+      ),
+    ),
+    el('div', { className: 'ag-grid-3' },
+      el('div', { className: 'ag-field' },
+        el('label', { className: 'ag-label' }, 'Bearer 令牌键名 (gateway-observability 单元)'),
+        el('input', {
+          className: 'ag-input ag-mono',
+          type: 'text',
+          placeholder: 'OTLP_AUTH_TOKEN',
+          value: draft.observability.otlpExporter.authTokenSecret || '',
+          onInput: e => { draft.observability.otlpExporter.authTokenSecret = e.target.value.trim() || null; },
+        }),
+      ),
+      el('label', { className: 'ag-check' },
+        el('input', { type: 'checkbox', checked: draft.observability.otlpExporter.allowLoopbackHttp === true, onChange: e => { draft.observability.otlpExporter.allowLoopbackHttp = e.target.checked; } }),
+        '允许环回 http:// Collector',
+      ),
+      el('label', { className: 'ag-check' },
+        el('input', { type: 'checkbox', checked: draft.observability.otlpExporter.allowPrivateNetwork === true, onChange: e => { draft.observability.otlpExporter.allowPrivateNetwork = e.target.checked; } }),
+        '允许私网地址 Collector（谨慎）',
       ),
     ),
     el('div', { className: 'ag-grid-3' },
