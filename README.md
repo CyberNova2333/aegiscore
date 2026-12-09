@@ -17,7 +17,7 @@
   2. **Stage 2 · 多模态 LLM 审查引擎 (`@aegis/plugin-llm-guard`, `order: 50`)**：独立 Python 环回进程，支持本地护栏模型（Llama Guard 3 / ShieldGemma / Ollama）、Zero-Tool 金丝雀防诱导探针（Canary Probe）、多云端内容安全 API（OpenAI 兼容、自定义 HTTPS Webhook、阿里云文本 PLUS 与配套图片审核／AI 安全护栏、腾讯云 TMS/IMS/AMS、百度智能云）与灰区混合分层路由。
 - **全功能网关接入模式**
   - **独立审查 API**：`POST /v1/inspect`、`POST /v1/inspect/stream`、OpenAI 兼容 `POST /v1/moderations`。
-  - **OpenAI 兼容文本反向代理**：`POST /v1/chat/completions`（非流式自动脱敏/阻断；流式 SSE 滑动扣留窗口支持 `holdbackChars` 路由级覆盖与双阶段独立安全窗口（`deduplicateUpstreamHoldback` 兼容保留，当前不减少第二阶段窗口），发现跨分片违规立即中止上游并下发 `finish_reason: "content_filter"`，避免违规尾部泄漏）；`proxy-contract.mjs` 同时提供显式 `normalizeChatCompletionRequest(..., { allowMultimodalInputs: true })` 受控内联光栅图白名单能力。
+  - **OpenAI 兼容文本反向代理**：`POST /v1/chat/completions`（非流式自动脱敏/阻断；流式 SSE 滑动扣留窗口支持 `holdbackChars` 路由级覆盖，默认双阶段独立安全窗口，显式开启 `deduplicateUpstreamHoldback` 后按[上下文共享协议](./docs/PROTOCOLS.md) LA-1 以只读前瞻快照收缩第二阶段窗口（检查范围只增不减、快照永不参与释放），发现跨分片违规立即中止上游并下发 `finish_reason: "content_filter"`，避免违规尾部泄漏）；`proxy-contract.mjs` 同时提供显式 `normalizeChatCompletionRequest(..., { allowMultimodalInputs: true })` 受控内联光栅图白名单能力。
   - **可观测性与 Worker 看门狗自愈**：管理员端点 `GET /v1/metrics` 输出请求延迟 `p50/p95/p99` 分位数与 Worker 状态，支持 `?format=prometheus` 导出；Node 服务管理器按 `AEGIS_WORKER_MAX_RSS_MB`（默认 `512`）在空闲期自动平滑回收超限 Python Worker。
   - **Node.js 嵌入式 SDK**：直接引入 `@aegis-core/gateway` 的 `startAegisDaemon` / `createModerationDispatchPipeline`。
 - **全局 / 指定渠道 / 指定会话自动阈值告警**

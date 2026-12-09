@@ -10,17 +10,19 @@
 
 ## D-01 · inputDigest 重复传输优化（原 `74-10` 性能遗留）
 
+> **状态更新（2026-12-09）：** 前置协议设计完成——[上下文共享协议](./PROTOCOLS.md) SC-1 定稿：`digestCacheId` 注册轮 / `inputDigestRef` 引用轮、单流生命周期缓存、`(cacheId, requestId)` 并发绑定、容量逐出、Worker 世代检测回退重传、引用 miss 一律 Fail-Closed（`MODERATION-DIGEST-MISS`）。**实施待下一轮**，按协议 §2.3 前提执行。
+
 - **现状：** `combined` 模式在每次逐次审查请求中传递完整输入摘要，保持"输入上下文与输出内容一起判断"的语义；两阶段各自独立发送，同一请求内存在重复传输。
-- **延期原因：** 直接省略后续摘要会让下游失去关联上下文。减少传输必须先建立服务端协议：**会话绑定、并发隔离、缓存失效与 Worker 重启后的恢复行为**；这些协议尚未定义。
-- **前置条件：** 设计并评审跨请求摘要缓存协议（含 Worker 重启、密钥轮换、并发流隔离下的正确性证明），固化为回归测试后再实施。
+- **前置条件：** 已由 PROTOCOLS.md SC-1 完成；实施需协议字段剥离固化、服务端缓存与 miss 回归、网关世代跟踪回退回归、并发容量回归。
 - **涉及位置：** `plugins/llm-guard/src/index.mjs`（combined 载荷构造）、`plugins/llm-guard/src/correlation.mjs`、`plugins/llm-guard/src/stream-session.mjs`。
 
 ## D-02 · 共享只读流式前瞻窗口协议
 
-- **现状：** 两阶段各自保留独立扣留窗口（`streaming.deduplicateUpstreamHoldback` 为兼容 no-op，不减少第二阶段窗口）；`rule-fence` 未释放尾部对 `llm-guard` 不可见，双阶段串联承担全部缓冲延迟。
-- **延期原因：** 上游扣留声明不能证明下游检测器已获得跨边界上下文；共享前瞻需要**明确的提交边界协议**（哪一阶段负责释放、释放后另一阶段的上下文可见性保证），未定义前不能以窗口缩减换取首字节延迟。
-- **前置条件：** 只读共享缓冲的提交/回滚边界、热更新与流中止一致性、两检测器上下文完整性证明；落地后 `deduplicateUpstreamHoldback` 才可恢复实际缩减语义。
-- **涉及位置：** `packages/shared/src/stream-events.mjs`、`plugins/rule-fence/src/index.mjs`、`plugins/llm-guard/src/stream-session.mjs`、`DESIGN.md` §2.3。
+> **状态更新（2026-12-09）：** 完成——[上下文共享协议](./PROTOCOLS.md) LA-1 落地：`rule-fence` 每轮以内部控制字段 `streamLookaheadTail` 提供扣留尾部只读快照，`llm-guard` 在显式开启 `deduplicateUpstreamHoldback` 后将其并入每轮送检文本（检查范围只增不减）并按快照实际长度收缩有效窗口；快照永不进入可释放缓冲，带快照轮的 redact 延迟应用，终局轮忽略快照。默认关闭时行为与 2026-12-03 决策逐字节一致。跨切保护黄金回归（Stage 2 独有 marker 跨 Stage 1 切点三态）见[验收记录](./reviews/2026-12-09-lookahead-protocol.md)。
+
+- **现状：** `deduplicateUpstreamHoldback` 已恢复实际缩减语义（默认 `false`）；共享状态为单流内只读快照，失效/中止/热更新一律回退保守方向。
+- **前置条件：** 已全部满足；`D-06` 水平扩展须遵守 PROTOCOLS.md §3 流亲和性硬约束。
+- **涉及位置：** `plugins/rule-fence/src/index.mjs`、`plugins/llm-guard/src/stream-session.mjs`、`plugins/llm-guard/src/index.mjs`、`packages/gateway/src/pipeline.mjs`（入口剥离既有）。
 
 ## D-03 · 对外 `/v1/chat/completions` 受控多模态开放
 
@@ -78,8 +80,8 @@
 | 2 | `D-03` | README 明文承认的对外承诺缺口（“独立审查 API 的多模态覆盖仍需进一步验收”）；不含图路径的 SDK 校验已就绪，主要缺公共开关、全链路验收与控制台配置面。（已于 2026-12-08 完成，见条目状态更新） |
 | 3 | `D-05` | 现实采用瓶颈：OpenAI SDK 生态默认携带 `tools`，当前会被拒绝；独立审查路径已提取 `tool_calls` 文本，代理侧主要为合约扩展设计。（已于 2026-12-08 完成，见条目状态更新；流式工具调用留作后续演进） |
 | 4 | `D-04` | 有价值但不紧迫：含图 PDF 当前走拒绝路径本身即安全正确行为，需求面窄，沙箱内解码工程量大。（已于 2026-12-08 完成，见条目状态更新） |
-| 5 | `D-02` | 首字节延迟用户可感知，但前置协议重，失败模式（跨阶段上下文丢失）属安全语义，不可仓促。 |
-| 6 | `D-01` | 2026-12-08 轮的 payload 占位剥离与 IPC 上限调整已部分缓解传输压力，紧迫性最低而协议复杂度（会话绑定、重启恢复）最高。 |
+| 5 | `D-02` | 首字节延迟用户可感知，但前置协议重，失败模式（跨阶段上下文丢失）属安全语义，不可仓促。（已于 2026-12-09 按合并协议完成，见条目状态更新） |
+| 6 | `D-01` | 2026-12-08 轮的 payload 占位剥离与 IPC 上限调整已部分缓解传输压力，紧迫性最低而协议复杂度（会话绑定、重启恢复）最高。 （协议设计已于 2026-12-09 随合并轮定稿，实施待下一轮） |
 | 7 | `D-07` | Prometheus + Grafana 模板已交付，OTel 为成熟度增强；多租户与单租户环回网关定位有距离。 |
 | 8 | `D-06` | 看门狗自愈与懒启动已覆盖当前部署形态；无真实高并发压力前实施属超前建设。 |
 

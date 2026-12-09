@@ -1226,7 +1226,7 @@ test('streaming guardExchange preserves input escalate verdict, ruleId, telemetr
   assert.equal(alertsFired[0].rule, 'FENCE-SECRET-01');
 });
 
-test('dual-plugin dedup hint preserves independent holdback and protects llm-only cross-cut matches', { timeout: 25_000 }, async () => {
+test('dual-plugin LA-1 lookahead shares the withheld tail as a hint and protects llm-only cross-cut matches', { timeout: 25_000 }, async () => {
   const { sanitizeRawStreamChunk } = await import('../src/pipeline.mjs');
   const sanitized = sanitizeRawStreamChunk({ type: 'text', text: 'safe', streamHoldbackAppliedChars: 160, streamLookaheadTail: 'untrusted' }, { strict: true });
   assert.deepEqual(sanitized, { type: 'text', text: 'safe' });
@@ -1249,7 +1249,19 @@ test('dual-plugin dedup hint preserves independent holdback and protects llm-onl
         onChunk: chunk => released.push(chunk.text || ''),
         executeUpstream: async ({ emit }) => {
           await emit('A'.repeat(200));
-          assert.equal(released.join(''), '', '200 chars remain behind two independent 160-char windows');
+          // LA-1 semantics: without the dedup option Stage 2 keeps its own
+          // independent 160-char window, so 200 chars stay withheld. With the
+          // option enabled, Stage 1 publishes its 160-char withheld tail as a
+          // read-only hint; every withheld character was already inspected in
+          // a previous round, so Stage 2 releases the upstream-released prefix
+          // immediately (40 chars here) instead of re-withholding it.
+          assert.equal(
+            released.join(''),
+            dedupEnabled ? 'A'.repeat(40) : '',
+            dedupEnabled
+              ? 'LA-1 must release the 40 upstream-released chars (tail already inspected)'
+              : '200 chars remain behind two independent 160-char windows',
+          );
           await emit(' tail');
           return { completed: true };
         },
@@ -1257,7 +1269,9 @@ test('dual-plugin dedup hint preserves independent holdback and protects llm-onl
       assert.equal(released.join(''), 'A'.repeat(200) + ' tail');
 
       // All three patterns are detected only by Stage 2. Stage 1's cut at 160
-      // bisects each marker; its retained suffix is never available to Stage 2.
+      // bisects each marker; under LA-1 its retained suffix reaches Stage 2
+      // through the read-only tail hint, so every withheld character is still
+      // covered by Stage 2 inspection — the checked range only grows.
       for (const [marker, expected] of [
         ['sk-abcdefghijklmnop', '[REDACTED:TOKEN]'],
         ['AEGIS_MOD_REDACT_PRIVATE', '[REDACTED:SENSITIVE]'],

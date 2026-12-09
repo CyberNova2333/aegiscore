@@ -61,6 +61,7 @@ export class StreamInspectSession {
   #redactPolicy;
   #pendingText = '';
   #overlapTail = '';
+  #upstreamLookaheadTail = '';
   #redactedSpans = [];
   #pendingRedactedFlag = false;
   #uninspectedChars = 0;
@@ -118,6 +119,29 @@ export class StreamInspectSession {
     }
     return this.#holdbackChars;
   }
+
+  /**
+   * Record the upstream detector's current withheld tail as a READ-ONLY
+   * inspection hint (LA-1 shared-lookahead protocol). The tail widens every
+   * inspection input — the checked range never shrinks — and only reduces the
+   * effective holdback window; it is never released and never trusted as a
+   * safety verdict by itself. Each call replaces the previous snapshot, so a
+   * stale tail can only overestimate (never underestimate) the effective
+   * window, which stays the conservative direction.
+   */
+  noteUpstreamLookahead(tail) {
+    if (typeof tail !== 'string' || !tail.length) {
+      this.#upstreamLookaheadTail = '';
+      return this.#upstreamLookaheadTail;
+    }
+    // Only the most recent characters can shrink the window; cap the snapshot
+    // so abnormal upstream states cannot bloat inspection payloads.
+    const capped = tail.length > 2048 ? tail.slice(-2048) : tail;
+    this.#upstreamLookaheadTail = capped.toWellFormed();
+    return this.#upstreamLookaheadTail;
+  }
+
+  get upstreamLookaheadLength() { return this.#upstreamLookaheadTail.length; }
 
   #recordRedactedSpan(start, end) {
     if (end <= start) return;
@@ -221,17 +245,38 @@ export class StreamInspectSession {
         ? this.#releasePrefix(0, null)
         : { blocked: false, releaseChunks: [], heldBack: this.#pendingText.length > 0 || this.#events.size > 0, verdict: null };
     }
-    const windowText = this.#overlapTail + inspectable;
+    // LA-1: the upstream withheld tail joins every inspection input (checked
+    // range only grows) but never joins the releasable pending buffer. The
+    // final tail gate runs after the upstream flush, so its pending buffer
+    // already contains the former withheld text and the stale snapshot is
+    // ignored there.
+    const lookaheadTail = stage === 'stream_end' ? '' : this.#upstreamLookaheadTail;
+    const windowText = this.#overlapTail + inspectable + lookaheadTail;
     const seq = this.#seq++;
     const verdict = await inspectFn({
       stage, streamId: this.#streamId, requestId: this.#requestId,
       route: this.#route, model: this.#model, seq,
-      payload: { text: windowText, pendingLength: inspectable.length, overlapLength: this.#overlapTail.length },
+      payload: {
+        text: windowText,
+        pendingLength: inspectable.length,
+        overlapLength: this.#overlapTail.length,
+        ...(lookaheadTail.length ? { lookaheadTailLength: lookaheadTail.length } : {}),
+      },
       modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: windowText }],
     });
     if (this.#aborted) return this.#abortResult;
     if (verdict.decision === 'block') return this.#latchBlock(toBlockResult(verdict));
     if (verdict.decision === 'redact') {
+      if (stage === 'stream_chunk' && lookaheadTail.length) {
+        // LA-1: a redaction payload covers overlap+pending+tail as one text;
+        // applying it while the tail is still only a hint would splice tail
+        // bytes into the releasable pending buffer. Defer the rewrite to a
+        // later tail-free round or the final tail gate and keep holding —
+        // the conservative direction for release timing. The final tail gate
+        // itself is never deferred: it runs with an empty snapshot and must
+        // apply the rewrite so the stream can complete.
+        return { blocked: false, heldBack: true, releaseChunks: [], verdict };
+      }
       if (this.#redactPolicy === 'strict-block') {
         return this.#latchBlock(toBlockResult({ ...verdict, decision: 'block',
           reason: verdict.reason || 'Redacted stream segment rejected under strict-block policy.',
@@ -251,10 +296,17 @@ export class StreamInspectSession {
       if (Buffer.byteLength(nextPending, 'utf8') + this.#events.bytes > this.#maxPendingBytes) return this.#bufferLimitResult();
     }
     if (stage === 'stream_end') return this.#releasePrefix(this.#pendingText.length, verdict);
+    // LA-1: characters inside the upstream withheld tail were already covered
+    // by previous inspection rounds (each round inspects overlap + pending +
+    // the tail snapshot), so the effective holdback shrinks by exactly the
+    // tail length; the released prefix itself only ever contains upstream-
+    // released text that this detector has checked.
+    const lookaheadRelief = Math.min(this.#holdbackChars, lookaheadTail.length);
+    const effectiveHoldback = this.#holdbackChars - lookaheadRelief;
     const maxRelease = Math.max(0, this.#pendingText.length - deferredTail.length);
     const cut = safeUtf16Boundary(
       this.#pendingText,
-      Math.min(maxRelease, Math.max(0, this.#pendingText.length - this.#holdbackChars)),
+      Math.min(maxRelease, Math.max(0, this.#pendingText.length - effectiveHoldback)),
     );
     if (cut <= 0) return { blocked: false, heldBack: true, releaseChunks: [], verdict };
     return this.#releasePrefix(cut, verdict);

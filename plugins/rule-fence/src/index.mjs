@@ -1042,6 +1042,8 @@ export async function apply(ctx, cfg = {}) {
           releaseChunks,
           verdict: pickHigherVerdict(state.lastNonAllowVerdict, mediaVerdict),
           ...streamMeta,
+          // LA-1: expose the withheld tail as a read-only inspection hint.
+          streamLookaheadTail: state.pendingText,
         };
       }
       const chunkText = typeof output?.text === 'string'
@@ -1061,6 +1063,7 @@ export async function apply(ctx, cfg = {}) {
           releaseChunks: [],
           verdict: null,
           ...streamMeta,
+          streamLookaheadTail: state.pendingText,
         };
       }
 
@@ -1104,6 +1107,7 @@ export async function apply(ctx, cfg = {}) {
           releaseChunks: [],
           verdict: null,
           ...streamMeta,
+          streamLookaheadTail: state.pendingText,
         };
       }
 
@@ -1124,6 +1128,7 @@ export async function apply(ctx, cfg = {}) {
             ? stepVerdict
             : (state.lastNonAllowVerdict || stepVerdict),
           ...streamMeta,
+          streamLookaheadTail: state.pendingText,
         };
       }
 
@@ -1140,6 +1145,7 @@ export async function apply(ctx, cfg = {}) {
             ? stepVerdict
             : (state.lastNonAllowVerdict || stepVerdict),
           ...streamMeta,
+          streamLookaheadTail: state.pendingText,
         };
       }
 
@@ -1157,6 +1163,7 @@ export async function apply(ctx, cfg = {}) {
         releaseChunks: state.events.release(released, chunkRedacted),
         verdict: releaseVerdict,
         ...streamMeta,
+        streamLookaheadTail: state.pendingText,
       };
     }, { order: 10 });
   }

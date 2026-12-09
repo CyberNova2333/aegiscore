@@ -45,7 +45,7 @@
 在 `/v1/inspect/stream` 与 `/v1/chat/completions` (`stream: true`) 模式下：
 
 - 代理维护可配置的尾部扣留缓冲区（默认 `streaming.holdbackChars: 160`，全局范围 `32..2048`）与跨窗重叠区（`rule-fence` `512` 字符 / `llm-guard` 默认 `overlapChars: 128`～`256` 字符），且 `llm-guard` 支持 `perRouteOverrides[route].holdbackChars` 路由级覆盖（范围 `0..2048`）；切分严格对齐 UTF-16 代理对边界，并通过 `OrderedStreamEvents` 保持文本与媒体事件顺序。
-- **双阶段独立扣留**：`rule-fence` 未释放的尾部对 `llm-guard` 不可见，不能当作第二阶段已经审查的前瞻。`streaming.deduplicateUpstreamHoldback` 保留为兼容配置，但当前不减少第二阶段窗口；每次 `stream_chunk` 按当前配置重算扣留量。入口与控制台试验台剥离 `streamHoldbackAppliedChars` 等内部控制字段。真正的共享前瞻协调器仍属于后续协议演进。
+- **双阶段独立扣留与共享前瞻（LA-1）**：默认 `deduplicateUpstreamHoldback === false` 时两阶段完全独立——`rule-fence` 未释放的尾部对 `llm-guard` 不可见，不能当作第二阶段已经审查的前瞻。显式开启后按[上下文共享协议](../docs/PROTOCOLS.md) LA-1 执行：`rule-fence` 每轮将扣留尾部以内部控制字段 `streamLookaheadTail` 作为**只读快照**提供给 `llm-guard`，后者将其并入每轮送检文本（检查范围只增不减）并按快照实际长度收缩有效窗口 `W_eff = max(0, W_lg - tailLen)`；快照永不进入可释放缓冲、不参与 redact 改写（带快照轮的 redact 延迟到无快照轮或终局轮应用），终局轮忽略快照。每次 `stream_chunk` 按当前配置与快照重算；入口与控制台试验台剥离 `streamHoldbackAppliedChars` / `streamLookaheadTail` 等内部控制字段。
 - 仅当文本安全滑出扣留边界后才向下游输出 SSE `delta`。
 - 扣留和重叠窗口用于识别窗口内的跨分片风险；有限窗口不能保证发现所有任意长度的跨段语义关联。路由显式设为 `0` 会关闭该路由 LLM 阶段的前瞻保护，仍保持 UTF-16 完整性。命中阻断时网关调用 `AbortController` 中止上游并发送 `finish_reason: "content_filter"`，不会释放未通过当前审查的尾部。
 - **流式中止一致性**：上游中止信号触发后，两个阶段在最近的审查检查点以 fail-closed 收束（rule-fence 返回 `FENCE-STREAM-STATE`），中止后的分片不再进入审查或释放，关联输入缓存即时清理；llm-guard 在每次分片推进后核对流身份与中止状态，防止迟到结果写入已回收的流。

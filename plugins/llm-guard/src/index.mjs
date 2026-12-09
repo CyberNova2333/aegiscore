@@ -721,12 +721,20 @@ export async function apply(ctx, cfg = {}) {
       if (meta.phase === 'stream_chunk') {
         const entry = activeStreams.get(meta.streamId);
         if (!entry || meta.signal?.aborted) return inactiveStreamResult();
-        // Upstream withheld text is not visible to this independent detector.
-        // Its claimed holdback cannot replace our own lookahead. Recompute on
-        // every chunk so live configuration changes cannot leave stale state.
-        const configuredHoldback = Number.isInteger(scopedConfig.streaming?.holdbackChars)
-          ? scopedConfig.streaming.holdbackChars : 160;
-        entry.session.setHoldbackChars(configuredHoldback);
+        // LA-1 shared lookahead: with the compatibility dedup option enabled,
+        // the upstream withheld tail snapshot widens every inspection input and
+        // reduces the effective holdback. The tail is a read-only hint; the
+        // detector never treats an upstream "safe" claim as its own verdict.
+        // Recomputed per chunk so live configuration changes cannot leave
+        // stale state; a missing tail leaves the independent window intact.
+        const dedupLookahead = scopedConfig.streaming?.deduplicateUpstreamHoldback === true;
+        entry.session.setHoldbackChars(
+          Number.isInteger(scopedConfig.streaming?.holdbackChars)
+            ? scopedConfig.streaming.holdbackChars : 160,
+        );
+        const upstreamTail = dedupLookahead && typeof output?.streamLookaheadTail === 'string'
+          ? output.streamLookaheadTail : '';
+        entry.session.noteUpstreamLookahead(upstreamTail);
         if (output?.heldBack === true && !Array.isArray(output.releaseChunks)) {
           return { ...output, text: '', releaseChunks: [] };
         }
