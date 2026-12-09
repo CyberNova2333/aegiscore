@@ -1105,3 +1105,29 @@ test('rule-fence: worker pool spreads affinity streams across slots and keeps si
     assert.equal(client.isClosed(), true);
   }
 });
+
+test('rule-fence: worker pool keeps single-shot rounds on one slot', { timeout: 40_000 }, async () => {
+  // M-3 regression: the fence worker holds no per-instance cross-round state,
+  // so distinct requestIds on single-shot rounds must route by least
+  // in-flight and never wake dormant slots under low traffic.
+  const { createRuleFenceClient } = await import('../src/service-manager.mjs');
+  const client = createRuleFenceClient({ spawnService: true, timeoutMs: 8000, poolSize: 2 });
+  try {
+    const cfg = { enabled: true };
+    for (let i = 0; i < 3; i += 1) {
+      const res = await client.inspect({
+        protocolVersion: 2, stage: 'input', requestId: `fence-single-${i}`, route: '/v1/inspect',
+        payload: { text: `plain fence text ${i}` },
+        modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: `plain fence text ${i}` }],
+      }, cfg);
+      assert.equal(res.verdict.decision, 'allow', JSON.stringify(res.verdict));
+    }
+    const metrics = client.getMetrics();
+    assert.equal(metrics.poolSize, 2);
+    assert.equal(metrics.instances.filter(x => x.running).length, 1,
+      'sequential single-shot fence rounds must not wake the dormant slot');
+  } finally {
+    await client.close();
+    assert.equal(client.isClosed(), true);
+  }
+});

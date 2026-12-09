@@ -207,10 +207,20 @@ export function createRuleFenceClient(options = {}) {
   return Object.freeze({
     async ensureRunning({ signal } = {}) { return slots[0].ensureRunning({ signal }); },
     async inspect(inspectRequest, config, { signal } = {}) {
+      // M-3 (2026-12-09 cyclic review): the fence worker holds no per-instance
+      // cross-round state (stream state lives in the Node plugin), so affinity
+      // is only honored for stream stages; single-shot rounds spread by least
+      // in-flight so low traffic converges back to one running instance.
+      const stage = inspectRequest?.stage;
+      const streamStage = stage === 'stream_start' || stage === 'stream_chunk' || stage === 'stream_end';
       const key = (typeof inspectRequest?.streamId === 'string' && inspectRequest.streamId)
-        || (typeof inspectRequest?.requestId === 'string' && inspectRequest.requestId)
+        || (streamStage && typeof inspectRequest?.requestId === 'string' && inspectRequest.requestId)
         || null;
       return pickSlot(key).inspect(inspectRequest, config, { signal });
+    },
+    getMetricsForAffinity(affinityKey) {
+      if (typeof affinityKey !== 'string' || !affinityKey) return getMetrics();
+      return slots[fnv1a32(affinityKey) % slots.length].getMetrics();
     },
     // Regex validation is a global configuration operation: always the primary slot.
     async validateRegexes(patterns, { signal } = {}) { return slots[0].validateRegexes(patterns, { signal }); },

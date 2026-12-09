@@ -1120,3 +1120,63 @@ test('llm-guard: redact verdict on a tool-call deliverable fails closed instead 
     for (const dispose of disposers) await dispose?.();
   }
 });
+
+test('llm-guard: worker pool keeps single-shot rounds on one slot and exposes per-affinity slot metrics', { timeout: 40_000 }, async () => {
+  // M-3 regression: distinct requestIds on single-shot rounds must route by
+  // least in-flight, so low traffic never wakes dormant slots. L-1: per
+  // affinity-key metrics must resolve to the slot that serves the stream.
+  const fnv1a32 = value => {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < value.length; i += 1) {
+      hash ^= value.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash >>> 0;
+  };
+  const pickKeyFor = slotIndex => {
+    for (let n = 0; n < 10000; n += 1) {
+      const key = `single-slot-${n}`;
+      if (fnv1a32(key) % 2 === slotIndex) return key;
+    }
+    throw new Error('no key found');
+  };
+  const key0 = pickKeyFor(0);
+  const key1 = pickKeyFor(1);
+
+  const client = createModerationEngineClient({ spawnService: true, timeoutMs: 12000, poolSize: 2 });
+  try {
+    const cfg = { mode: 'local-only', policyProfile: 'balanced' };
+    for (let i = 0; i < 3; i += 1) {
+      const res = await client.inspect({
+        protocolVersion: 2, stage: 'input', requestId: `single-shot-${i}`, route: '/v1/inspect',
+        payload: { text: `single shot ${i}` },
+        modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: `single shot ${i}` }],
+      }, cfg);
+      assert.equal(res.verdict.decision, 'allow', JSON.stringify(res.verdict));
+    }
+    const idle = client.getMetrics();
+    assert.equal(idle.poolSize, 2);
+    assert.equal(idle.instances.filter(x => x.running).length, 1,
+      'sequential single-shot rounds must not wake the dormant slot');
+
+    // L-1: per-affinity metrics resolve to the serving slot's own metrics.
+    assert.equal(client.getMetricsForAffinity(key0).pid, idle.instances[0].pid ?? null);
+    assert.equal(client.getMetricsForAffinity(key1).pid, idle.instances[1].pid ?? null);
+    assert.equal(client.getMetricsForAffinity(key1).running, false);
+
+    // A stream round pinned to the dormant slot wakes exactly that slot.
+    const streamRes = await client.inspect({
+      protocolVersion: 2, stage: 'stream_chunk', streamId: key1, requestId: 'single-stream-1', route: '/v1/chat/completions',
+      payload: { text: 'stream round text' },
+      modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: 'stream round text' }],
+    }, cfg);
+    assert.equal(streamRes.verdict.decision, 'allow', JSON.stringify(streamRes.verdict));
+    const active = client.getMetrics();
+    assert.equal(active.instances.filter(x => x.running).length, 2);
+    assert.equal(client.getMetricsForAffinity(key1).pid, active.instances[1].pid ?? null);
+    assert.equal(client.getMetricsForAffinity(key1).running, true);
+  } finally {
+    await client.close();
+    assert.equal(client.isClosed(), true);
+  }
+});

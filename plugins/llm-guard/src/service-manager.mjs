@@ -263,10 +263,26 @@ export function createModerationEngineClient(options = {}) {
   return Object.freeze({
     async ensureRunning({ signal } = {}) { return slots[0].ensureRunning({ signal }); },
     async inspect(inspectRequest, config, { signal } = {}) {
+      // M-3 (2026-12-09 cyclic review): affinity exists to keep per-instance
+      // stream state (SC-1 digest cache) on one worker. Single-shot
+      // input/output/combined rounds carry a fresh requestId per request —
+      // hashing those would spray trivial traffic across every slot and defeat
+      // the least-in-flight / dormant-slot design. Only stream stages hash
+      // (streamId first; requestId fallback covers SDK stream callers that
+      // omit streamId but repeat one id across rounds).
+      const stage = inspectRequest?.stage;
+      const streamStage = stage === 'stream_start' || stage === 'stream_chunk' || stage === 'stream_end';
       const key = (typeof inspectRequest?.streamId === 'string' && inspectRequest.streamId)
-        || (typeof inspectRequest?.requestId === 'string' && inspectRequest.requestId)
+        || (streamStage && typeof inspectRequest?.requestId === 'string' && inspectRequest.requestId)
         || null;
       return pickSlot(key).inspect(inspectRequest, config, { signal });
+    },
+    // L-1: per-affinity slot metrics so callers tracking worker generations
+    // (SC-1 digest pins) observe the slot that actually serves the stream,
+    // not the pool's primary slot.
+    getMetricsForAffinity(affinityKey) {
+      if (typeof affinityKey !== 'string' || !affinityKey) return getMetrics();
+      return slots[fnv1a32(affinityKey) % slots.length].getMetrics();
     },
     async getHealth({ signal } = {}) { return slots[0].getHealth({ signal }); },
     async checkWorkerMemory({ signal } = {}) {

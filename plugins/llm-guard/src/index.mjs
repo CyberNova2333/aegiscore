@@ -737,7 +737,16 @@ export async function apply(ctx, cfg = {}) {
         if (!reuseDigest || !streamEntry) {
           return (await runInspect({ inputDigest: correlated.textDigest })).verdict;
         }
-        const currentPid = typeof client.getMetrics === 'function' ? (client.getMetrics()?.pid ?? null) : null;
+        // L-1 (2026-12-09 cyclic review): under a worker pool the generation
+        // check must observe the slot that actually serves this stream, not
+        // the pool's primary slot. Non-pool clients keep the plain metrics
+        // path; clients without metrics (mock transports) keep a null pid.
+        const affinityKey = (typeof streamId === 'string' && streamId)
+          || (typeof requestId === 'string' && requestId)
+          || null;
+        const currentPid = typeof client.getMetricsForAffinity === 'function'
+          ? (client.getMetricsForAffinity(affinityKey)?.pid ?? null)
+          : (typeof client.getMetrics === 'function' ? (client.getMetrics()?.pid ?? null) : null);
         let ref = streamEntry.digestRef && streamEntry.digestRef.workerPid === currentPid ? streamEntry.digestRef : null;
         for (let attempt = 0; attempt < 2; attempt += 1) {
           if (ref) {
