@@ -231,7 +231,7 @@ async function resolvePinnedAlertTarget(urlStr, { allowLoopbackHttp, allowPrivat
     const cls = classifyIpLiteral(rec.address);
     if (cls === 'blocked') throw new Error(`Blocked resolved IP (${rec.address}) for alert target ${bareHost}.`);
     if (cls === 'loopback') {
-      if (!allowLoopbackHttp && !allowPrivateNetwork) {
+      if (!allowLoopbackHttp) {
         throw new Error(`Resolved loopback IP (${rec.address}) is blocked for alert target ${bareHost}.`);
       }
       checkBlocked(rec.address);

@@ -706,6 +706,14 @@ export async function apply(ctx, cfg = {}) {
               reason: 'Stream held a deferred redaction when the review policy changed; failing closed.',
             };
           }
+          if (typeof existingSession.hasUninspected === 'function' && existingSession.hasUninspected()) {
+            return {
+              blocked: true,
+              code: 'MODERATION_FAIL_CLOSED',
+              rule: 'MODERATION-STREAM-UNINSPECTED-PENDING',
+              reason: 'Stream held uninspected text when the review policy changed; failing closed.',
+            };
+          }
           const drained = existingSession.drainPending();
           if (meta.phase === 'stream_chunk') {
             const incoming = output && typeof output === 'object' && Array.isArray(output.releaseChunks)

@@ -280,6 +280,17 @@ function extractExplicitText(value) {
   return parts.filter(Boolean).join('\n');
 }
 
+function codePointLength(text) {
+  let count = 0;
+  for (const _ of text) count += 1;
+  return count;
+}
+
+function codePointTail(text, maxChars) {
+  const chars = Array.from(text);
+  return chars.slice(-maxChars).join('');
+}
+
 function lookaheadSnapshot(pendingText) {
   const text = typeof pendingText === 'string' ? pendingText : '';
   return text.length > 2048 ? text.slice(-2048).toWellFormed() : text;
@@ -1033,7 +1044,7 @@ export async function apply(ctx, cfg = {}) {
           ? ensureWellFormedUtf16(output.text)
           : '';
         const reasoningEvent = output.type === 'reasoning';
-        if (reasoningEvent && state.reasoningTail.length + captionText.length > 2000) {
+        if (reasoningEvent && codePointLength(state.reasoningTail) + codePointLength(captionText) > 2000) {
           return failStream(meta, 'FENCE-STREAM-REASONING-OVERSIZED', 'Reasoning event exceeded the bounded inspection window.');
         }
         const reasoningContext = reasoningEvent && state.reasoningTail
@@ -1071,10 +1082,14 @@ export async function apply(ctx, cfg = {}) {
             let redacted = typeof verdict.redactedPayload === 'string'
               ? ensureWellFormedUtf16(verdict.redactedPayload)
               : '[REDACTED]';
+            if (!reasoningEvent && !captionText) {
+              return failStream(meta, 'FENCE-MEDIA-REDACT-BLOCK', 'Media redaction without textual content is not verifiable; failing closed.');
+            }
             if (reasoningEvent && state.reasoningTail) {
-              redacted = redacted.startsWith(state.reasoningTail)
-                ? redacted.slice(state.reasoningTail.length)
-                : '[REDACTED]';
+              if (!redacted.startsWith(state.reasoningTail)) {
+                return failStream(meta, 'FENCE-STREAM-OVERLAP-BLOCK', 'Reasoning redaction would rewrite already released overlap.');
+              }
+              redacted = redacted.slice(state.reasoningTail.length);
             }
             mediaEvent = {
               ...output,
@@ -1085,7 +1100,7 @@ export async function apply(ctx, cfg = {}) {
             state.anyRedacted = true;
           }
           if (reasoningEvent) {
-            state.reasoningTail = (state.reasoningTail + (mediaEvent.text || '')).slice(-REASONING_OVERLAP_CHARS).toWellFormed();
+            state.reasoningTail = codePointTail(state.reasoningTail + (mediaEvent.text || ''), REASONING_OVERLAP_CHARS);
           }
           if (verdict.decision !== 'allow') {
             state.lastNonAllowVerdict = pickHigherVerdict(state.lastNonAllowVerdict, verdict);

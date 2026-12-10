@@ -40,8 +40,10 @@ const REVIEW_OVERLAP_CHARS = 256;
 const LONG_CONTENT_REVIEW_THRESHOLD = 1500;
 const MAX_REVIEW_WINDOWS = 8192;
 const REASONING_STREAM_DELTA_CHARS = 1500;
+const REVIEW_TOTAL_DEADLINE_MS = 5 * 60 * 1000;
 
-async function reviewTextChunks(dispatch, text, { requestId, route, model, signal, escalateAction, channel }) {
+async function reviewTextChunks(dispatch, text, { requestId, route, model, signal, escalateAction, channel, channelId = 'default', conversation = null }) {
+  const deadline = Date.now() + REVIEW_TOTAL_DEADLINE_MS;
   const windows = splitTextWindows(text, REVIEW_CHUNK_CHARS, REVIEW_OVERLAP_CHARS);
   if (windows.length > MAX_REVIEW_WINDOWS) {
     throw new ContentBlockedError('Output review exceeded the maximum window budget.', {
@@ -54,6 +56,13 @@ async function reviewTextChunks(dispatch, text, { requestId, route, model, signa
   let escalated = false;
   for (let index = 0; index < windows.length; index += 1) {
     if (signal?.aborted) throw signal.reason || new Error('Output review aborted.');
+    if (Date.now() > deadline) {
+      throw new ContentBlockedError('Output review exceeded the total review deadline.', {
+        code: 'MODERATION_REVIEW_LIMIT',
+        rule: 'MODERATION-REVIEW-LIMIT',
+        stage: 'output',
+      });
+    }
     const chunk = windows[index];
     const result = await dispatch.inspect({
       stage: 'output',
@@ -63,6 +72,13 @@ async function reviewTextChunks(dispatch, text, { requestId, route, model, signa
       text: chunk,
       payload: { text: chunk },
       modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: chunk }],
+      channelId,
+      conversation,
+      // The enclosing guardExchange records one final decision and alert;
+      // per-window counters would make one long response look like thousands
+      // of moderation calls and duplicate alerts.
+      skipAlerts: true,
+      skipTelemetry: true,
       signal,
     });
     if (result?.blocked === true || result?.decision === 'block') {
@@ -91,7 +107,7 @@ async function reviewTextChunks(dispatch, text, { requestId, route, model, signa
   return { redacted, escalated };
 }
 
-async function reviewAssistantOutput(dispatch, response, { requestId, route, model, signal, escalateAction = 'block' }) {
+async function reviewAssistantOutput(dispatch, response, { requestId, route, model, signal, escalateAction = 'block', channelId = 'default', conversation = null }) {
   const message = response?.choices?.[0]?.message;
   const content = typeof message?.content === 'string' ? message.content : null;
   const reasoning = typeof message?.reasoning_content === 'string' ? message.reasoning_content : null;
@@ -101,14 +117,14 @@ async function reviewAssistantOutput(dispatch, response, { requestId, route, mod
   let escalated = false;
   if (reasoning !== null && reasoning.length > 0) {
     const reviewedReasoning = await reviewTextChunks(dispatch, reasoning, {
-      requestId, route, model, signal, escalateAction, channel: 'reasoning',
+      requestId, route, model, signal, escalateAction, channel: 'reasoning', channelId, conversation,
     });
     reasoningRedacted = reviewedReasoning.redacted;
     escalated = escalated || reviewedReasoning.escalated;
   }
   if (reviewContent) {
     const reviewedContent = await reviewTextChunks(dispatch, content, {
-      requestId, route, model, signal, escalateAction, channel: 'content',
+      requestId, route, model, signal, escalateAction, channel: 'content', channelId, conversation,
     });
     contentRedacted = reviewedContent.redacted;
     escalated = escalated || reviewedContent.escalated;
@@ -228,32 +244,48 @@ function renderPrometheusMetrics({ uptimeSec, inFlight, maxInFlightRequests, tel
 async function readJsonBody(req, { maxBytes = MAX_REQUEST_BYTES, timeoutMs = 15000 } = {}) {
   const chunks = [];
   let bytes = 0;
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    req.destroy();
-  }, timeoutMs);
-  timer.unref?.();
-  try {
-    for await (const chunk of req) {
+  let stopped = false;
+  let timer;
+  // Race the body read against a deadline instead of destroying the request
+  // socket: destroying it makes the 408/413 status unreachable and turns a
+  // bounded-size violation into a connection reset. The iterator is kept
+  // non-destroying so a rejected read can still send a normal HTTP response.
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      stopped = true;
+      reject(Object.assign(new Error('Request body read timed out.'), { status: 408 }));
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  const iterator = typeof req.iterator === 'function' ? req.iterator({ destroyOnReturn: false }) : req;
+  const body = (async () => {
+    for await (const chunk of iterator) {
+      if (stopped) continue;
       bytes += chunk.length;
       if (bytes > maxBytes) {
+        stopped = true;
         const err = new Error('Request body exceeds maximum allowed size.');
         err.status = 413;
         throw err;
       }
       chunks.push(chunk);
     }
+    return Buffer.concat(chunks);
+  })();
+  body.catch(() => {});
+  let raw;
+  try {
+    raw = await Promise.race([body, timeout]);
+  } catch (err) {
+    // Drain remaining inbound bytes so the caller can still write the error
+    // response on this connection.
+    try { req.resume(); } catch {}
+    throw err;
   } finally {
     clearTimeout(timer);
   }
-  if (timedOut) {
-    const err = new Error('Request body read timed out.');
-    err.status = 408;
-    throw err;
-  }
   try {
-    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const parsed = JSON.parse(raw.toString('utf8'));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
     return parsed;
   } catch {
@@ -292,7 +324,7 @@ export async function resolvePinnedUpstream(targetUrl, { allowLoopbackHttp, allo
   for (const rec of list) {
     const cls = classifyIpLiteral(rec.address);
     if (cls === 'blocked') throw new Error(`Upstream resolved to blocked IP ${rec.address}.`);
-    if (cls === 'loopback' && !allowLoopbackHttp && !allowPrivateNetwork) throw new Error('Upstream resolved to loopback.');
+    if (cls === 'loopback' && !allowLoopbackHttp) throw new Error('Upstream resolved to loopback.');
     if (cls === 'private' && !allowPrivateNetwork) throw new Error('Upstream resolved to private network IP.');
     if (!isHttps && cls === 'public') throw new Error('Plaintext http:// cannot target public upstream IP.');
     checkBlocked(rec.address);
@@ -394,6 +426,15 @@ async function forwardUpstreamSse(urlStr, { body, headers = {}, timeoutMs = 1200
       if (err) reject(err);
       else resolve(val);
     };
+    const armTimer = (ms, message) => {
+      if (settled) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        try { activeReq?.destroy(); } catch {}
+        done(Object.assign(new Error(message), { status: 504 }));
+      }, ms);
+      timer.unref?.();
+    };
 
     const onAbort = () => {
       const reason = failed || (signal?.reason instanceof Error ? signal.reason : new Error('Upstream stream aborted.'));
@@ -417,8 +458,11 @@ async function forwardUpstreamSse(urlStr, { body, headers = {}, timeoutMs = 1200
         'Content-Length': String(payloadBuf.length),
         ...headers,
       },
-      timeout: timeoutMs,
     }, async res => {
+      // The timeout is an idle/TTFB budget, not a cap on total stream
+      // duration: long reasoning must not be cut off while data keeps
+      // arriving.
+      armTimer(timeoutMs, `Upstream stream idle timeout after ${timeoutMs}ms.`);
       try {
         if (res.statusCode < 200 || res.statusCode >= 300) {
           res.destroy();
@@ -459,6 +503,7 @@ async function forwardUpstreamSse(urlStr, { body, headers = {}, timeoutMs = 1200
         }
         for await (const chunk of res) {
           if (settled || signal?.aborted) fail();
+          armTimer(timeoutMs, `Upstream stream idle timeout after ${timeoutMs}ms.`);
           bytes += chunk.length;
           if (bytes > MAX_UPSTREAM_JSON_BYTES) fail();
           buf += decoder.write(chunk);
@@ -482,8 +527,7 @@ async function forwardUpstreamSse(urlStr, { body, headers = {}, timeoutMs = 1200
       }
     });
 
-    timer = setTimeout(() => { try { activeReq.destroy(); } catch {} done(new Error(`Upstream stream timed out after ${timeoutMs}ms.`)); }, timeoutMs);
-    timer.unref?.();
+    armTimer(timeoutMs, `Upstream stream timed out after ${timeoutMs}ms.`);
     activeReq.on('error', err => done(failed || err));
     activeReq.write(payloadBuf);
     activeReq.end();
@@ -556,6 +600,7 @@ export async function createAegisHttpServer({
   if (!Number.isInteger(maxInFlightRequests) || maxInFlightRequests < 1 || maxInFlightRequests > 1024) throw new RangeError("Invalid maximum concurrent requests.");
   if (allowUnauthenticatedLoopback && !isLoopbackHost(host)) throw new Error("Unauthenticated preview is restricted to loopback.");
 
+  let warnedCrossRoleOverlap = false;
   function authorizeApiKey(req, admin = false) {
     const gatewayKeys = [getGatewayApiKey(), getGatewayApiKeyPrevious()]
       .filter(k => typeof k === 'string' && k.length > 0);
@@ -568,7 +613,13 @@ export async function createAegisHttpServer({
           if (timingSafeEqualText(ak, gk)) crossRoleOverlap = true;
         }
       }
-      if (crossRoleOverlap) return false;
+      if (crossRoleOverlap) {
+        if (!warnedCrossRoleOverlap) {
+          warnedCrossRoleOverlap = true;
+          console.error('[aegis] gateway/admin API keys overlap; admin endpoints are disabled until the keys are distinct.');
+        }
+        return false;
+      }
     }
     const activeKeys = admin ? adminKeys : gatewayKeys;
     const remote = String(req.socket.remoteAddress || '').replace(/^::ffff:/i, '');
@@ -945,6 +996,8 @@ export async function createAegisHttpServer({
                     model: body.model,
                     signal,
                     escalateAction: proxyCfg.escalateAction || 'block',
+                    channelId,
+                    conversation,
                   });
                   if (reviewed.reasoningReviewed || reviewed.contentReviewed) {
                     pendingContent = reviewed.content;
@@ -1115,8 +1168,20 @@ export async function createAegisHttpServer({
               },
             });
           }
-          // A transport or inspection failure is not successful stream completion.
-          res.destroy();
+          // A transport or inspection failure is not successful stream
+          // completion, but after headers have been sent an explicit terminal
+          // error frame is more useful than a silently truncated connection.
+          if (!res.destroyed && !res.writableEnded) {
+            const errorFrame = {
+              error: { message: 'Upstream streaming error.', type: 'upstream_error' },
+              aegis: { requestId, decision: 'block', code: 'UPSTREAM_STREAM_ERROR' },
+            };
+            res.write(`data: ${JSON.stringify(errorFrame)}\n\n`);
+            res.write('data: [DONE]\n\n');
+            res.end();
+          } else {
+            res.destroy();
+          }
           return;
         }
       }

@@ -1250,6 +1250,59 @@ test('streaming guardExchange preserves input escalate verdict, ruleId, telemetr
   assert.equal(alertsFired[0].rule, 'FENCE-SECRET-01');
 });
 
+test('streaming output escalation blocks before release or marks allow-with-header', async () => {
+  const inspectSlot = new MechanismSlot({ name: 'content:inspect@1', allowReplace: false });
+  const streamSlot = new MechanismSlot({ name: 'content:stream@1', allowReplace: false });
+  const fakeCtx = { effect: fn => fn() };
+  const trackedInspect = Object.assign(Object.create(inspectSlot), {
+    [Symbol.for('cordis.original')]: inspectSlot, ctx: fakeCtx,
+  });
+  const trackedStream = Object.assign(Object.create(streamSlot), {
+    [Symbol.for('cordis.original')]: streamSlot, ctx: fakeCtx,
+  });
+  trackedInspect.hook('before', async input => input, { order: 50 });
+  trackedInspect.hook('after', async output => output, { order: 50 });
+  trackedStream.hook('after', async (output, meta) => {
+    if (meta.phase === 'stream_chunk') {
+      return {
+        heldBack: false,
+        releaseChunks: [{ type: 'text', text: String(output?.text || '') }],
+        verdict: { protocolVersion: 2, decision: 'escalate', categories: ['gray.zone'], ruleId: 'MOD-ESC', score: 0.72 },
+      };
+    }
+    if (meta.phase === 'stream_end') {
+      return { releaseChunks: [], result: output?.result, verdict: { protocolVersion: 2, decision: 'allow', categories: [] } };
+    }
+    return output;
+  }, { order: 50 });
+
+  const pipeline = createModerationDispatchPipeline({
+    slots: { policyRule: { entries: () => [] }, contentInspect: inspectSlot, contentStream: streamSlot },
+  });
+
+  const blockedRelease = [];
+  await assert.rejects(
+    pipeline.guardExchange({
+      route: '/v1/chat/completions', text: 'safe prompt', streaming: true, escalateAction: 'block',
+      onChunk: chunk => { blockedRelease.push(chunk); },
+      executeUpstream: async ({ emit }) => { await emit({ type: 'text', text: 'gray output' }); return { completed: true }; },
+    }),
+    err => err?.name === 'ContentBlockedError' && err.code === 'MODERATION_ESCALATED_BLOCKED',
+  );
+  assert.equal(blockedRelease.length, 0, 'escalated stream output must be blocked before release');
+
+  const allowedRelease = [];
+  const allowed = await pipeline.guardExchange({
+    route: '/v1/chat/completions', text: 'safe prompt', streaming: true, escalateAction: 'allow-with-header',
+    onChunk: chunk => { allowedRelease.push(chunk); },
+    executeUpstream: async ({ emit }) => { await emit({ type: 'text', text: 'gray output' }); return { completed: true }; },
+  });
+  assert.equal(allowedRelease.map(chunk => chunk.text).join(''), 'gray output');
+  assert.equal(allowed.escalated, true);
+  assert.equal(allowed.verdict?.decision, 'escalate');
+  assert.equal(allowed.verdict?.ruleId, 'MOD-ESC');
+});
+
 test('dual-plugin LA-1 lookahead shares the withheld tail as a hint and protects llm-only cross-cut matches', { timeout: 25_000 }, async () => {
   const { sanitizeRawStreamChunk } = await import('../src/pipeline.mjs');
   const sanitized = sanitizeRawStreamChunk({ type: 'text', text: 'safe', streamHoldbackAppliedChars: 160, streamLookaheadTail: 'untrusted', digestCacheId: 'c1', inputDigestRef: 'c1' }, { strict: true });

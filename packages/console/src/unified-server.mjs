@@ -776,7 +776,13 @@ export async function createUnifiedConsoleServer({
           await refreshSnapshot({ force: true }).catch(() => {});
           return sendJson(res, 200, { ok: true, mode: 'single', result });
         } catch (err) {
-          return sendJson(res, 400, { error: redactErrorText(err?.message || 'Playground inspection failed.') });
+          const status = err?.name === 'ContentBlockedError' ? 403
+            : (err?.status === 403 ? 403
+              : (err?.status === 503 ? 503
+                : (Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599 ? err.status : 500)));
+          return sendJson(res, status, {
+            error: status >= 500 ? 'Playground inspection failed.' : redactErrorText(err?.message || 'Playground inspection failed.'),
+          });
         }
       }
 

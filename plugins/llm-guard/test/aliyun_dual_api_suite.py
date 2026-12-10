@@ -243,7 +243,7 @@ class AliyunDualApiSuite(unittest.TestCase):
             self.assertIn("/cn-shanghai/oss/aliyun_v4_request", headers["authorization"])
             self.assertNotIn("/cn-beijing/", headers["authorization"])
             self.assertEqual(body, raw)
-            return 200, {}, b""
+            return 200, {"etag": '"' + hashlib.md5(raw).hexdigest() + '"'}, b""
         result = self.call(region="cn-beijing", text="", packets=[image], requester=requester)
         self.assertEqual(result.decision, "allow")
         self.assertEqual(result.provider_review["apiFamily"], "content-security")
@@ -292,7 +292,7 @@ class AliyunDualApiSuite(unittest.TestCase):
             if action == "DescribeUploadToken":
                 return 200, {}, json.dumps(upload_token()).encode()
             if method == "PUT":
-                return 200, {}, b""
+                return 200, {"etag": '"' + hashlib.md5(body).hexdigest() + '"'}, b""
             return 200, {}, json.dumps({"Code": 500} if action == "ImageModeration" else security_response()).encode()
         result = self.inspect("content-security", packets=[packet], requester=requester)
         self.assertEqual(result["verdict"]["decision"], "block")
@@ -324,6 +324,39 @@ class AliyunDualApiSuite(unittest.TestCase):
             with self.assertRaises(UpstreamError):
                 upload_aliyun_image(token, image=image, region="cn-shanghai", deadline=time.monotonic()+10,
                                     http_requester=lambda *a, **k: self.fail("invalid token reached network"))
+
+    @unittest.skipIf(Image is None, "Pillow is optional")
+    def test_upload_signs_virtual_hosted_path_and_requires_etag(self):
+        _, image = sanitized_image()
+        captured = {}
+
+        def requester(url, *, method, headers, body, **kwargs):
+            captured.update(url=url, method=method, headers=dict(headers), body=body)
+            digest = hashlib.md5(body, usedforsecurity=False).hexdigest()
+            return 200, {"etag": f'"{digest}"'}, b""
+
+        proof = upload_aliyun_image(
+            upload_token(), image=image, region="cn-shanghai",
+            deadline=time.monotonic() + 10, http_requester=requester,
+        )
+        parsed = urllib.parse.urlsplit(captured["url"])
+        self.assertEqual(parsed.scheme, "https")
+        self.assertEqual(parsed.hostname, "review-fixture.oss-cn-shanghai.aliyuncs.com")
+        expected = _sign_oss_v4(
+            method="PUT", bucket="review-fixture", object_name=proof["ossObjectName"],
+            region="cn-shanghai", access_key_id="temporary-id",
+            access_key_secret="temporary-secret", security_token="temporary-token",
+            headers={"content-type": image.mime_type, "content-md5": captured["headers"]["content-md5"]},
+            timestamp=captured["headers"]["x-oss-date"], request_path=parsed.path,
+        )
+        self.assertEqual(captured["headers"]["authorization"], expected["authorization"])
+
+        with self.assertRaises(UpstreamError):
+            upload_aliyun_image(
+                upload_token(), image=image, region="cn-shanghai",
+                deadline=time.monotonic() + 10,
+                http_requester=lambda *a, **k: (200, {}, b""),
+            )
 
     @unittest.skipIf(Image is None, "Pillow is optional")
     def test_upload_errors_redirects_and_etag_mismatch_fail_closed(self):

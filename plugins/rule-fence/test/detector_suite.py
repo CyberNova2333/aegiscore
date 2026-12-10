@@ -482,5 +482,23 @@ console.log(JSON.stringify({
         self.assertLess(elapsed, 0.5)
 
 
+class ExtractTextSuite(unittest.TestCase):
+    def test_content_plus_tool_calls_reasoning_refusal_and_annotations_are_all_inspected(self):
+        from engine.server import _extract_text
+        text = _extract_text({
+            "messages": [{
+                "role": "assistant",
+                "content": "visible",
+                "tool_calls": [{"function": {"name": "dump", "arguments": '{"secret":"TOOL_SECRET"}'}}],
+                "reasoning_content": "REASON_SECRET",
+                "reasoning_details": [{"text": "DETAIL_SECRET"}],
+                "refusal": "REFUSAL_SECRET",
+                "annotations": [{"text": "ANNOTATION_SECRET"}],
+            }],
+        })
+        for expected in ("visible", "TOOL_SECRET", "REASON_SECRET", "DETAIL_SECRET", "REFUSAL_SECRET", "ANNOTATION_SECRET"):
+            self.assertIn(expected, text)
+
+
 if __name__ == "__main__":
     unittest.main()

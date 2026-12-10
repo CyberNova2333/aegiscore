@@ -18,6 +18,11 @@ import {
   validateStoreRootSync,
 } from './host-safety.mjs';
 
+const RESERVED_CHILD_ENV = new Set([
+  'PATH', 'NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH',
+  'PYTHONPATH', 'PYTHONSTARTUP', 'PYTHONHOME', 'AEGIS_MODERATION_SERVICE_TOKEN',
+]);
+
 const MAX_PLUGIN_SECRET_FILE_BYTES = 256 * 1024;
 const MAX_RECORD_CACHE_ENTRIES = 64;
 const PLUGIN_SECRETS_DIR = 'plugin-secrets';
@@ -300,8 +305,9 @@ export function createPluginSecretsStore({
         const rec = loadUnitRecord(cleanUnit);
         const env = Object.create(null);
         for (const [envName, secretKey] of Object.entries(mapping)) {
-          if (typeof envName !== 'string' || !SECRET_KEY_RE.test(envName)) {
-            throw new TypeError(`Invalid target env variable name: ${String(envName)}`);
+          if (typeof envName !== 'string' || !SECRET_KEY_RE.test(envName)
+              || RESERVED_CHILD_ENV.has(envName.toUpperCase())) {
+            throw new TypeError(`Invalid or reserved target env variable name: ${String(envName)}`);
           }
           const cleanKey = assertValidPluginSecretKey(secretKey);
           if (Object.hasOwn(rec.secrets, cleanKey)) env[envName] = rec.secrets[cleanKey];

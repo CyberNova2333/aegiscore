@@ -448,6 +448,13 @@ test('rule-fence: non-text stream chunks with text, output modalityPackets, and 
     assert.equal(imgCaptionRedact.released[1].text, 'Caption [MASKED] end');
     assert.equal(imgCaptionRedact.released[1].redacted, true);
 
+    // 2b. Astral reasoning is bounded by code points, not UTF-16 units.
+    const astralReasoning = await runStreamSequence(env.streamSlot, {
+      streamId: 's-reasoning-astral',
+      chunks: [{ type: 'reasoning', text: '😀'.repeat(1500) }],
+    });
+    assert.equal(astralReasoning.blocked, false, '1500 astral code points must not exceed the reasoning window');
+
     // 3. Non-text image chunk carrying forbidden caption text blocks stream
     const imgCaptionBlock = await runStreamSequence(env.streamSlot, {
       streamId: 's-img-caption-block',

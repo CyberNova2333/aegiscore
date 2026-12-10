@@ -291,8 +291,8 @@ export function assertSafeIntegrationOrigin(
   if (ipClass === 'blocked') {
     throw new Error(`${label} origin targets a blocked link-local, multicast, or unspecified IP.`);
   }
-  if ((loopback || ipClass === 'loopback') && !allowLoopbackHttp && !allowPrivateNetwork) {
-    throw new Error(`${label} origin targets a loopback address; enable allowLoopbackHttp or allowPrivateNetwork explicitly if intended.`);
+  if ((loopback || ipClass === 'loopback') && !allowLoopbackHttp) {
+    throw new Error(`${label} origin targets a loopback address; enable allowLoopbackHttp explicitly if intended.`);
   }
   if (ipClass === 'private' && !allowPrivateNetwork) {
     throw new Error(`${label} origin targets a private network IP; enable allowPrivateNetwork explicitly if intended.`);
@@ -302,7 +302,7 @@ export function assertSafeIntegrationOrigin(
     return parsed.origin;
   }
   if (parsed.protocol === 'http:') {
-    if ((allowLoopbackHttp || allowPrivateNetwork) && (loopback || ipClass === 'loopback')) {
+    if (allowLoopbackHttp && (loopback || ipClass === 'loopback')) {
       return parsed.origin;
     }
     if (allowPrivateNetwork && (ipClass === 'private' || ipClass === 'domain')) {
@@ -362,14 +362,14 @@ export function assertSafeTargetUrl(urlStr, { allowLoopbackHttp = false, allowPr
   if (cls === 'blocked') {
     throw unsafeTargetUrlError('Target IP address is blocked by network boundary policy.');
   }
-  if ((loopback || cls === 'loopback') && !allowLoopbackHttp && !allowPrivateNetwork) {
+  if ((loopback || cls === 'loopback') && !allowLoopbackHttp) {
     throw unsafeTargetUrlError('Target IP address is blocked by network boundary policy.');
   }
   if (cls === 'private' && !allowPrivateNetwork) {
     throw unsafeTargetUrlError('Target IP address is blocked by network boundary policy.');
   }
   if (proto === 'http:') {
-    const httpLoopbackOk = (allowLoopbackHttp || allowPrivateNetwork) && (loopback || cls === 'loopback');
+    const httpLoopbackOk = allowLoopbackHttp && (loopback || cls === 'loopback');
     const httpPrivateOk = allowPrivateNetwork && (cls === 'private' || cls === 'domain');
     if (!httpLoopbackOk && !httpPrivateOk) {
       throw unsafeTargetUrlError('Upstream plaintext http:// is permitted only for loopback or explicitly authorized private network targets.');

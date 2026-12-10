@@ -187,8 +187,23 @@ def _extract_text(inspect_req: Dict[str, Any]) -> str:
                 has_media = True
             if modality == "text" and isinstance(value.get("inlineData"), str):
                 pending.append(value["inlineData"])
-            for key in ("payload", "messages", "content", "choices", "message", "modalityPackets", "text"):
+            # Traverse the recognized text-bearing fields, including tool
+            # arguments, reasoning and refusal/annotation text. Metadata and
+            # binary fields stay out of the text corpus.
+            textual_keys = (
+                "payload", "messages", "content", "choices", "message",
+                "modalityPackets", "text", "tool_calls", "function_call",
+                "function", "arguments", "name", "reasoning_content",
+                "reasoning", "reasoning_details", "refusal", "annotations",
+                "extractedText",
+            )
+            for key in textual_keys:
                 child = value.get(key)
+                if key in ("data", "rawBytes"):
+                    continue
+                if key == "inlineData" and modality != "text":
+                    has_media = True
+                    continue
                 if isinstance(child, (str, list, dict)):
                     pending.append(child)
     if parts:
@@ -313,6 +328,10 @@ def _make_handler():
 
 
 def main(argv: list[str] | None = None) -> int:
+    if not SERVICE_TOKEN:
+        print("AEGIS_ERROR missing service token", file=sys.stderr, flush=True)
+        return 2
+
     parser = argparse.ArgumentParser(description="Aegis Out-of-Process Rule-Fence Engine")
     parser.add_argument("--host", default="127.0.0.1", help="Loopback bind host")
     parser.add_argument("--port", type=int, default=0, help="Loopback bind port")

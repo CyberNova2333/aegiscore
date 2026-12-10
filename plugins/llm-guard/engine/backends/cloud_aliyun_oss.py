@@ -105,6 +105,7 @@ def _sign_oss_v4(
     headers: Dict[str, str],
     timestamp: Optional[str] = None,
     query: str = "",
+    request_path: Optional[str] = None,
 ) -> Dict[str, str]:
     """OSS V4 signing; covered by the upstream SDK's fixed STS test vector."""
     date_time = timestamp or datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -127,7 +128,10 @@ def _sign_oss_v4(
         for key in sorted(signed)
         if key in ("content-type", "content-md5") or key.startswith("x-oss-")
     )
-    canonical_uri = urllib.parse.quote(f"/{bucket}/{object_name}", safe="/")
+    # Virtual-hosted requests sign only /object; path-style callers may pass
+    # an explicit request_path. Keeping the default preserves the official
+    # path-style SDK test vector.
+    canonical_uri = urllib.parse.quote(request_path or f"/{bucket}/{object_name}", safe="/")
     query_items = []
     for key, value in urllib.parse.parse_qsl(query, keep_blank_values=True):
         encoded_key = urllib.parse.quote(key, safe="")
@@ -182,6 +186,7 @@ def upload_aliyun_image(
         access_key_id=token["AccessKeyId"], access_key_secret=token["AccessKeySecret"],
         security_token=token["SecurityToken"],
         headers={"content-type": image.mime_type, "content-md5": base64.b64encode(md5.digest()).decode("ascii")},
+        request_path=f"/{object_name}",
     )
     remaining = min(deadline - time.monotonic(), token["Expiration"] - time.time())
     if remaining <= 0.5:
@@ -201,7 +206,7 @@ def upload_aliyun_image(
     if status != 200:
         raise UpstreamError("Aliyun image upload did not complete.", status_code=status, retryable=False)
     etag = next((value for key, value in response_headers.items() if key.lower() == "etag"), None)
-    if etag is not None and (not isinstance(etag, str) or etag.strip('"').lower() != md5.hexdigest()):
+    if not isinstance(etag, str) or etag.strip('"').lower() != md5.hexdigest():
         raise UpstreamError("Aliyun image upload integrity check failed.", retryable=False)
     if token["Expiration"] <= time.time() or deadline <= time.monotonic():
         raise UpstreamError("Aliyun image upload authorization or deadline expired.", retryable=False)

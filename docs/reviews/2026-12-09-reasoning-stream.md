@@ -53,9 +53,9 @@
 
 ## 门禁
 
-- Node 工作区：155 项通过，0 失败（含推理契约、事件重叠与生产形状集成测试）。
-- Python：llm-guard 134 项、rule-fence 19 项通过。
-- `check`、`layering`、RPM 校验通过；RPM `sha256:055e78db8db8ed51d2f51b8f1523b87cbb2739841237d007d67ac0e91c6c77fb`。
+- Node 工作区：159 项通过，0 失败（含推理契约、事件重叠、流式 escalate、非 BMP 推理与生产形状集成测试）。
+- Python：llm-guard 142 项、rule-fence 20 项通过。
+- `check`、`layering`、RPM 校验通过；RPM `sha256:bb0443303b8c00ef58be516259fb92fc24da0cb16489aba3e4b7d87b12a4b64c`。
 - 部署测试机真实链路：两实例 `deepseek-flash` 非流式/流式 200，aegiscore `engine=cloud-aliyun`；aegiscore 单次 16664 字推理分段审核后完整返回；放开长正文后 aegiscore 3332 字推理 + 4182 字正文、2470 字正文 + 2505 字推理、3711 字正文 + 613 字推理均 200（此前 2000 码点输出上限导致的 403 已消除）。
 
 ## 代码位置
@@ -66,3 +66,17 @@
 - `plugins/llm-guard/src/stream-session.mjs`（事件重叠尾、redact 保类型、最终结果含推理）
 - `plugins/rule-fence/src/index.mjs`（事件重叠尾、内容数组与推理审核）
 - 测试：`packages/gateway/test/proxy-contract.test.mjs`、`packages/gateway/test/reasoning-e2e.test.mjs`、`plugins/llm-guard/test/reasoning-stream.test.mjs`、`plugins/llm-guard/test/aliyun_tls_suite.py`
+
+## 2026-12-10 全局复审补充
+
+在按 diff 复审之外，对网关与插件运行时做了模块级全局审查，并修复以下调用链问题：
+
+- 非 BMP 推理按码点而非 UTF-16 单元计算 2000 窗口；`/v1/inspect/stream` 的直接推理大块在进入审核前按 1500 码点拆分。
+- 流式输出 `escalate` 在 start/chunk/end 三处按 `escalateAction` 阻断或标记，`escalated` 与最终 decision/telemetry 一致。
+- 长内容分窗审核不再逐窗递增 metrics/告警；外层 `guardExchange` 只记录一次最终决策，并增加 5 分钟总审核预算。
+- 推理 redaction 无法安全改写已释放重叠时与文本路径一致 fail-closed；无文本 caption 的媒体 redact 同样 fail-closed。
+- `reject_loopback` 与 `allowPrivateNetwork` 解耦，VPC/DNS 重绑定不再隐含放行 loopback。
+- 请求体 408/413 不再先销毁 socket；上游 SSE 超时改为 TTFB/idle 预算并在已发送响应时写出终止错误帧。
+- OSS 上传使用 virtual-hosted 对象路径签名，并要求 ETag 与 MD5 一致；DNS 解析纳入统一请求 deadline。
+- 启动期预检 TLS 能力；rule-fence 文本抽取覆盖 tool_calls、reasoning、refusal 与 annotations；空服务令牌拒绝启动。
+- 新增对应回归：流式 escalate、非 BMP/直接流、rule-fence 混合文本、OSS virtual-hosted 签名与 ETag、DNS deadline、热禁用未审核缓冲 fail-closed。

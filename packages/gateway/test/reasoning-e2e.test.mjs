@@ -145,6 +145,15 @@ test('reasoning_content is reviewed, streamed in its own channel, and bounded fo
     const streamSplit = await chat('SPLIT', { stream: true });
     const streamSplitText = await streamSplit.text();
     assert.ok(!streamSplitText.includes(SECRET), 'streaming reasoning secret must not leak');
+
+    const astralInspect = await fetch(base + '/v1/inspect/stream', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ chunks: [{ type: 'reasoning', text: '😀'.repeat(1500) }] }),
+    });
+    assert.equal(astralInspect.status, 200);
+    const astralInspectBody = await astralInspect.json();
+    assert.equal(astralInspectBody.blocked, false, '1500 astral reasoning code points must pass the direct stream API');
   } finally {
     if (daemon) await daemon.stop().catch(() => {});
     await new Promise(resolve => upstream.close(resolve));

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { StreamInspectSession } from '../src/stream-session.mjs';
+import { StreamInspectSession, extractAllFinalResultPackets } from '../src/stream-session.mjs';
 
 test('reasoning events preserve their channel and inspect with overlap', async () => {
   const session = new StreamInspectSession({ streamId: 'reasoning-overlap', requestId: 'reasoning-overlap' });
@@ -41,4 +41,40 @@ test('oversized reasoning events fail closed before release', async () => {
   );
   assert.equal(result.blocked, true);
   assert.equal(result.rule, 'MODERATION-STREAM-REASONING-OVERSIZED');
+});
+
+test('non-BMP reasoning is bounded by code points, not UTF-16 units', async () => {
+  const session = new StreamInspectSession({ streamId: 'reasoning-astral', requestId: 'reasoning-astral' });
+  const text = '😀'.repeat(1500); // 3000 UTF-16 code units, 1500 code points
+  const result = await session.pushChunk({ type: 'reasoning', text }, async () => ({ decision: 'allow' }));
+  assert.equal(result.blocked, false, 'valid 1500-code-point reasoning must not hit the 2000-unit window');
+});
+
+test('media redaction without a textual caption fails closed', async () => {
+  const session = new StreamInspectSession({ streamId: 'media-redact', requestId: 'media-redact' });
+  const result = await session.pushChunk(
+    { type: 'image', mimeType: 'image/png', data: 'AAAA' },
+    async () => ({ decision: 'redact', redactedPayload: '[REDACTED]' }),
+  );
+  assert.equal(result.blocked, true);
+  assert.equal(result.rule, 'MODERATION-STREAM-MEDIA-REDACT-BLOCK');
+});
+
+test('final result audit includes refusal, annotations and reasoning detail text', () => {
+  const packets = extractAllFinalResultPackets({
+    choices: [{
+      message: {
+        role: 'assistant',
+        content: 'visible',
+        refusal: 'REFUSAL_SECRET',
+        annotations: [{ text: 'ANNOTATION_SECRET' }],
+        reasoning: 'REASONING_SECRET',
+        reasoning_details: [{ text: 'DETAIL_SECRET' }],
+      },
+    }],
+  });
+  const text = packets.find(packet => packet.modality === 'text')?.inlineData || '';
+  for (const expected of ('visible REFUSAL_SECRET ANNOTATION_SECRET REASONING_SECRET DETAIL_SECRET').split(' ')) {
+    assert.ok(text.includes(expected), `${expected} must be inspected`);
+  }
 });

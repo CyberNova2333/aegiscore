@@ -10,6 +10,17 @@ function safeUtf16Boundary(text, desiredIndex) {
   return desiredIndex;
 }
 
+function codePointLength(text) {
+  let count = 0;
+  for (const _ of text) count += 1;
+  return count;
+}
+
+function codePointTail(text, maxChars) {
+  const chars = Array.from(text);
+  return chars.slice(-maxChars).join('');
+}
+
 function safeOverlapSlice(text, maxChars) {
   if (!text || maxChars <= 0) return '';
   if (text.length <= maxChars) return text;
@@ -147,6 +158,8 @@ export class StreamInspectSession {
   get upstreamLookaheadLength() { return this.#upstreamLookaheadTail.length; }
 
   hasDeferredRedact() { return this.#deferredRedact; }
+
+  hasUninspected() { return this.#uninspectedChars > 0; }
 
   #recordRedactedSpan(start, end) {
     if (end <= start) return;
@@ -349,7 +362,7 @@ export class StreamInspectSession {
         });
       }
       const reasoningEvent = obj.type === 'reasoning' && typeof obj.text === 'string' && obj.text.length > 0;
-      if (reasoningEvent && this.#reasoningOverlapTail.length + obj.text.length > 2000) {
+      if (reasoningEvent && codePointLength(this.#reasoningOverlapTail) + codePointLength(obj.text) > 2000) {
         return this.#latchBlock(toBlockResult({
           protocolVersion: 2, decision: 'block', failClosed: true,
           ruleId: 'MODERATION-STREAM-REASONING-OVERSIZED',
@@ -376,25 +389,41 @@ export class StreamInspectSession {
       if (chunkVerdict.decision === 'block') return this.#latchBlock(toBlockResult(chunkVerdict));
       if (chunkVerdict.decision === 'redact') {
         if (this.#redactPolicy === 'strict-block') return this.#latchBlock(toBlockResult({ ...chunkVerdict, decision: 'block' }, 'MODERATION-STREAM-STRICT-REDACT'));
+        // Media redaction only has a well-defined meaning for a textual
+        // caption. With no caption there is no text to rewrite, so keeping the
+        // original binary payload while labelling it redacted would be false.
+        const hasCaptionText = obj && typeof obj.text === 'string' && obj.text.length > 0;
+        if (!reasoningEvent && obj.type !== 'text' && obj.type !== 'delta' && !hasCaptionText) {
+          return this.#latchBlock(toBlockResult({
+            protocolVersion: 2, decision: 'block', failClosed: true,
+            ruleId: 'MODERATION-STREAM-MEDIA-REDACT-BLOCK', categories: ['moderation.fail_closed'],
+            reason: 'Media redaction without textual content is not verifiable; failing closed.',
+          }));
+        }
         try {
           let redacted = (typeof chunkVerdict.redactedPayload === 'string' ? chunkVerdict.redactedPayload : '[REDACTED]').toWellFormed();
-          if (reasoningEvent && this.#reasoningOverlapTail) {
-            redacted = redacted.startsWith(this.#reasoningOverlapTail)
-              ? redacted.slice(this.#reasoningOverlapTail.length)
-              : '[REDACTED]';
-          }
           this.#events.replaceLast({
             ...(obj && typeof obj === 'object' ? obj : { type: 'text' }),
             text: redacted,
             redacted: true,
           }, this.#maxPendingBytes, Buffer.byteLength(this.#pendingText, 'utf8'));
-          if (reasoningEvent) this.#reasoningOverlapTail = (this.#reasoningOverlapTail + redacted).slice(-REASONING_EVENT_OVERLAP_CHARS).toWellFormed();
+          if (reasoningEvent) {
+            if (this.#reasoningOverlapTail && !redacted.startsWith(this.#reasoningOverlapTail)) {
+              return this.#latchBlock(toBlockResult({
+                protocolVersion: 2, decision: 'block', failClosed: true,
+                ruleId: 'MODERATION-STREAM-OVERLAP-BLOCK', categories: ['moderation.fail_closed'],
+                reason: 'Reasoning redaction would rewrite already released overlap.',
+              }));
+            }
+            if (reasoningEvent && this.#reasoningOverlapTail) redacted = redacted.slice(this.#reasoningOverlapTail.length);
+            this.#reasoningOverlapTail = codePointTail(this.#reasoningOverlapTail + redacted, REASONING_EVENT_OVERLAP_CHARS);
+          }
         } catch {
           return this.#bufferLimitResult();
         }
       }
       if (reasoningEvent && chunkVerdict.decision !== 'redact') {
-        this.#reasoningOverlapTail = (this.#reasoningOverlapTail + obj.text).slice(-REASONING_EVENT_OVERLAP_CHARS).toWellFormed();
+        this.#reasoningOverlapTail = codePointTail(this.#reasoningOverlapTail + obj.text, REASONING_EVENT_OVERLAP_CHARS);
       }
       // An event does not end the logical text stream. Its owned snapshot stays
       // at the original text offset until the preceding text can be released.
@@ -527,8 +556,38 @@ export function extractAllFinalResultPackets(result) {
           }
         }
       }
-      if (typeof choice?.message?.reasoning_content === 'string' && choice.message.reasoning_content.length > 0) {
-        textParts.push(choice.message.reasoning_content);
+      const message = choice?.message;
+      if (typeof message?.reasoning_content === 'string' && message.reasoning_content.length > 0) {
+        textParts.push(message.reasoning_content);
+      }
+      for (const value of [message?.reasoning, message?.reasoning_details]) {
+        if (typeof value === 'string' && value.length > 0) textParts.push(value);
+        else if (Array.isArray(value)) {
+          for (const item of value) {
+            if (typeof item === 'string' && item.length > 0) textParts.push(item);
+            else if (item && typeof item === 'object' && typeof item.text === 'string' && item.text.length > 0) textParts.push(item.text);
+          }
+        } else if (value && typeof value === 'object' && typeof value.text === 'string' && value.text.length > 0) {
+          textParts.push(value.text);
+        }
+      }
+      if (typeof message?.refusal === 'string' && message.refusal.length > 0) textParts.push(message.refusal);
+      if (Array.isArray(message?.annotations)) {
+        for (const annotation of message.annotations) {
+          if (!annotation || typeof annotation !== 'object') continue;
+          if (typeof annotation.text === 'string' && annotation.text.length > 0) textParts.push(annotation.text);
+          if (typeof annotation.content === 'string' && annotation.content.length > 0) textParts.push(annotation.content);
+        }
+      }
+      const inspectCall = call => {
+        if (!call || typeof call !== 'object') return;
+        if (typeof call.id === 'string' && call.id.length > 0) textParts.push(call.id);
+        if (typeof call.name === 'string' && call.name.length > 0) textParts.push(call.name);
+        if (typeof call.arguments === 'string' && call.arguments.length > 0) textParts.push(call.arguments);
+      };
+      inspectCall(message?.function_call);
+      if (Array.isArray(message?.tool_calls)) {
+        for (const call of message.tool_calls) inspectCall(call?.function);
       }
     }
   }

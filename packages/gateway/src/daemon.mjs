@@ -33,6 +33,7 @@ import {
   writeModerationConfigSync,
 } from './config-stores.mjs';
 import { appendSanitizedAuditLog, readRecentAuditLogsSync } from './host-safety.mjs';
+import { outboundTlsOptions } from './outbound-tls.mjs';
 
 const MAX_RPM_FILE_BYTES = 2 * 1024 * 1024;
 
@@ -140,6 +141,10 @@ export async function startAegisDaemon({
   timeoutMs,
 } = {}) {
   const resolvedRoot = path.resolve(rootDir);
+  // Fail before binding any socket when the runtime cannot satisfy the
+  // mandatory outbound TLS profile; a lazy first-request failure would turn
+  // every model call into a 502 after startup appeared healthy.
+  outboundTlsOptions();
   const frozenRpm = await loadOrBuildFrozenRpm(resolvedRoot, rpm, requireFrozenRpm);
 
   let kernelControl = null;

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import math
 import os
 import re
 import socket
@@ -14,6 +15,7 @@ import threading
 import urllib.parse
 from contextlib import contextmanager
 from contextvars import ContextVar
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -105,6 +107,9 @@ class PinnedTarget:
 
 
 MAX_PINNED_ADDRS = 8
+MAX_PENDING_DNS = 16
+_DNS_LOCK = threading.Lock()
+_PENDING_DNS: Dict[tuple, Future] = {}
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _HEADER_INJECT_RE = re.compile(r"[\r\n\x00]")
 _BLOCKED_ORIGINS: ContextVar[tuple] = ContextVar("aegis_blocked_origins", default=())
@@ -284,6 +289,7 @@ def resolve_pinned_target(
     resolve_dns: bool = True,
     dns_resolver: Optional[Callable[..., Any]] = None,
     blocked_origins: Optional[List[str]] = None,
+    deadline: Optional[float] = None,
 ) -> PinnedTarget:
     _ensure_encodable(raw_url, "utf-8", "URL")
     if not isinstance(raw_url, str) or not raw_url.strip():
@@ -358,7 +364,10 @@ def resolve_pinned_target(
         if resolve_dns:
             resolver = dns_resolver or socket.getaddrinfo
             try:
-                infos = resolver(host, port, type=socket.SOCK_STREAM)
+                infos = _resolve_dns_with_deadline(
+                    resolver, host, port,
+                    deadline if deadline is not None else time.monotonic() + 10.0,
+                )
             except OSError as exc:
                 raise UpstreamError(f"DNS lookup failed for moderation endpoint: {exc}", retryable=True) from exc
             if not infos:
@@ -428,6 +437,41 @@ def _remaining_timeout(deadline: float) -> float:
     if remaining <= 0:
         raise TimeoutError("Outbound moderation request timed out.")
     return remaining
+
+
+def _resolve_dns_with_deadline(resolver: Callable[..., Any], host: str, port: int,
+                               deadline: float) -> Any:
+    """Bound waiting and native resolver work; timed-out work keeps its slot."""
+    _remaining_timeout(deadline)
+    key = (id(resolver), host, port)
+    with _DNS_LOCK:
+        future = _PENDING_DNS.get(key)
+        if future is None:
+            if len(_PENDING_DNS) >= MAX_PENDING_DNS:
+                raise UpstreamError("Moderation DNS resolver is busy.", retryable=True)
+            future = Future()
+            _PENDING_DNS[key] = future
+
+            def resolve() -> None:
+                try:
+                    future.set_result(resolver(host, port, type=socket.SOCK_STREAM))
+                except BaseException as exc:
+                    future.set_exception(exc if isinstance(exc, Exception) else
+                                         UpstreamError("Moderation DNS resolver failed."))
+                finally:
+                    with _DNS_LOCK:
+                        if _PENDING_DNS.get(key) is future:
+                            del _PENDING_DNS[key]
+
+            try:
+                threading.Thread(target=resolve, name="aegis-dns", daemon=True).start()
+            except BaseException:
+                del _PENDING_DNS[key]
+                raise
+    try:
+        return future.result(timeout=_remaining_timeout(deadline))
+    except FutureTimeoutError as exc:
+        raise UpstreamError("Moderation DNS lookup exceeded the request deadline.", retryable=True) from exc
 
 
 def _ensure_encodable(value: str, encoding: str, field: str) -> None:
@@ -650,6 +694,7 @@ def _safe_http_request_impl(
             allow_private_network=allow_private_network,
             reject_loopback=reject_loopback,
             resolve_dns=False,
+            deadline=_deadline_budget.deadline,
         )
         status, resp_headers, raw = http_requester(
             url,
@@ -670,6 +715,7 @@ def _safe_http_request_impl(
         reject_loopback=reject_loopback,
         resolve_dns=resolve_dns,
         dns_resolver=dns_resolver,
+        deadline=_deadline_budget.deadline,
     )
     if not target.pinned_addrs:
         raise SecurityPolicyError(f"No pinned addresses resolved for {target.hostname}.")
@@ -746,7 +792,10 @@ def safe_http_request(
     """Send one request under a single absolute transport deadline."""
     _ensure_encodable(url, "utf-8", "URL")
     try:
-        timeout = max(0.5, float(timeout_sec))
+        timeout = float(timeout_sec)
+        if not math.isfinite(timeout):
+            raise ValueError("Timeout must be finite.")
+        timeout = max(0.5, timeout)
         budget = _RequestDeadline(time.monotonic() + timeout)
     except (TypeError, ValueError, OverflowError) as exc:
         raise UpstreamError("Invalid upstream timeout", retryable=False) from exc

@@ -198,6 +198,11 @@ test('shared: network-policy SSRF classifier and moderation/fence configs', () =
   assert.throws(() => assertSafeEndpointUrl('http://169.254.169.254/latest', { allowPrivateNetwork: true }));
   assert.throws(() => assertSafeEndpointUrl('http://192.168.1.20:11434', { allowPrivateNetwork: false }));
   assert.ok(assertSafeEndpointUrl('http://192.168.1.20:11434', { allowPrivateNetwork: true }));
+  // allowPrivateNetwork must not imply loopback: VPC/DNS rebinding cannot
+  // reach localhost unless the loopback switch is explicitly enabled.
+  assert.throws(() => assertSafeEndpointUrl('http://127.0.0.1:11434', { allowPrivateNetwork: true }), /loopback|blocked/i);
+  assert.throws(() => assertSafeEndpointUrl('http://localhost:11434', { allowPrivateNetwork: true }), /loopback|blocked/i);
+  assert.ok(assertSafeEndpointUrl('http://127.0.0.1:11434', { allowLoopbackHttp: true }));
 
   const modCfg = validateModerationConfig({ mode: 'guard-plus-canary', policyProfile: 'strict' });
   assert.equal(modCfg.canary.enabled, true);

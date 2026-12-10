@@ -656,12 +656,13 @@ test('llm-guard: round3 perRouteOverrides canary, output modalityPackets, undefi
     assert.equal(held1.heldBack, true);
     assert.equal(held1.releaseChunks.length, 0);
 
-    // Hot-disable llm-guard mid-stream
+    // Hot-disable llm-guard mid-stream while uninspected text is held back:
+    // fail closed rather than releasing never-reviewed text.
     currentConfig = { ...currentConfig, enabled: false };
     const drained2 = await afterStream({ type: 'text', text: 'SECOND_' }, { phase: 'stream_chunk', streamId: 's-hot', requestId: 'r-hot', route: '/v1/chat/completions', signal: trackedSignal });
-    assert.equal(drained2.heldBack, false);
-    assert.equal(drained2.releaseChunks.map(c => c.text).join(''), 'FIRST_HELD_SECOND_');
-    assert.equal(removedAbort, 1, 'Hot-disable drain must detach meta.signal abort listener');
+    assert.equal(drained2.blocked, true);
+    assert.equal(drained2.rule, 'MODERATION-STREAM-UNINSPECTED-PENDING');
+    assert.equal(removedAbort, 1, 'Hot-disable fail-closed must detach meta.signal abort listener');
   } finally {
     for (const dispose of disposers) await dispose();
   }

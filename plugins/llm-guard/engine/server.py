@@ -295,6 +295,10 @@ def _make_handler():
 
 
 def main(argv: list[str] | None = None) -> int:
+    if not SERVICE_TOKEN:
+        print("AEGIS_ERROR missing service token", file=sys.stderr, flush=True)
+        return 2
+
     parser = argparse.ArgumentParser(description="Aegis Out-of-Process LLM Content Moderation Engine")
     parser.add_argument("--host", default="127.0.0.1", help="Loopback bind host")
     parser.add_argument("--port", type=int, default=0, help="Loopback bind port (0 for ephemeral)")
