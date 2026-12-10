@@ -29,7 +29,9 @@ function mockUpstream(server) {
       res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
       const deltas = prompt === 'SPLIT'
         ? [{ reasoning_content: 'AKIA' }, { reasoning_content: 'IOSF' }, { reasoning_content: 'ODNN7' }, { reasoning_content: 'EXAMPLE' }, { content: 'OK' }]
-        : [{ reasoning_content: '先' }, { reasoning_content: '思考' }, { content: '最终' }, { content: '答案' }];
+        : prompt === 'LONG_CONTENT_STREAM'
+          ? [{ content: '答'.repeat(3000) }]
+          : [{ reasoning_content: '先' }, { reasoning_content: '思考' }, { content: '最终' }, { content: '答案' }];
       for (const delta of deltas) {
         res.write('data: ' + JSON.stringify({
           id: 'chatcmpl-mock', object: 'chat.completion.chunk', created: 0, model: body.model,
@@ -125,6 +127,20 @@ test('reasoning_content is reviewed, streamed in its own channel, and bounded fo
     }
     assert.equal(reasoning.join(''), '先思考');
     assert.equal(content.join(''), '最终答案');
+
+    const longStream = await chat('LONG_CONTENT_STREAM', { stream: true });
+    const longStreamRaw = await longStream.text();
+    const longStreamContent = [];
+    for (const block of longStreamRaw.split('\n\n')) {
+      const line = block.split('\n').find(item => item.startsWith('data: '));
+      if (!line) continue;
+      const data = line.slice(6).trim();
+      if (data === '[DONE]') continue;
+      let obj; try { obj = JSON.parse(data); } catch { continue; }
+      const delta = obj.choices?.[0]?.delta || {};
+      if (typeof delta.content === 'string') longStreamContent.push(delta.content);
+    }
+    assert.equal(longStreamContent.join('').length, 3000);
 
     const streamSplit = await chat('SPLIT', { stream: true });
     const streamSplitText = await streamSplit.text();

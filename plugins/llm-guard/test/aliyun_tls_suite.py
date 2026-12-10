@@ -88,6 +88,14 @@ class AliyunTlsExceptionSuite(unittest.TestCase):
         with mock.patch.dict(os.environ, {'AEGIS_ALIYUN_TLS_MODE': 'x25519'}):
             self.assertEqual(cloud_aliyun._aliyun_tls_policy(), net_guard.ALIYUN_GREEN_TLS_POLICY)
 
+    def test_vpc_review_requires_https(self):
+        with self.assertRaises(cloud_aliyun.UpstreamError):
+            cloud_aliyun._call_aliyun_action(
+                'http://green-cip-vpc.cn-shanghai.aliyuncs.com/',
+                action='test', payload={}, ak_id='ak', ak_secret='secret',
+                http_requester=None,
+            )
+
     def test_custom_http_requester_cannot_bypass_the_policy_gate(self):
         with self.assertRaises(net_guard.SecurityPolicyError):
             net_guard.safe_http_request(

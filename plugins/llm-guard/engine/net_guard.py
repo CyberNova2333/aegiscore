@@ -23,11 +23,11 @@ class SecurityPolicyError(ValueError):
 
 
 HYBRID_TLS_GROUP = "X25519MLKEM768"
-# Scoped interoperability exception approved 2026-12-09: public Aliyun Green
-# green-cip.<region>.aliyuncs.com endpoints reject X25519MLKEM768 with a TLS
-# handshake_failure while supporting TLS 1.3 + classical X25519. VPC and OSS
-# bucket hostnames stay out of scope. This policy is opt-in, limited to those
-# public Green hosts, and never used by the LLM upstream, OTLP, or alerts.
+# Scoped interoperability exception approved 2026-12-09: Aliyun Green
+# green-cip(-vpc).<region>.aliyuncs.com and exact OSS bucket endpoints reject
+# X25519MLKEM768 with a TLS handshake_failure while supporting TLS 1.3 +
+# classical X25519. Green/VPC host matching and the OSS bucket policy are
+# explicit; the exception is never used by the LLM upstream, OTLP, or alerts.
 ALIYUN_GREEN_TLS_POLICY = "aliyun-green-x25519"
 ALIYUN_OSS_TLS_POLICY = "aliyun-oss-x25519"
 ALIYUN_COMPAT_TLS_GROUP = "X25519"
@@ -36,6 +36,8 @@ ALIYUN_GREEN_HOST_RE = re.compile(rf"^green-cip(?:-vpc)?\.{ALIYUN_REGION_LABEL}\
 ALIYUN_GREEN_VPC_HOST_RE = re.compile(rf"^green-cip-vpc\.{ALIYUN_REGION_LABEL}\.aliyuncs\.com$")
 ALIYUN_OSS_REGION_LABEL = r"oss-(?:cn-shanghai|cn-beijing|cn-hangzhou|cn-shenzhen|cn-chengdu)"
 ALIYUN_OSS_HOST_RE = re.compile(rf"^[a-z0-9][a-z0-9-]{{1,61}}[a-z0-9]\.{ALIYUN_OSS_REGION_LABEL}\.aliyuncs\.com$")
+# OSS policy is only passed by upload_aliyun_image after it validates the exact
+# target host against the STS-issued bucket and endpoint.
 
 
 def _outbound_tls_group(url: str, tls_policy: Optional[str]) -> str:

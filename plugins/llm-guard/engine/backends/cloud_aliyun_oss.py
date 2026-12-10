@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional
 
 from ..media_sanitizer import SanitizedPacket
 from ..net_guard import (
+    ALIYUN_OSS_HOST_RE,
     ALIYUN_OSS_TLS_POLICY,
     HttpRequester, SecurityPolicyError, UpstreamError, safe_http_request,
 )
@@ -162,6 +163,14 @@ def upload_aliyun_image(
     object_name = token["FileNamePrefix"] + data_id + "." + extensions[image.mime_type]
     bucket = token["BucketName"]
     target = f"https://{bucket}.{token['Host']}/{urllib.parse.quote(object_name, safe='/')}"
+    target_host = f"{bucket}.{token['Host']}"
+    parsed_target = urllib.parse.urlsplit(target)
+    if (
+        parsed_target.scheme != "https"
+        or parsed_target.hostname != target_host
+        or ALIYUN_OSS_HOST_RE.fullmatch(target_host) is None
+    ):
+        raise SecurityPolicyError("Aliyun image upload target is not the validated OSS bucket host.")
     md5 = hashlib.md5(image.raw_bytes, usedforsecurity=False)
     headers = _sign_oss_v4(
         method="PUT", bucket=bucket, object_name=object_name, region=token["Region"],

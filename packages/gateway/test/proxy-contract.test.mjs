@@ -69,6 +69,10 @@ test('reasoning content is forwarded on responses but rejected on client request
   assert.deepEqual(normalizeTextStreamDelta({ choices: [{ index: 0, delta: { reasoning_details: [{ text: 'details stream' }] }, finish_reason: null }] }), { text: '', reasoningText: 'details stream', finishReason: null });
   assert.throws(() => normalizeTextStreamDelta({ choices: [{ index: 0, delta: { reasoning: 42 } }] }), { status: 502 });
   assert.throws(() => normalizeTextStreamDelta({ choices: [{ index: 0, delta: { reasoning_details: 42 } }] }), { status: 502 });
+  const encrypted = normalizeTextChatResponse({
+    choices: [{ index: 0, message: { role: 'assistant', content: 'OK', reasoning_details: { type: 'encrypted', data: 'opaque' } }, finish_reason: 'stop' }],
+  }, ctx);
+  assert.equal(encrypted.choices[0].message.reasoning_content, undefined);
   assert.throws(() => normalizeTextChatRequest({ ...req, messages: [{ role: 'user', content: 'hello', reasoning_content: 'uninspected' }] }), { status: 400 });
   assert.throws(() => normalizeTextChatRequest({ ...req, messages: [{ role: 'user', content: 'hello', reasoning: 'uninspected' }] }), { status: 400 });
 });

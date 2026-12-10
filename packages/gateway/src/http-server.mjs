@@ -37,23 +37,29 @@ const MAX_STREAM_FRAME_BYTES = 256 * 1024;
 const MAX_STREAM_FRAMES = 8192;
 const REVIEW_CHUNK_CHARS = 1500;
 const REVIEW_OVERLAP_CHARS = 128;
-const LONG_CONTENT_REVIEW_THRESHOLD = 1900;
+const LONG_CONTENT_REVIEW_THRESHOLD = 1500;
+const MAX_REVIEW_WINDOWS = 8192;
 const REASONING_STREAM_DELTA_CHARS = 1500;
 
 async function reviewTextChunks(dispatch, text, { requestId, route, model, signal, escalateAction, channel }) {
-  const codePoints = Array.from(text);
-  const step = REVIEW_CHUNK_CHARS - REVIEW_OVERLAP_CHARS;
+  const windows = splitTextWindows(text, REVIEW_CHUNK_CHARS, REVIEW_OVERLAP_CHARS);
+  if (windows.length > MAX_REVIEW_WINDOWS) {
+    throw new ContentBlockedError('Output review exceeded the maximum window budget.', {
+      code: 'MODERATION_REVIEW_LIMIT',
+      rule: 'MODERATION-REVIEW-LIMIT',
+      stage: 'output',
+    });
+  }
   let redacted = false;
   let escalated = false;
-  for (let start = 0; start < codePoints.length; start += step) {
+  for (let index = 0; index < windows.length; index += 1) {
     if (signal?.aborted) throw signal.reason || new Error('Output review aborted.');
-    const end = Math.min(codePoints.length, start + REVIEW_CHUNK_CHARS);
-    const chunk = codePoints.slice(start, end).join('');
+    const chunk = windows[index];
     const result = await dispatch.inspect({
       stage: 'output',
       route,
       model,
-      requestId: `${requestId}:${channel}:${start}`,
+      requestId: `${requestId}:${channel}:${index}`,
       text: chunk,
       payload: { text: chunk },
       modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: chunk }],
@@ -81,7 +87,6 @@ async function reviewTextChunks(dispatch, text, { requestId, route, model, signa
       }
       escalated = true;
     }
-    if (end >= codePoints.length) break;
   }
   return { redacted, escalated };
 }
@@ -90,7 +95,7 @@ async function reviewAssistantOutput(dispatch, response, { requestId, route, mod
   const message = response?.choices?.[0]?.message;
   const content = typeof message?.content === 'string' ? message.content : null;
   const reasoning = typeof message?.reasoning_content === 'string' ? message.reasoning_content : null;
-  const reviewContent = content !== null && Array.from(content).length > LONG_CONTENT_REVIEW_THRESHOLD;
+  const reviewContent = content !== null && content.length > LONG_CONTENT_REVIEW_THRESHOLD;
   let contentRedacted = false;
   let reasoningRedacted = false;
   let escalated = false;
@@ -116,6 +121,23 @@ async function reviewAssistantOutput(dispatch, response, { requestId, route, mod
     redacted: contentRedacted || reasoningRedacted,
     escalated,
   };
+}
+
+function isHighSurrogate(code) { return code >= 0xD800 && code <= 0xDBFF; }
+function isLowSurrogate(code) { return code >= 0xDC00 && code <= 0xDFFF; }
+
+function splitTextWindows(text, size, overlap) {
+  const windows = [];
+  let start = 0;
+  while (start < text.length) {
+    let end = Math.min(text.length, start + size);
+    if (end < text.length && isHighSurrogate(text.charCodeAt(end - 1)) && isLowSurrogate(text.charCodeAt(end))) end -= 1;
+    windows.push(text.slice(start, end));
+    if (end >= text.length) break;
+    start = Math.max(0, end - overlap);
+    if (start > 0 && isLowSurrogate(text.charCodeAt(start)) && isHighSurrogate(text.charCodeAt(start - 1))) start -= 1;
+  }
+  return windows;
 }
 
 function splitReasoningDelta(text) {
@@ -1042,7 +1064,11 @@ export async function createAegisHttpServer({
                       await emit({ type: 'reasoning', text: part });
                     }
                   }
-                  if (delta.text) await emit({ type: 'text', text: delta.text });
+                  if (delta.text) {
+                    for (const part of splitReasoningDelta(delta.text)) {
+                      await emit({ type: 'text', text: part });
+                    }
+                  }
                 },
               });
               finishReason = completed.finishReason;

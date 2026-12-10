@@ -7,6 +7,7 @@ import base64
 import datetime
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -19,7 +20,7 @@ from ..media_sanitizer import SanitizedPacket
 from ..net_guard import (
     ALIYUN_GREEN_TLS_POLICY,
     ALIYUN_GREEN_VPC_HOST_RE,
-    HttpRequester, UpstreamError, resolve_pinned_target, safe_http_request,
+    HttpRequester, SecurityPolicyError, UpstreamError, resolve_pinned_target, safe_http_request,
 )
 from .common import BackendResult, is_svg_packet, parse_json_object, require_utf8_strings, sanitize_category, validate_cloud_region
 from .cloud_aliyun_oss import upload_aliyun_image
@@ -257,8 +258,9 @@ def _aliyun_tls_policy() -> Optional[str]:
 
     Public green-cip endpoints reject X25519MLKEM768 as of 2026-12-09.
     Default remains the mandated hybrid group; the classical exception is
-    enforced by net_guard against exact public green-cip hostnames and this env flag.
-    VPC endpoints stay out of scope because private-network access remains denied.
+    enforced by net_guard against exact green-cip/green-cip-vpc hostnames and
+    this env flag. VPC private-network access is limited to the exact VPC host.
+    OSS upload uses a separate exact bucket-host policy.
     """
     mode = os.environ.get("AEGIS_ALIYUN_TLS_MODE", "required")
     if mode == "required":
@@ -284,14 +286,23 @@ def _call_aliyun_action(
     http_requester: Optional[HttpRequester],
     timeout_sec: float = 10.0,
 ) -> Dict[str, Any]:
-    endpoint_hostname = (urllib.parse.urlsplit(endpoint_url).hostname or "").lower()
+    parsed_endpoint = urllib.parse.urlsplit(endpoint_url)
+    endpoint_hostname = (parsed_endpoint.hostname or "").lower()
+    if endpoint_hostname.endswith("."):
+        endpoint_hostname = endpoint_hostname[:-1]
     allow_private_network = bool(ALIYUN_GREEN_VPC_HOST_RE.fullmatch(endpoint_hostname))
+    if allow_private_network and parsed_endpoint.scheme != "https":
+        raise UpstreamError("Aliyun VPC review requires HTTPS.", status_code=400, retryable=False)
     target = resolve_pinned_target(
         endpoint_url,
         allow_loopback_http=False,
         allow_private_network=allow_private_network,
         resolve_dns=False,
     )
+    if allow_private_network:
+        for _family, address in target.pinned_addrs:
+            if ipaddress.ip_address(address).is_loopback:
+                raise SecurityPolicyError("Aliyun VPC review resolved to a loopback address.")
     host = target.host_header
     canonical_uri = target.request_target.split("?", 1)[0]
     canonical_query = _canonical_query_string(target.parsed.query or "")

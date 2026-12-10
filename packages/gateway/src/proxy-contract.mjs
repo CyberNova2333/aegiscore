@@ -269,7 +269,7 @@ function normalizeReasoningText(value) {
   }
   if (value && typeof value === 'object' && !Array.isArray(value)) {
     const text = [value.text, value.summary, value.content].find(candidate => typeof candidate === 'string' && candidate.length);
-    return text || null;
+    return text || '';
   }
   return null;
 }
