@@ -15,3 +15,7 @@ rpm.json
 *.sqlite-journal
 *.sqlite-wal
 *.sqlite-shm
+.idea/
+.venv/
+*.egg-info/
+uv.lock
