@@ -62,7 +62,13 @@ test('reasoning content is forwarded on responses but rejected on client request
   }, ctx);
   assert.equal(aliasResult.choices[0].message.reasoning_content, 'alias thought');
   assert.deepEqual(normalizeTextStreamDelta({ choices: [{ index: 0, delta: { reasoning: 'alias stream' }, finish_reason: null }] }), { text: '', reasoningText: 'alias stream', finishReason: null });
+  const detailsResult = normalizeTextChatResponse({
+    choices: [{ index: 0, message: { role: 'assistant', content: 'OK', reasoning_details: [{ type: 'reasoning.text', text: 'details thought' }] }, finish_reason: 'stop' }],
+  }, ctx);
+  assert.equal(detailsResult.choices[0].message.reasoning_content, 'details thought');
+  assert.deepEqual(normalizeTextStreamDelta({ choices: [{ index: 0, delta: { reasoning_details: [{ text: 'details stream' }] }, finish_reason: null }] }), { text: '', reasoningText: 'details stream', finishReason: null });
   assert.throws(() => normalizeTextStreamDelta({ choices: [{ index: 0, delta: { reasoning: 42 } }] }), { status: 502 });
+  assert.throws(() => normalizeTextStreamDelta({ choices: [{ index: 0, delta: { reasoning_details: 42 } }] }), { status: 502 });
   assert.throws(() => normalizeTextChatRequest({ ...req, messages: [{ role: 'user', content: 'hello', reasoning_content: 'uninspected' }] }), { status: 400 });
   assert.throws(() => normalizeTextChatRequest({ ...req, messages: [{ role: 'user', content: 'hello', reasoning: 'uninspected' }] }), { status: 400 });
 });

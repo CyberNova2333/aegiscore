@@ -29,15 +29,19 @@ HYBRID_TLS_GROUP = "X25519MLKEM768"
 # bucket hostnames stay out of scope. This policy is opt-in, limited to those
 # public Green hosts, and never used by the LLM upstream, OTLP, or alerts.
 ALIYUN_GREEN_TLS_POLICY = "aliyun-green-x25519"
+ALIYUN_OSS_TLS_POLICY = "aliyun-oss-x25519"
 ALIYUN_COMPAT_TLS_GROUP = "X25519"
 ALIYUN_REGION_LABEL = r"(?:cn|ap|eu|us|me|af|sa)-[a-z0-9-]+"
-ALIYUN_GREEN_HOST_RE = re.compile(rf"^green-cip\.{ALIYUN_REGION_LABEL}\.aliyuncs\.com$")
+ALIYUN_GREEN_HOST_RE = re.compile(rf"^green-cip(?:-vpc)?\.{ALIYUN_REGION_LABEL}\.aliyuncs\.com$")
+ALIYUN_GREEN_VPC_HOST_RE = re.compile(rf"^green-cip-vpc\.{ALIYUN_REGION_LABEL}\.aliyuncs\.com$")
+ALIYUN_OSS_REGION_LABEL = r"oss-(?:cn-shanghai|cn-beijing|cn-hangzhou|cn-shenzhen|cn-chengdu)"
+ALIYUN_OSS_HOST_RE = re.compile(rf"^[a-z0-9][a-z0-9-]{{1,61}}[a-z0-9]\.{ALIYUN_OSS_REGION_LABEL}\.aliyuncs\.com$")
 
 
 def _outbound_tls_group(url: str, tls_policy: Optional[str]) -> str:
     if tls_policy is None:
         return HYBRID_TLS_GROUP
-    if tls_policy != ALIYUN_GREEN_TLS_POLICY:
+    if tls_policy not in (ALIYUN_GREEN_TLS_POLICY, ALIYUN_OSS_TLS_POLICY):
         raise SecurityPolicyError("Unsupported outbound TLS interoperability policy.")
     mode = os.environ.get("AEGIS_ALIYUN_TLS_MODE", "required")
     if mode != "x25519":
@@ -47,9 +51,10 @@ def _outbound_tls_group(url: str, tls_policy: Optional[str]) -> str:
     hostname = (urllib.parse.urlsplit(url).hostname or "").lower()
     if hostname.endswith("."):
         hostname = hostname[:-1]
-    if not ALIYUN_GREEN_HOST_RE.fullmatch(hostname):
+    host_re = ALIYUN_GREEN_HOST_RE if tls_policy == ALIYUN_GREEN_TLS_POLICY else ALIYUN_OSS_HOST_RE
+    if not host_re.fullmatch(hostname):
         raise SecurityPolicyError(
-            "Classical X25519 egress is restricted to Aliyun green-cip endpoints."
+            "Classical X25519 egress is restricted to the approved Aliyun service host."
         )
     return ALIYUN_COMPAT_TLS_GROUP
 

@@ -31,6 +31,7 @@
 | --- | --- |
 | 非流式推理正常 | 200，`message.reasoning_content="先思考"`，正文 `"OK"` |
 | 3000 字长推理 | 200，推理完整保留（分段审核不触发 502） |
+| 3000 字长正文 | 200，正文完整保留（独立分段审核后重新附加） |
 | 非流式推理含跨分片 AWS 密钥 | 403 或推理被替换，响应不含明文 |
 | 流式推理 + 正文 | 200，分别出现 `delta.reasoning_content` 与 `delta.content`，拼接正确 |
 | 流式推理拆成 `AKIA` + `IOSFODNN7EXAMPLE` | 重叠审核命中，响应不含明文密钥 |
@@ -41,8 +42,8 @@
 - 移除未使用的文本 reasoning 通道；事件通道补重叠尾；redact 保留事件类型。
 - 补 rule-fence content 数组审核、非流式长推理分段审核、两仓生产形状集成测试。
 - 对齐 reasoning 事件审核 payload 与 modality packet 重叠文本，修复 gllm 产品流式 `MODERATION-CLOUD-REVIEW-MISSING`；真实云 3283/5034 字长推理在强制审核下返回 200。
-- Low 收口：支持 `reasoning` 字符串别名并统一归一化为 `reasoning_content`（`reasoning_details` 仍明确不支持）；`create_outbound_tls_context` 的经典 X25519 仅允许经 `_outbound_tls_group` 门禁的 `allow_aliyun_compat` 路径；`http_requester` 明确标注为 test-only 注入钩子。
-- 第二轮复核后：重叠尾改为滚动累积（`旧尾 + 新文本`），4 段拆分密钥可命中；单事件超过 2000 字符或审核预算超过 64 KiB/64 块时 fail-closed；reasoning escalate 遵循 `escalateAction`；推理 redact 反映到 `X-Aegis-Action`；content+reasoning 同时脱敏时各自落到固定 `[REDACTED]`，不再交叉串写。
+- Low 收口：支持 `reasoning` 与 `reasoning_details`（数组/对象文本）统一归一化为 `reasoning_content`；`create_outbound_tls_context` 的经典 X25519 仅允许经 `_outbound_tls_group` 门禁的 `allow_aliyun_compat` 路径；`http_requester` 明确标注为 test-only 注入钩子。
+- 第二轮复核后：重叠尾改为滚动累积（`旧尾 + 新文本`），4 段拆分密钥可命中；流式大 delta 在网关按 1500 码点拆分；非流式内容/推理按 1500/128 分段审核，无 64 KiB/64 块上限；reasoning escalate 遵循 `escalateAction`；推理 redact 反映到 `X-Aegis-Action`；content+reasoning 同时脱敏时各自落到固定 `[REDACTED]`，不再交叉串写。
 
 ## 长输入边界（部署验证）
 
@@ -53,8 +54,8 @@
 ## 门禁
 
 - Node 工作区：155 项通过，0 失败（含推理契约、事件重叠与生产形状集成测试）。
-- Python：llm-guard 129 项、rule-fence 19 项通过。
-- `check`、`layering`、RPM 校验通过；RPM `sha256:1e789dbe2f6cb3cb388257c6aabd23333bc15ea8edd07c17b1fbb7628bfa5010`。
+- Python：llm-guard 130 项、rule-fence 19 项通过。
+- `check`、`layering`、RPM 校验通过；RPM `sha256:d8e826a450dff37589023cc5f188aa2a78f502edf3b9892f2fcdd38a525ef92f`。
 - 部署测试机真实链路：两实例 `deepseek-flash` 非流式/流式 200，aegiscore `engine=cloud-aliyun`；aegiscore 单次 16664 字推理分段审核后完整返回（正文因模型 token 预算为空，属于上游 `length` 行为）。
 
 ## 代码位置

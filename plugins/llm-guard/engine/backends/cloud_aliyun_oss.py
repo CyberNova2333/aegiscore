@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import os
 import hashlib
 import hmac
 import re
@@ -14,7 +15,10 @@ import urllib.parse
 from typing import Any, Dict, Optional
 
 from ..media_sanitizer import SanitizedPacket
-from ..net_guard import HttpRequester, SecurityPolicyError, UpstreamError, safe_http_request
+from ..net_guard import (
+    ALIYUN_OSS_TLS_POLICY,
+    HttpRequester, SecurityPolicyError, UpstreamError, safe_http_request,
+)
 
 _BUCKET = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", re.ASCII)
 _PREFIX = re.compile(r"[A-Za-z0-9/_.-]{1,512}", re.ASCII)
@@ -30,6 +34,21 @@ _TOKEN_FIELDS = {
     "OssInternetEndPoint": 512,
     "BucketName": 63,
 }
+
+
+def _aliyun_oss_tls_policy() -> Optional[str]:
+    # Scoped to the exact OSS upload host; the policy still enforces the
+    # AEGIS_ALIYUN_TLS_MODE switch and the OSS host allowlist.
+    mode = os.environ.get("AEGIS_ALIYUN_TLS_MODE", "required")
+    if mode == "required":
+        return None
+    if mode == "x25519":
+        return ALIYUN_OSS_TLS_POLICY
+    raise UpstreamError(
+        "AEGIS_ALIYUN_TLS_MODE must be required or x25519.",
+        status_code=500,
+        retryable=False,
+    )
 
 
 def _token_fields(response: Dict[str, Any], *, region: str) -> Dict[str, Any]:
@@ -157,7 +176,8 @@ def upload_aliyun_image(
         status, response_headers, _body = safe_http_request(
             target, method="PUT", headers=headers, body=image.raw_bytes,
             timeout_sec=remaining, max_bytes=65536,
-            allow_loopback_http=False, allow_private_network=False, http_requester=http_requester,
+            allow_loopback_http=False, allow_private_network=False,
+            http_requester=http_requester, tls_policy=_aliyun_oss_tls_policy(),
         )
     except SecurityPolicyError:
         raise SecurityPolicyError("Aliyun image upload violated the outbound network policy.") from None

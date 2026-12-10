@@ -35,50 +35,32 @@ const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 const MAX_UPSTREAM_JSON_BYTES = 8 * 1024 * 1024;
 const MAX_STREAM_FRAME_BYTES = 256 * 1024;
 const MAX_STREAM_FRAMES = 8192;
-const REASONING_REVIEW_CHUNK_CHARS = 1500;
-const REASONING_REVIEW_OVERLAP_CHARS = 128;
-const MAX_REASONING_REVIEW_CHARS = 64 * 1024;
-const MAX_REASONING_REVIEW_CHUNKS = 64;
+const REVIEW_CHUNK_CHARS = 1500;
+const REVIEW_OVERLAP_CHARS = 128;
+const LONG_CONTENT_REVIEW_THRESHOLD = 1900;
+const REASONING_STREAM_DELTA_CHARS = 1500;
 
-async function reviewReasoningContent(dispatch, response, { requestId, route, model, signal, escalateAction = 'block' }) {
-  const message = response?.choices?.[0]?.message;
-  const reasoning = message?.reasoning_content;
-  if (typeof reasoning !== 'string' || reasoning.length === 0) {
-    return { reasoning: null, redacted: false };
-  }
-  if (reasoning.length > MAX_REASONING_REVIEW_CHARS) {
-    throw new ContentBlockedError('Reasoning content exceeds the bounded review budget.', {
-      code: 'MODERATION_REASONING_REVIEW_LIMIT',
-      rule: 'MODERATION-REASONING-REVIEW-LIMIT',
-      stage: 'output',
-    });
-  }
-  const codePoints = Array.from(reasoning);
-  const step = REASONING_REVIEW_CHUNK_CHARS - REASONING_REVIEW_OVERLAP_CHARS;
-  if (Math.ceil(codePoints.length / step) > MAX_REASONING_REVIEW_CHUNKS) {
-    throw new ContentBlockedError('Reasoning content exceeds the bounded review chunk budget.', {
-      code: 'MODERATION_REASONING_REVIEW_LIMIT',
-      rule: 'MODERATION-REASONING-REVIEW-LIMIT',
-      stage: 'output',
-    });
-  }
+async function reviewTextChunks(dispatch, text, { requestId, route, model, signal, escalateAction, channel }) {
+  const codePoints = Array.from(text);
+  const step = REVIEW_CHUNK_CHARS - REVIEW_OVERLAP_CHARS;
   let redacted = false;
   let escalated = false;
   for (let start = 0; start < codePoints.length; start += step) {
-    const end = Math.min(codePoints.length, start + REASONING_REVIEW_CHUNK_CHARS);
+    if (signal?.aborted) throw signal.reason || new Error('Output review aborted.');
+    const end = Math.min(codePoints.length, start + REVIEW_CHUNK_CHARS);
     const chunk = codePoints.slice(start, end).join('');
     const result = await dispatch.inspect({
       stage: 'output',
       route,
       model,
-      requestId: `${requestId}:reasoning:${start}`,
+      requestId: `${requestId}:${channel}:${start}`,
       text: chunk,
       payload: { text: chunk },
       modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: chunk }],
       signal,
     });
     if (result?.blocked === true || result?.decision === 'block') {
-      throw new ContentBlockedError(result?.verdict?.reason || 'Reasoning content blocked by moderation policy.', {
+      throw new ContentBlockedError(result?.verdict?.reason || 'Output content blocked by moderation policy.', {
         code: result?.code || 'MODERATION_OUTPUT_BLOCKED',
         rule: result?.verdict?.ruleId || result?.rule || null,
         categories: result?.verdict?.categories || [],
@@ -89,7 +71,7 @@ async function reviewReasoningContent(dispatch, response, { requestId, route, mo
     if (result?.redacted === true || result?.decision === 'redact') redacted = true;
     if (result?.decision === 'escalate') {
       if (escalateAction !== 'allow-with-header') {
-        throw new ContentBlockedError(result?.verdict?.reason || 'Reasoning content escalated and blocked by gateway policy.', {
+        throw new ContentBlockedError(result?.verdict?.reason || 'Output content escalated and blocked by gateway policy.', {
           code: 'MODERATION_ESCALATED_BLOCKED',
           rule: result?.verdict?.ruleId || 'MODERATION-ESCALATE',
           categories: result?.verdict?.categories || [],
@@ -101,7 +83,48 @@ async function reviewReasoningContent(dispatch, response, { requestId, route, mo
     }
     if (end >= codePoints.length) break;
   }
-  return { reasoning, redacted, escalated };
+  return { redacted, escalated };
+}
+
+async function reviewAssistantOutput(dispatch, response, { requestId, route, model, signal, escalateAction = 'block' }) {
+  const message = response?.choices?.[0]?.message;
+  const content = typeof message?.content === 'string' ? message.content : null;
+  const reasoning = typeof message?.reasoning_content === 'string' ? message.reasoning_content : null;
+  const reviewContent = content !== null && Array.from(content).length > LONG_CONTENT_REVIEW_THRESHOLD;
+  let contentRedacted = false;
+  let reasoningRedacted = false;
+  let escalated = false;
+  if (reasoning !== null && reasoning.length > 0) {
+    const reviewedReasoning = await reviewTextChunks(dispatch, reasoning, {
+      requestId, route, model, signal, escalateAction, channel: 'reasoning',
+    });
+    reasoningRedacted = reviewedReasoning.redacted;
+    escalated = escalated || reviewedReasoning.escalated;
+  }
+  if (reviewContent) {
+    const reviewedContent = await reviewTextChunks(dispatch, content, {
+      requestId, route, model, signal, escalateAction, channel: 'content',
+    });
+    contentRedacted = reviewedContent.redacted;
+    escalated = escalated || reviewedContent.escalated;
+  }
+  return {
+    content: reviewContent ? (contentRedacted ? '[REDACTED]' : content) : null,
+    reasoning: reasoning !== null ? (reasoningRedacted ? '[REDACTED:REASONING]' : reasoning) : null,
+    contentReviewed: reviewContent,
+    reasoningReviewed: reasoning !== null,
+    redacted: contentRedacted || reasoningRedacted,
+    escalated,
+  };
+}
+
+function splitReasoningDelta(text) {
+  const codePoints = Array.from(text);
+  const parts = [];
+  for (let start = 0; start < codePoints.length; start += REASONING_STREAM_DELTA_CHARS) {
+    parts.push(codePoints.slice(start, start + REASONING_STREAM_DELTA_CHARS).join(''));
+  }
+  return parts;
 }
 
 function timingSafeEqualText(a, b) {
@@ -859,9 +882,10 @@ export async function createAegisHttpServer({
         const isStreaming = body.stream === true;
 
         if (!isStreaming) {
+          let pendingContent = null;
           let pendingReasoning = null;
-          let pendingReasoningRedacted = false;
-          let pendingReasoningEscalated = false;
+          let pendingRedacted = false;
+          let pendingEscalated = false;
           try {
             const guarded = await dispatch.guardExchange({
               route: '/v1/chat/completions',
@@ -893,19 +917,21 @@ export async function createAegisHttpServer({
                     model: body.model,
                     allowToolCalls: proxyOptsIn.allowToolCalls,
                   });
-                  const reviewed = await reviewReasoningContent(dispatch, normalized, {
+                  const reviewed = await reviewAssistantOutput(dispatch, normalized, {
                     requestId,
                     route: '/v1/chat/completions',
                     model: body.model,
                     signal,
                     escalateAction: proxyCfg.escalateAction || 'block',
                   });
-                  if (reviewed.reasoning !== null) {
-                    pendingReasoning = reviewed.redacted ? '[REDACTED:REASONING]' : reviewed.reasoning;
-                    pendingReasoningRedacted = reviewed.redacted;
-                    pendingReasoningEscalated = reviewed.escalated;
+                  if (reviewed.reasoningReviewed || reviewed.contentReviewed) {
+                    pendingContent = reviewed.content;
+                    pendingReasoning = reviewed.reasoning;
+                    pendingRedacted = reviewed.redacted;
+                    pendingEscalated = reviewed.escalated;
                     const reviewResponse = structuredClone(normalized);
-                    delete reviewResponse.choices[0].message.reasoning_content;
+                    if (reviewed.reasoningReviewed) delete reviewResponse.choices[0].message.reasoning_content;
+                    if (reviewed.contentReviewed) reviewResponse.choices[0].message.content = '[LONG_CONTENT_REVIEWED_SEPARATELY]';
                     return reviewResponse;
                   }
                   return normalized;
@@ -921,10 +947,11 @@ export async function createAegisHttpServer({
                 }
               },
             });
-            const finalResponse = pendingReasoning !== null ? structuredClone(guarded.response) : guarded.response;
+            const finalResponse = (pendingContent !== null || pendingReasoning !== null) ? structuredClone(guarded.response) : guarded.response;
+            if (pendingContent !== null) finalResponse.choices[0].message.content = pendingContent;
             if (pendingReasoning !== null) finalResponse.choices[0].message.reasoning_content = pendingReasoning;
-            const action = (pendingReasoningRedacted || guarded.redacted) ? 'redact'
-              : ((pendingReasoningEscalated || guarded.escalated) ? 'escalate-allow' : 'allow');
+            const action = (pendingRedacted || guarded.redacted) ? 'redact'
+              : ((pendingEscalated || guarded.escalated) ? 'escalate-allow' : 'allow');
             return sendJson(res, 200, finalResponse, {
               'X-Aegis-Request-Id': requestId,
               'X-Aegis-Action': action,
@@ -1010,7 +1037,11 @@ export async function createAegisHttpServer({
                 signal,
                 proxyOpts,
                 onDelta: async (delta) => {
-                  if (delta.reasoningText) await emit({ type: 'reasoning', text: delta.reasoningText });
+                  if (delta.reasoningText) {
+                    for (const part of splitReasoningDelta(delta.reasoningText)) {
+                      await emit({ type: 'reasoning', text: part });
+                    }
+                  }
                   if (delta.text) await emit({ type: 'text', text: delta.text });
                 },
               });

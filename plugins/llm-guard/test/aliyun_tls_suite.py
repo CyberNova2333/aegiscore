@@ -11,6 +11,7 @@ if str(PLUGIN_ROOT) not in sys.path:
 
 from engine import net_guard
 from engine.backends import cloud_aliyun
+from engine.backends import cloud_aliyun_oss
 
 
 class AliyunTlsExceptionSuite(unittest.TestCase):
@@ -28,6 +29,7 @@ class AliyunTlsExceptionSuite(unittest.TestCase):
                 'https://green-cip.cn-shanghai.aliyuncs.com/',
                 'https://green-cip.ap-southeast-1.aliyuncs.com/',
                 'https://green-cip.cn-shanghai.aliyuncs.com./',
+                'https://green-cip-vpc.cn-shanghai.aliyuncs.com/',
             ):
                 self.assertEqual(
                     net_guard._outbound_tls_group(url, net_guard.ALIYUN_GREEN_TLS_POLICY),
@@ -35,13 +37,36 @@ class AliyunTlsExceptionSuite(unittest.TestCase):
                 )
             for url in (
                 'https://api.deepseek.com/v1',
-                'https://green-cip-vpc.cn-shanghai.aliyuncs.com/',
                 'https://green-cip.oss-cn-shanghai.aliyuncs.com/',
                 'https://green-cip.cn-shanghai.aliyuncs.com.evil.invalid/',
                 'https://green-cip.cn-shanghai.aliyuncs.com@evil.invalid/',
             ):
                 with self.assertRaises(net_guard.SecurityPolicyError):
                     net_guard._outbound_tls_group(url, net_guard.ALIYUN_GREEN_TLS_POLICY)
+
+
+    def test_oss_policy_is_scoped_to_exact_bucket_hosts(self):
+        with mock.patch.dict(os.environ, {'AEGIS_ALIYUN_TLS_MODE': 'x25519'}):
+            for url in (
+                'https://aegis-image.oss-cn-shanghai.aliyuncs.com/',
+                'https://aegis-image.oss-cn-beijing.aliyuncs.com/',
+            ):
+                self.assertEqual(
+                    net_guard._outbound_tls_group(url, net_guard.ALIYUN_OSS_TLS_POLICY),
+                    net_guard.ALIYUN_COMPAT_TLS_GROUP,
+                )
+            for url in (
+                'https://aegis-image.oss-cn-shanghai.aliyuncs.com.evil.invalid/',
+                'https://aegis-image.oss-cn-shanghai.aliyuncs.com@evil.invalid/',
+                'https://green-cip.cn-shanghai.aliyuncs.com/',
+                'https://oss-cn-shanghai.aliyuncs.com/',
+            ):
+                with self.assertRaises(net_guard.SecurityPolicyError):
+                    net_guard._outbound_tls_group(url, net_guard.ALIYUN_OSS_TLS_POLICY)
+        with mock.patch.dict(os.environ, {'AEGIS_ALIYUN_TLS_MODE': 'required'}):
+            self.assertIsNone(cloud_aliyun_oss._aliyun_oss_tls_policy())
+        with mock.patch.dict(os.environ, {'AEGIS_ALIYUN_TLS_MODE': 'x25519'}):
+            self.assertEqual(cloud_aliyun_oss._aliyun_oss_tls_policy(), net_guard.ALIYUN_OSS_TLS_POLICY)
 
     def test_policy_requires_the_explicit_environment_switch(self):
         with mock.patch.dict(os.environ, {'AEGIS_ALIYUN_TLS_MODE': 'required'}):

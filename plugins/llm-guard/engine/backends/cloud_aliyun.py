@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 from ..media_sanitizer import SanitizedPacket
 from ..net_guard import (
     ALIYUN_GREEN_TLS_POLICY,
+    ALIYUN_GREEN_VPC_HOST_RE,
     HttpRequester, UpstreamError, resolve_pinned_target, safe_http_request,
 )
 from .common import BackendResult, is_svg_packet, parse_json_object, require_utf8_strings, sanitize_category, validate_cloud_region
@@ -283,10 +284,12 @@ def _call_aliyun_action(
     http_requester: Optional[HttpRequester],
     timeout_sec: float = 10.0,
 ) -> Dict[str, Any]:
+    endpoint_hostname = (urllib.parse.urlsplit(endpoint_url).hostname or "").lower()
+    allow_private_network = bool(ALIYUN_GREEN_VPC_HOST_RE.fullmatch(endpoint_hostname))
     target = resolve_pinned_target(
         endpoint_url,
         allow_loopback_http=False,
-        allow_private_network=False,
+        allow_private_network=allow_private_network,
         resolve_dns=False,
     )
     host = target.host_header
@@ -307,7 +310,8 @@ def _call_aliyun_action(
     )
     status, _h, raw = safe_http_request(
         endpoint_url, method="POST", headers=headers, body=body_bytes, timeout_sec=timeout_sec,
-        allow_loopback_http=False, http_requester=http_requester, tls_policy=_aliyun_tls_policy()
+        allow_loopback_http=False, allow_private_network=allow_private_network,
+        http_requester=http_requester, tls_policy=_aliyun_tls_policy()
     )
     if status < 200 or status >= 300:
         raise UpstreamError(f"Aliyun Green HTTP {status}", status_code=status, retryable=(status == 429 or status >= 500))

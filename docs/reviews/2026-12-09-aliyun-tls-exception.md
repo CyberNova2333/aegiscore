@@ -13,7 +13,7 @@
 - `plugins/llm-guard/engine/net_guard.py::_outbound_tls_group` 强制校验：
   - 策略值必须为 `aliyun-green-x25519`；
   - 环境开关必须为 `x25519`；
-  - URL 主机必须完整匹配 `^green-cip\.(?:cn|ap|eu|us|me|af|sa)-[a-z0-9-]+\.aliyuncs\.com$`（只允许公网 Green 主机；`green-cip-vpc.*` 因私网访问仍被 SSRF 防护拒绝而不在例外范围，OSS bucket 形态同样拒绝）；
+  - Green 策略匹配 `^green-cip(?:-vpc)?\.(?:cn|ap|eu|us|me|af|sa)-[a-z0-9-]+\.aliyuncs\.com$`；VPC 精确主机允许私网访问，OSS 使用独立的 `^bucket\.oss-<region>\.aliyuncs\.com$` 精确 bucket 策略；
   - 仍使用 TLS 1.3、证书/主机名校验、DNS 固定与禁止重定向。
 - 其他上游、OTLP、告警、本地 Guard 等出站不传该策略，保持混合组。
 - Worker 的 `sanitizedEngineEnv` 在启动期校验并只转发 `required`/`x25519`；Python 侧再次校验，非法值 fail-closed。
@@ -44,15 +44,15 @@ openssl s_client -connect <host>:443 -servername <host> -tls1_3 -brief
 ## 残余风险与边界
 
 - 阿里云审核这一条出站链路使用经典 `X25519`，不具备抗量子机密性；这是对端能力限制下的显式例外，不是全局降级。
-- 未覆盖临时 OSS 图片上传（`cloud_aliyun_oss`）；其出站仍保持严格混合组。若后续图片联调确认 OSS 同样不支持混合组，需另行评审并记录，不得复用本例外自动放行。
+- 临时 OSS 图片上传使用独立的 `aliyun-oss-x25519` 精确 bucket 主机策略；VPC 仅对 `green-cip-vpc.<region>` 允许私网，其他私网目标仍拒绝。
 - 端点升级支持 `X25519MLKEM768` 后，应删除 `AEGIS_ALIYUN_TLS_MODE=x25519` 并复跑 `tls-probe` 与云端 smoke。
 - 本例外不改变网关入站 TLS、管理 CLI TLS、Passkey 或产物签名策略。
 
 ## 验证记录
 
-- Python 单元：`plugins/llm-guard/test/aliyun_tls_suite.py` 8 项通过（默认混合组、显式开关、公网 green-cip 主机限制、VPC/OSS bucket 拒绝、非法模式 fail-closed、provider 策略映射、`http_requester` 互斥、工厂 opt-in 与组选择）。
+- Python 单元：`plugins/llm-guard/test/aliyun_tls_suite.py` 9 项通过（默认混合组、显式开关、Green 公网/VPC 主机限制、OSS bucket 策略、非法模式 fail-closed、provider 策略映射、`http_requester` 互斥、工厂 opt-in 与组选择）。
 - 真实阿里云 AI 安全护栏调用（2026-12-09，`AEGIS_ALIYUN_TLS_MODE=x25519`、`ai-guardrails`、`cn-shanghai`）：正常文本返回 `allow` / `0.04` / `cloud-aliyun`。
-- 全量门禁：Node 工作区 155 项、Python llm-guard 129 项 + rule-fence 19 项通过；`check`、`layering`、RPM 校验通过（RPM `sha256:1e789dbe2f6cb3cb388257c6aabd23333bc15ea8edd07c17b1fbb7628bfa5010`）。
+- 全量门禁：Node 工作区 155 项、Python llm-guard 130 项 + rule-fence 19 项通过；`check`、`layering`、RPM 校验通过（RPM `sha256:d8e826a450dff37589023cc5f188aa2a78f502edf3b9892f2fcdd38a525ef92f`）。
 
 ## 代码位置
 

@@ -24,7 +24,7 @@ function mockUpstream(server) {
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
     const prompt = body.messages?.[0]?.content || '';
     const reasoning = prompt === 'LONG' ? '思'.repeat(3000) : (prompt === 'SPLIT' ? SECRET : '先思考');
-    const content = prompt === 'LONG' ? 'LONG_OK' : 'OK';
+    const content = prompt === 'LONG' ? 'LONG_OK' : (prompt === 'LONG_CONTENT' ? '答'.repeat(3000) : 'OK');
     if (body.stream === true) {
       res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
       const deltas = prompt === 'SPLIT'
@@ -98,6 +98,12 @@ test('reasoning_content is reviewed, streamed in its own channel, and bounded fo
     const longJson = await long.json();
     assert.equal(longJson.choices[0].message.reasoning_content.length, 3000);
     assert.equal(longJson.choices[0].message.content, 'LONG_OK');
+
+    const longContent = await chat('LONG_CONTENT');
+    assert.equal(longContent.status, 200);
+    const longContentJson = await longContent.json();
+    assert.equal(longContentJson.choices[0].message.content.length, 3000);
+    assert.equal(longContentJson.choices[0].message.reasoning_content, '先思考');
 
     const split = await chat('SPLIT');
     const splitText = await split.text();
