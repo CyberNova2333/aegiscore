@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import os
+import socket
 import sys
 import unittest
 from pathlib import Path
@@ -87,6 +88,30 @@ class AliyunTlsExceptionSuite(unittest.TestCase):
             self.assertIsNone(cloud_aliyun._aliyun_tls_policy())
         with mock.patch.dict(os.environ, {'AEGIS_ALIYUN_TLS_MODE': 'x25519'}):
             self.assertEqual(cloud_aliyun._aliyun_tls_policy(), net_guard.ALIYUN_GREEN_TLS_POLICY)
+
+    def test_oss_upload_target_binds_bucket_and_host(self):
+        target = cloud_aliyun_oss._validated_oss_target('aegis-image', 'oss-cn-shanghai.aliyuncs.com', 'x.png')
+        self.assertTrue(target.startswith('https://aegis-image.oss-cn-shanghai.aliyuncs.com/'))
+        for bucket, host in (
+            ('aegis-image', 'oss-cn-shanghai.aliyuncs.com.evil.invalid'),
+            ('bad.bucket', 'oss-cn-shanghai.aliyuncs.com'),
+            ('aegis-image', 'oss-cn-shanghai.aliyuncs.com:443'),
+            ('aegis-image', 'user@oss-cn-shanghai.aliyuncs.com'),
+        ):
+            with self.assertRaises(net_guard.SecurityPolicyError):
+                cloud_aliyun_oss._validated_oss_target(bucket, host, 'x.png')
+
+    def test_vpc_private_network_still_rejects_loopback_resolution(self):
+        resolver = lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 443)),
+        ]
+        with self.assertRaises(net_guard.SecurityPolicyError):
+            net_guard.resolve_pinned_target(
+                'https://green-cip-vpc.cn-shanghai.aliyuncs.com/',
+                allow_private_network=True,
+                reject_loopback=True,
+                dns_resolver=resolver,
+            )
 
     def test_vpc_review_requires_https(self):
         with self.assertRaises(cloud_aliyun.UpstreamError):

@@ -146,6 +146,19 @@ def _sign_oss_v4(
     return signed
 
 
+def _validated_oss_target(bucket: str, host: str, object_name: str) -> str:
+    target = f"https://{bucket}.{host}/{urllib.parse.quote(object_name, safe='/')}"
+    target_host = f"{bucket}.{host}"
+    parsed_target = urllib.parse.urlsplit(target)
+    if (
+        parsed_target.scheme != "https"
+        or parsed_target.hostname != target_host
+        or ALIYUN_OSS_HOST_RE.fullmatch(target_host) is None
+    ):
+        raise SecurityPolicyError("Aliyun image upload target is not the validated OSS bucket host.")
+    return target
+
+
 def upload_aliyun_image(
     response: Dict[str, Any],
     *,
@@ -162,15 +175,7 @@ def upload_aliyun_image(
     data_id = secrets.token_hex(16)
     object_name = token["FileNamePrefix"] + data_id + "." + extensions[image.mime_type]
     bucket = token["BucketName"]
-    target = f"https://{bucket}.{token['Host']}/{urllib.parse.quote(object_name, safe='/')}"
-    target_host = f"{bucket}.{token['Host']}"
-    parsed_target = urllib.parse.urlsplit(target)
-    if (
-        parsed_target.scheme != "https"
-        or parsed_target.hostname != target_host
-        or ALIYUN_OSS_HOST_RE.fullmatch(target_host) is None
-    ):
-        raise SecurityPolicyError("Aliyun image upload target is not the validated OSS bucket host.")
+    target = _validated_oss_target(bucket, token['Host'], object_name)
     md5 = hashlib.md5(image.raw_bytes, usedforsecurity=False)
     headers = _sign_oss_v4(
         method="PUT", bucket=bucket, object_name=object_name, region=token["Region"],

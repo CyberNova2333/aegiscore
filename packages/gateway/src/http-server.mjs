@@ -36,7 +36,7 @@ const MAX_UPSTREAM_JSON_BYTES = 8 * 1024 * 1024;
 const MAX_STREAM_FRAME_BYTES = 256 * 1024;
 const MAX_STREAM_FRAMES = 8192;
 const REVIEW_CHUNK_CHARS = 1500;
-const REVIEW_OVERLAP_CHARS = 128;
+const REVIEW_OVERLAP_CHARS = 256;
 const LONG_CONTENT_REVIEW_THRESHOLD = 1500;
 const MAX_REVIEW_WINDOWS = 8192;
 const REASONING_STREAM_DELTA_CHARS = 1500;
@@ -1064,11 +1064,7 @@ export async function createAegisHttpServer({
                       await emit({ type: 'reasoning', text: part });
                     }
                   }
-                  if (delta.text) {
-                    for (const part of splitReasoningDelta(delta.text)) {
-                      await emit({ type: 'text', text: part });
-                    }
-                  }
+                  if (delta.text) await emit({ type: 'text', text: delta.text });
                 },
               });
               finishReason = completed.finishReason;

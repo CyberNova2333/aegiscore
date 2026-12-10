@@ -7,7 +7,6 @@ import base64
 import datetime
 import hashlib
 import hmac
-import ipaddress
 import json
 import math
 import os
@@ -299,10 +298,6 @@ def _call_aliyun_action(
         allow_private_network=allow_private_network,
         resolve_dns=False,
     )
-    if allow_private_network:
-        for _family, address in target.pinned_addrs:
-            if ipaddress.ip_address(address).is_loopback:
-                raise SecurityPolicyError("Aliyun VPC review resolved to a loopback address.")
     host = target.host_header
     canonical_uri = target.request_target.split("?", 1)[0]
     canonical_query = _canonical_query_string(target.parsed.query or "")
@@ -322,6 +317,7 @@ def _call_aliyun_action(
     status, _h, raw = safe_http_request(
         endpoint_url, method="POST", headers=headers, body=body_bytes, timeout_sec=timeout_sec,
         allow_loopback_http=False, allow_private_network=allow_private_network,
+        reject_loopback=allow_private_network,
         http_requester=http_requester, tls_policy=_aliyun_tls_policy()
     )
     if status < 200 or status >= 300:

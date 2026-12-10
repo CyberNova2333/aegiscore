@@ -280,6 +280,7 @@ def resolve_pinned_target(
     *,
     allow_loopback_http: bool = False,
     allow_private_network: bool = False,
+    reject_loopback: bool = False,
     resolve_dns: bool = True,
     dns_resolver: Optional[Callable[..., Any]] = None,
     blocked_origins: Optional[List[str]] = None,
@@ -339,7 +340,7 @@ def resolve_pinned_target(
     if ip_literal is not None:
         if _is_always_blocked_ip(ip_literal):
             raise SecurityPolicyError(f"Blocked non-public metadata/link-local IP literal: {host}")
-        if _is_loopback_ip(ip_literal) and not (allow_loopback_http or allow_private_network):
+        if _is_loopback_ip(ip_literal) and (reject_loopback or not (allow_loopback_http or allow_private_network)):
             raise SecurityPolicyError(f"Blocked loopback IP literal: {host}")
         if _is_private_lan_ip(ip_literal) and not allow_private_network:
             raise SecurityPolicyError(f"Blocked private network IP literal: {host}")
@@ -348,7 +349,7 @@ def resolve_pinned_target(
         family = socket.AF_INET6 if ip_literal.version == 6 else socket.AF_INET
         pinned_addrs = ((family, str(ip_literal)),)
     elif is_loopback_literal:
-        if not (allow_loopback_http or allow_private_network):
+        if reject_loopback or not (allow_loopback_http or allow_private_network):
             raise SecurityPolicyError("Blocked loopback host: localhost")
         pinned_addrs = ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1"))
     else:
@@ -375,7 +376,7 @@ def resolve_pinned_target(
                 _reject_blocked_target(scheme, str(resolved_ip), port, exclusions)
                 if _is_always_blocked_ip(resolved_ip):
                     raise SecurityPolicyError(f"Blocked resolved metadata/link-local IP for {host}: {resolved_ip}")
-                if _is_loopback_ip(resolved_ip) and not (allow_loopback_http or allow_private_network):
+                if _is_loopback_ip(resolved_ip) and (reject_loopback or not (allow_loopback_http or allow_private_network)):
                     raise SecurityPolicyError(f"Blocked resolved loopback IP for {host}: {resolved_ip}")
                 if _is_private_lan_ip(resolved_ip) and not allow_private_network:
                     raise SecurityPolicyError(f"Blocked resolved private IP for {host}: {resolved_ip}")
@@ -408,6 +409,7 @@ def validate_safe_url(
     *,
     allow_loopback_http: bool = False,
     allow_private_network: bool = False,
+    reject_loopback: bool = False,
     resolve_dns: bool = True,
     dns_resolver: Optional[Callable[..., Any]] = None,
 ) -> urllib.parse.ParseResult:
@@ -415,6 +417,7 @@ def validate_safe_url(
         raw_url,
         allow_loopback_http=allow_loopback_http,
         allow_private_network=allow_private_network,
+        reject_loopback=reject_loopback,
         resolve_dns=resolve_dns,
         dns_resolver=dns_resolver,
     ).parsed
@@ -626,6 +629,7 @@ def _safe_http_request_impl(
     max_bytes: int = 2 * 1024 * 1024,
     allow_loopback_http: bool = False,
     allow_private_network: bool = False,
+    reject_loopback: bool = False,
     resolve_dns: bool = True,
     dns_resolver: Optional[Callable[..., Any]] = None,
     http_requester: Optional[HttpRequester] = None,
@@ -662,6 +666,7 @@ def _safe_http_request_impl(
         url,
         allow_loopback_http=allow_loopback_http,
         allow_private_network=allow_private_network,
+        reject_loopback=reject_loopback,
         resolve_dns=resolve_dns,
         dns_resolver=dns_resolver,
     )
@@ -731,6 +736,7 @@ def safe_http_request(
     max_bytes: int = 2 * 1024 * 1024,
     allow_loopback_http: bool = False,
     allow_private_network: bool = False,
+    reject_loopback: bool = False,
     resolve_dns: bool = True,
     dns_resolver: Optional[Callable[..., Any]] = None,
     http_requester: Optional[HttpRequester] = None,
@@ -749,6 +755,7 @@ def safe_http_request(
             timeout_sec=timeout_sec, max_bytes=max_bytes,
             allow_loopback_http=allow_loopback_http,
             allow_private_network=allow_private_network,
+            reject_loopback=reject_loopback,
             resolve_dns=resolve_dns, dns_resolver=dns_resolver,
             http_requester=http_requester, tls_policy=tls_policy,
             _deadline_budget=budget,

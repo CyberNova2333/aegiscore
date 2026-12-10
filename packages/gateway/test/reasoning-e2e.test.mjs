@@ -30,7 +30,7 @@ function mockUpstream(server) {
       const deltas = prompt === 'SPLIT'
         ? [{ reasoning_content: 'AKIA' }, { reasoning_content: 'IOSF' }, { reasoning_content: 'ODNN7' }, { reasoning_content: 'EXAMPLE' }, { content: 'OK' }]
         : prompt === 'LONG_CONTENT_STREAM'
-          ? [{ content: '答'.repeat(3000) }]
+          ? [{ content: '甲'.repeat(3000) }]
           : [{ reasoning_content: '先' }, { reasoning_content: '思考' }, { content: '最终' }, { content: '答案' }];
       for (const delta of deltas) {
         res.write('data: ' + JSON.stringify({
@@ -79,7 +79,7 @@ test('reasoning_content is reviewed, streamed in its own channel, and bounded fo
         mode: 'local-only',
         policyProfile: 'balanced',
         upstreamProxy: { enabled: true, baseUrl: upstreamUrl + '/v1', allowLoopbackHttp: true, forwardAuthHeader: false },
-        streaming: { holdbackChars: 16, overlapChars: 8, redactPolicy: 'mask-continue' },
+        streaming: { holdbackChars: 16, overlapChars: 256, redactPolicy: 'mask-continue' },
       },
     });
     const base = daemon.gatewayServer.url;
@@ -140,7 +140,7 @@ test('reasoning_content is reviewed, streamed in its own channel, and bounded fo
       const delta = obj.choices?.[0]?.delta || {};
       if (typeof delta.content === 'string') longStreamContent.push(delta.content);
     }
-    assert.equal(longStreamContent.join('').length, 3000);
+    assert.equal(longStreamContent.join(''), '甲'.repeat(3000));
 
     const streamSplit = await chat('SPLIT', { stream: true });
     const streamSplitText = await streamSplit.text();
