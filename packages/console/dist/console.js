@@ -472,7 +472,7 @@
     try {
       const auth = await client.get("/api/auth/state", { skipUnauthorizedHook: true });
       state.auth = auth;
-      state.authForm.error = null;
+      if (auth.authenticated) state.authForm.error = null;
       if (!auth.initialized) state.authForm.tab = "setup";
       else state.authForm.tab = "login";
       if (auth.authenticated) {
@@ -546,7 +546,7 @@
     }
   }
   async function handlePasskeyRegister({ setupToken, label }) {
-    const opts = await client.post("/api/auth/setup/passkey/options", { setupToken });
+    const opts = await client.post("/api/auth/setup/passkey/options", { setupToken }, { skipUnauthorizedHook: true });
     const pk = opts.publicKey;
     const creationOptions = {
       ...pk,
@@ -574,10 +574,10 @@
         }
       }
     };
-    return client.post("/api/auth/setup/passkey/verify", payload);
+    return client.post("/api/auth/setup/passkey/verify", payload, { skipUnauthorizedHook: true });
   }
   async function handlePasskeyLogin() {
-    const opts = await client.post("/api/auth/passkey/login/options", {});
+    const opts = await client.post("/api/auth/passkey/login/options", {}, { skipUnauthorizedHook: true });
     const pk = opts.publicKey;
     const assertionOptions = {
       ...pk,
@@ -598,7 +598,7 @@
           signature: uint8ArrayToBase64Url(cred.response.signature)
         }
       }
-    });
+    }, { skipUnauthorizedHook: true });
   }
   function renderAuthGate() {
     const auth = state.auth || {};
@@ -730,7 +730,7 @@
               form.error = null;
               render();
               try {
-                const res = await client.post("/api/auth/login/password", { password: form.password });
+                const res = await client.post("/api/auth/login/password", { password: form.password }, { skipUnauthorizedHook: true });
                 form.password = "";
                 state.auth = res.authState;
                 await hydrateWorkspace();
@@ -795,7 +795,7 @@
               const res = await client.post("/api/auth/setup/password", {
                 setupToken: form.setupToken.trim(),
                 password: form.password
-              });
+              }, { skipUnauthorizedHook: true });
               form.setupToken = "";
               form.password = "";
               form.passwordConfirm = "";
