@@ -990,7 +990,7 @@ function cmdAuth(args) {
       stateDir,
       setupToken: ticket.setupToken,
       expiresAt: new Date(ticket.expiresAt).toISOString(),
-      hint: 'Paste setupToken in Console -> 首次初始化 / 绑定 within 10 minutes.',
+      hint: 'Paste setupToken in Console -> 首次初始化 / 绑定 within 10 minutes. This token is scoped to stateDir; the console must run with the same --state-dir or it will be rejected.',
     }, null, 2));
     return;
   }

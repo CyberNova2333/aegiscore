@@ -341,7 +341,7 @@ export async function createUnifiedConsoleServer({
       const authz = isSetupAuthorized(req, authRecord, body.setupToken);
       if (!authz.ok) {
         broker.recordAuthFailure();
-        return sendJson(res, 401, { error: 'Valid single-use setup code is required.' }), true;
+        return sendJson(res, 401, { error: 'Invalid or expired setup code. Generate it with auth init using this console\'s --state-dir.' }), true;
       }
       const attempt = reservePasswordAttempt(res);
       if (!attempt) return true;
@@ -426,7 +426,7 @@ export async function createUnifiedConsoleServer({
       const authz = isSetupAuthorized(req, authRecord, body.setupToken);
       if (!authz.ok) {
         broker.recordAuthFailure();
-        return sendJson(res, 401, { error: 'Valid setup code or authenticated session is required.' }), true;
+        return sendJson(res, 401, { error: 'Invalid or expired setup code. Generate it with auth init using this console\'s --state-dir.' }), true;
       }
       const { challengeId, challenge } = broker.issueWebAuthnChallenge('register', authz.session?.sid || null);
       return sendJson(res, 200, {
@@ -457,7 +457,7 @@ export async function createUnifiedConsoleServer({
       const authz = isSetupAuthorized(req, authRecord, body.setupToken);
       if (!authz.ok) {
         broker.recordAuthFailure();
-        return sendJson(res, 401, { error: 'Valid setup code or authenticated session is required.' }), true;
+        return sendJson(res, 401, { error: 'Invalid or expired setup code. Generate it with auth init using this console\'s --state-dir.' }), true;
       }
       try {
         const ch = broker.consumeWebAuthnChallenge(body.challengeId, 'register', authz.session?.sid || null);
