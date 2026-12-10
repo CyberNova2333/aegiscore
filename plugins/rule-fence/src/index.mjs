@@ -288,7 +288,7 @@ function codePointLength(text) {
 
 function codePointTail(text, maxChars) {
   const chars = Array.from(text);
-  return chars.slice(-maxChars).join('');
+  return chars.slice(-maxChars).join('').toWellFormed();
 }
 
 function lookaheadSnapshot(pendingText) {

@@ -18,7 +18,7 @@ function codePointLength(text) {
 
 function codePointTail(text, maxChars) {
   const chars = Array.from(text);
-  return chars.slice(-maxChars).join('');
+  return chars.slice(-maxChars).join('').toWellFormed();
 }
 
 function safeOverlapSlice(text, maxChars) {
@@ -402,22 +402,22 @@ export class StreamInspectSession {
         }
         try {
           let redacted = (typeof chunkVerdict.redactedPayload === 'string' ? chunkVerdict.redactedPayload : '[REDACTED]').toWellFormed();
-          this.#events.replaceLast({
-            ...(obj && typeof obj === 'object' ? obj : { type: 'text' }),
-            text: redacted,
-            redacted: true,
-          }, this.#maxPendingBytes, Buffer.byteLength(this.#pendingText, 'utf8'));
-          if (reasoningEvent) {
-            if (this.#reasoningOverlapTail && !redacted.startsWith(this.#reasoningOverlapTail)) {
+          if (reasoningEvent && this.#reasoningOverlapTail) {
+            if (!redacted.startsWith(this.#reasoningOverlapTail)) {
               return this.#latchBlock(toBlockResult({
                 protocolVersion: 2, decision: 'block', failClosed: true,
                 ruleId: 'MODERATION-STREAM-OVERLAP-BLOCK', categories: ['moderation.fail_closed'],
                 reason: 'Reasoning redaction would rewrite already released overlap.',
               }));
             }
-            if (reasoningEvent && this.#reasoningOverlapTail) redacted = redacted.slice(this.#reasoningOverlapTail.length);
-            this.#reasoningOverlapTail = codePointTail(this.#reasoningOverlapTail + redacted, REASONING_EVENT_OVERLAP_CHARS);
+            redacted = redacted.slice(this.#reasoningOverlapTail.length);
           }
+          this.#events.replaceLast({
+            ...(obj && typeof obj === 'object' ? obj : { type: 'text' }),
+            text: redacted,
+            redacted: true,
+          }, this.#maxPendingBytes, Buffer.byteLength(this.#pendingText, 'utf8'));
+          if (reasoningEvent) this.#reasoningOverlapTail = codePointTail(this.#reasoningOverlapTail + redacted, REASONING_EVENT_OVERLAP_CHARS);
         } catch {
           return this.#bufferLimitResult();
         }

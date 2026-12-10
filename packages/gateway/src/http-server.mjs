@@ -41,6 +41,13 @@ const LONG_CONTENT_REVIEW_THRESHOLD = 1500;
 const MAX_REVIEW_WINDOWS = 8192;
 const REASONING_STREAM_DELTA_CHARS = 1500;
 const REVIEW_TOTAL_DEADLINE_MS = 5 * 60 * 1000;
+const REVIEW_SEVERITY = { allow: 0, escalate: 1, redact: 2, block: 3 };
+
+function pickHigherReviewVerdict(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  return (REVIEW_SEVERITY[b.decision] ?? 0) > (REVIEW_SEVERITY[a.decision] ?? 0) ? b : a;
+}
 
 async function reviewTextChunks(dispatch, text, { requestId, route, model, signal, escalateAction, channel, channelId = 'default', conversation = null }) {
   const deadline = Date.now() + REVIEW_TOTAL_DEADLINE_MS;
@@ -54,6 +61,7 @@ async function reviewTextChunks(dispatch, text, { requestId, route, model, signa
   }
   let redacted = false;
   let escalated = false;
+  let verdict = null;
   for (let index = 0; index < windows.length; index += 1) {
     if (signal?.aborted) throw signal.reason || new Error('Output review aborted.');
     if (Date.now() > deadline) {
@@ -91,6 +99,10 @@ async function reviewTextChunks(dispatch, text, { requestId, route, model, signa
       });
     }
     if (result?.redacted === true || result?.decision === 'redact') redacted = true;
+    const resultVerdict = result?.verdict || (result?.decision && result.decision !== 'allow'
+      ? { decision: result.decision, ruleId: result.ruleId || null, categories: result.categories || [], score: result.score ?? null }
+      : null);
+    verdict = pickHigherReviewVerdict(verdict, resultVerdict);
     if (result?.decision === 'escalate') {
       if (escalateAction !== 'allow-with-header') {
         throw new ContentBlockedError(result?.verdict?.reason || 'Output content escalated and blocked by gateway policy.', {
@@ -104,7 +116,7 @@ async function reviewTextChunks(dispatch, text, { requestId, route, model, signa
       escalated = true;
     }
   }
-  return { redacted, escalated };
+  return { redacted, escalated, verdict };
 }
 
 async function reviewAssistantOutput(dispatch, response, { requestId, route, model, signal, escalateAction = 'block', channelId = 'default', conversation = null }) {
@@ -115,12 +127,14 @@ async function reviewAssistantOutput(dispatch, response, { requestId, route, mod
   let contentRedacted = false;
   let reasoningRedacted = false;
   let escalated = false;
+  let verdict = null;
   if (reasoning !== null && reasoning.length > 0) {
     const reviewedReasoning = await reviewTextChunks(dispatch, reasoning, {
       requestId, route, model, signal, escalateAction, channel: 'reasoning', channelId, conversation,
     });
     reasoningRedacted = reviewedReasoning.redacted;
     escalated = escalated || reviewedReasoning.escalated;
+    verdict = pickHigherReviewVerdict(verdict, reviewedReasoning.verdict);
   }
   if (reviewContent) {
     const reviewedContent = await reviewTextChunks(dispatch, content, {
@@ -128,6 +142,7 @@ async function reviewAssistantOutput(dispatch, response, { requestId, route, mod
     });
     contentRedacted = reviewedContent.redacted;
     escalated = escalated || reviewedContent.escalated;
+    verdict = pickHigherReviewVerdict(verdict, reviewedContent.verdict);
   }
   return {
     content: reviewContent ? (contentRedacted ? '[REDACTED]' : content) : null,
@@ -136,6 +151,7 @@ async function reviewAssistantOutput(dispatch, response, { requestId, route, mod
     reasoningReviewed: reasoning !== null,
     redacted: contentRedacted || reasoningRedacted,
     escalated,
+    verdict,
   };
 }
 
@@ -277,9 +293,12 @@ async function readJsonBody(req, { maxBytes = MAX_REQUEST_BYTES, timeoutMs = 150
   try {
     raw = await Promise.race([body, timeout]);
   } catch (err) {
-    // Drain remaining inbound bytes so the caller can still write the error
-    // response on this connection.
-    try { req.resume(); } catch {}
+    // Stop accumulating and let the request handler close this connection
+    // after the error response; unbounded draining would let a slow client
+    // keep the request body alive indefinitely.
+    chunks.length = 0;
+    try { req.pause(); } catch {}
+    err.closeConnection = true;
     throw err;
   } finally {
     clearTimeout(timer);
@@ -418,6 +437,7 @@ async function forwardUpstreamSse(urlStr, { body, headers = {}, timeoutMs = 1200
     let timer = null;
     let activeReq = null;
     let failed = null;
+    let idlePaused = false;
     const done = (err, val) => {
       if (settled) return;
       settled = true;
@@ -427,13 +447,21 @@ async function forwardUpstreamSse(urlStr, { body, headers = {}, timeoutMs = 1200
       else resolve(val);
     };
     const armTimer = (ms, message) => {
-      if (settled) return;
+      if (settled || idlePaused) return;
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         try { activeReq?.destroy(); } catch {}
         done(Object.assign(new Error(message), { status: 504 }));
       }, ms);
       timer.unref?.();
+    };
+    const pauseIdle = () => {
+      idlePaused = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+    };
+    const resumeIdle = () => {
+      idlePaused = false;
+      armTimer(timeoutMs, `Upstream stream idle timeout after ${timeoutMs}ms.`);
     };
 
     const onAbort = () => {
@@ -503,17 +531,23 @@ async function forwardUpstreamSse(urlStr, { body, headers = {}, timeoutMs = 1200
         }
         for await (const chunk of res) {
           if (settled || signal?.aborted) fail();
-          armTimer(timeoutMs, `Upstream stream idle timeout after ${timeoutMs}ms.`);
-          bytes += chunk.length;
-          if (bytes > MAX_UPSTREAM_JSON_BYTES) fail();
-          buf += decoder.write(chunk);
-          let sep;
-          while ((sep = /\r?\n\r?\n/.exec(buf)) !== null) {
-            const block = buf.slice(0, sep.index);
-            buf = buf.slice(sep.index + sep[0].length);
-            await handleBlock(block);
+          // Do not count downstream review/backpressure time as upstream idle:
+          // pause the idle timer while a complete SSE block is processed.
+          pauseIdle();
+          try {
+            bytes += chunk.length;
+            if (bytes > MAX_UPSTREAM_JSON_BYTES) fail();
+            buf += decoder.write(chunk);
+            let sep;
+            while ((sep = /\r?\n\r?\n/.exec(buf)) !== null) {
+              const block = buf.slice(0, sep.index);
+              buf = buf.slice(sep.index + sep[0].length);
+              await handleBlock(block);
+            }
+            if (Buffer.byteLength(buf) > MAX_STREAM_FRAME_BYTES) fail();
+          } finally {
+            resumeIdle();
           }
-          if (Buffer.byteLength(buf) > MAX_STREAM_FRAME_BYTES) fail();
         }
         buf += decoder.end();
         // A complete SSE frame boundary and terminal marker are required.
@@ -972,7 +1006,7 @@ export async function createAegisHttpServer({
               escalateAction: proxyCfg.escalateAction || 'block',
               streaming: false,
               signal: reqAbort.signal,
-              executeUpstream: async ({ signal }) => {
+              executeUpstream: async ({ signal, reportOutcome }) => {
                 try {
                   const up = await forwardUpstreamJson(upstreamUrl, {
                     method: 'POST',
@@ -1000,6 +1034,11 @@ export async function createAegisHttpServer({
                     conversation,
                   });
                   if (reviewed.reasoningReviewed || reviewed.contentReviewed) {
+                    reportOutcome?.({
+                      redacted: reviewed.redacted,
+                      escalated: reviewed.escalated,
+                      ...(reviewed.verdict ? { verdict: reviewed.verdict } : {}),
+                    });
                     pendingContent = reviewed.content;
                     pendingReasoning = reviewed.reasoning;
                     pendingRedacted = reviewed.redacted;
@@ -1067,7 +1106,7 @@ export async function createAegisHttpServer({
             ...(streamEscalated ? { 'X-Aegis-Action': 'escalate-allow' } : {}),
           });
         };
-        const writeSseChunk = async (content, finishReason = null, reasoning = false) => {
+        const writeSseChunk = async (content, finishReason = null, reasoning = false, escalateAllow = false) => {
           reqAbort.signal.throwIfAborted();
           if (res.destroyed || res.writableEnded) throw new Error('Client stream is closed.');
           ensureSseHeaders();
@@ -1081,12 +1120,13 @@ export async function createAegisHttpServer({
               delta: content !== null ? (reasoning ? { reasoning_content: content } : { content }) : {},
               finish_reason: finishReason,
             }],
+            ...(escalateAllow ? { aegis: { action: 'escalate-allow' } } : {}),
           };
           if (!res.write(`data: ${JSON.stringify(frame)}\n\n`)) await once(res, 'drain', { signal: reqAbort.signal });
         };
 
         try {
-          await dispatch.guardExchange({
+          const guarded = await dispatch.guardExchange({
             route: '/v1/chat/completions',
             model: typeof body.model === 'string' ? body.model : null,
             requestId,
@@ -1124,8 +1164,9 @@ export async function createAegisHttpServer({
               return { completed: true };
             },
           });
+          streamEscalated = streamEscalated || Boolean(guarded?.escalated);
           ensureSseHeaders();
-          await writeSseChunk(null, finishReason);
+          await writeSseChunk(null, finishReason, false, streamEscalated);
           if (!res.destroyed && !res.writableEnded) {
             res.write('data: [DONE]\n\n');
             res.end();
@@ -1174,10 +1215,12 @@ export async function createAegisHttpServer({
           if (!res.destroyed && !res.writableEnded) {
             const errorFrame = {
               error: { message: 'Upstream streaming error.', type: 'upstream_error' },
-              aegis: { requestId, decision: 'block', code: 'UPSTREAM_STREAM_ERROR' },
+              aegis: { requestId, decision: 'error', code: 'UPSTREAM_STREAM_ERROR' },
             };
             res.write(`data: ${JSON.stringify(errorFrame)}\n\n`);
-            res.write('data: [DONE]\n\n');
+            // Do not send [DONE]: a transport/inspection failure is not a
+            // successful completion, and clients must not treat the partial
+            // answer as complete.
             res.end();
           } else {
             res.destroy();
@@ -1190,6 +1233,10 @@ export async function createAegisHttpServer({
     } catch (err) {
       if (!res.headersSent && !res.writableEnded && !res.destroyed) {
         const status = Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599 ? err.status : 500;
+        if (err?.closeConnection) {
+          res.setHeader('Connection', 'close');
+          res.once('finish', () => { try { req.destroy(); } catch {} });
+        }
         sendJson(res, status, { error: { message: status < 500 ? (err?.message || 'Invalid request.') : 'Internal gateway error.', type: 'gateway_error' } });
       } else if (!res.destroyed) {
         try { res.destroy(); } catch {}

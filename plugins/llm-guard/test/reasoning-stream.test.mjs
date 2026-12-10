@@ -78,3 +78,16 @@ test('final result audit includes refusal, annotations and reasoning detail text
     assert.ok(text.includes(expected), `${expected} must be inspected`);
   }
 });
+
+test('redacted reasoning overlap is not duplicated in the released event', async () => {
+  const session = new StreamInspectSession({ streamId: 'reasoning-redact-overlap', requestId: 'reasoning-redact-overlap' });
+  const releases = [];
+  const first = await session.pushChunk({ type: 'reasoning', text: 'HELLO ' }, async () => ({ decision: 'allow' }));
+  releases.push(...(first.releaseChunks || []));
+  const second = await session.pushChunk(
+    { type: 'reasoning', text: 'SECRET' },
+    async () => ({ decision: 'redact', redactedPayload: 'HELLO [REDACTED]' }),
+  );
+  releases.push(...(second.releaseChunks || []));
+  assert.equal(releases.map(chunk => chunk.text || '').join(''), 'HELLO [REDACTED]');
+});

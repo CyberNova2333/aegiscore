@@ -53,9 +53,9 @@
 
 ## 门禁
 
-- Node 工作区：159 项通过，0 失败（含推理契约、事件重叠、流式 escalate、非 BMP 推理与生产形状集成测试）。
-- Python：llm-guard 142 项、rule-fence 20 项通过。
-- `check`、`layering`、RPM 校验通过；RPM `sha256:bb0443303b8c00ef58be516259fb92fc24da0cb16489aba3e4b7d87b12a4b64c`。
+- Node 工作区：160 项通过，0 失败（含推理契约、事件重叠、流式 escalate、非 BMP 推理与生产形状集成测试）。
+- Python：llm-guard 143 项、rule-fence 20 项通过。
+- `check`、`layering`、RPM 校验通过；RPM `sha256:2def6a53127f39cfc82f8d05a518f194c46189c0e5aa84cc4604cea63350c0e2`。
 - 部署测试机真实链路：两实例 `deepseek-flash` 非流式/流式 200，aegiscore `engine=cloud-aliyun`；aegiscore 单次 16664 字推理分段审核后完整返回；放开长正文后 aegiscore 3332 字推理 + 4182 字正文、2470 字正文 + 2505 字推理、3711 字正文 + 613 字推理均 200（此前 2000 码点输出上限导致的 403 已消除）。
 
 ## 代码位置

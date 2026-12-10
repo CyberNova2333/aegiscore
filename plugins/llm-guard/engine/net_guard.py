@@ -110,6 +110,7 @@ MAX_PINNED_ADDRS = 8
 MAX_PENDING_DNS = 16
 _DNS_LOCK = threading.Lock()
 _PENDING_DNS: Dict[tuple, Future] = {}
+_DNS_THREADS = 0
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _HEADER_INJECT_RE = re.compile(r"[\r\n\x00]")
 _BLOCKED_ORIGINS: ContextVar[tuple] = ContextVar("aegis_blocked_origins", default=())
@@ -444,15 +445,18 @@ def _resolve_dns_with_deadline(resolver: Callable[..., Any], host: str, port: in
     """Bound waiting and native resolver work; timed-out work keeps its slot."""
     _remaining_timeout(deadline)
     key = (id(resolver), host, port)
+    global _DNS_THREADS
     with _DNS_LOCK:
         future = _PENDING_DNS.get(key)
         if future is None:
-            if len(_PENDING_DNS) >= MAX_PENDING_DNS:
+            if _DNS_THREADS >= MAX_PENDING_DNS:
                 raise UpstreamError("Moderation DNS resolver is busy.", retryable=True)
             future = Future()
             _PENDING_DNS[key] = future
+            _DNS_THREADS += 1
 
             def resolve() -> None:
+                global _DNS_THREADS
                 try:
                     future.set_result(resolver(host, port, type=socket.SOCK_STREAM))
                 except BaseException as exc:
@@ -462,15 +466,24 @@ def _resolve_dns_with_deadline(resolver: Callable[..., Any], host: str, port: in
                     with _DNS_LOCK:
                         if _PENDING_DNS.get(key) is future:
                             del _PENDING_DNS[key]
+                        _DNS_THREADS -= 1
 
             try:
                 threading.Thread(target=resolve, name="aegis-dns", daemon=True).start()
             except BaseException:
                 del _PENDING_DNS[key]
+                _DNS_THREADS -= 1
                 raise
     try:
         return future.result(timeout=_remaining_timeout(deadline))
     except FutureTimeoutError as exc:
+        # A timed-out resolver thread keeps running and is still counted in
+        # _DNS_THREADS, but it must not poison the key: a later request may
+        # retry the host instead of joining a Future that already missed its
+        # caller's deadline.
+        with _DNS_LOCK:
+            if _PENDING_DNS.get(key) is future:
+                del _PENDING_DNS[key]
         raise UpstreamError("Moderation DNS lookup exceeded the request deadline.", retryable=True) from exc
 
 

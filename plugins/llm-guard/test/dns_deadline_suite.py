@@ -46,7 +46,8 @@ class DnsDeadlineSuite(unittest.TestCase):
         while time.monotonic() < until:
             with net_guard._DNS_LOCK:
                 pending = len(net_guard._PENDING_DNS)
-            if not pending:
+                threads = net_guard._DNS_THREADS
+            if not pending and not threads:
                 return
             time.sleep(0.005)
         self.fail("DNS work did not release its admission slots.")
@@ -86,8 +87,34 @@ class DnsDeadlineSuite(unittest.TestCase):
             self.assertLess(elapsed, 1.5, "Waiting must end before the blocked resolver is released.")
             connection.assert_not_called()
             with net_guard._DNS_LOCK:
-                self.assertEqual(len(net_guard._PENDING_DNS), 1)
+                self.assertEqual(len(net_guard._PENDING_DNS), 0,
+                                 "a timed-out key must be removed so later callers can retry")
+                self.assertEqual(net_guard._DNS_THREADS, 1)
             release.set()
+        self.wait_for_idle()
+
+    def test_timed_out_host_can_be_retried_without_waiting_for_the_stuck_thread(self):
+        release = self.gate()
+        calls = []
+
+        def resolver(host, port, **_kwargs):
+            calls.append(host)
+            if len(calls) == 1 and not release.wait(3):
+                raise RuntimeError("Fixture resolver was not released.")
+            return addresses(port)
+
+        with self.assertRaises(net_guard.UpstreamError):
+            net_guard.resolve_pinned_target(
+                "https://retry.example/review", dns_resolver=resolver,
+                deadline=time.monotonic() + 0.05,
+            )
+        retried = net_guard.resolve_pinned_target(
+            "https://retry.example/review", dns_resolver=resolver,
+            deadline=time.monotonic() + 1,
+        )
+        self.assertEqual(retried.hostname, "retry.example")
+        self.assertEqual(len(calls), 2, "a timed-out lookup must not poison the host key")
+        release.set()
         self.wait_for_idle()
 
     def test_shared_lookup_preserves_independent_waiter_deadlines_and_does_not_cache(self):

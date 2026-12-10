@@ -328,14 +328,13 @@ def _make_handler():
 
 
 def main(argv: list[str] | None = None) -> int:
-    if not SERVICE_TOKEN:
-        print("AEGIS_ERROR missing service token", file=sys.stderr, flush=True)
-        return 2
-
     parser = argparse.ArgumentParser(description="Aegis Out-of-Process Rule-Fence Engine")
     parser.add_argument("--host", default="127.0.0.1", help="Loopback bind host")
     parser.add_argument("--port", type=int, default=0, help="Loopback bind port")
     args = parser.parse_args(argv)
+    if not SERVICE_TOKEN:
+        print("AEGIS_ERROR missing service token", file=sys.stderr, flush=True)
+        return 2
     if not 0 <= args.port <= 65535:
         raise SystemExit("Port must be between 0 and 65535.")
     if not is_loopback_host(args.host):

@@ -197,7 +197,6 @@ export function createModerationDispatchPipeline({
     }
     inflight.set(requestId, controller);
     const alertContext = buildAlertContext(channelId, conversation);
-
     try {
       const policy = await evaluatePolicyRules({ requestId, route, stage, model, signal: controller.signal });
       if (policy.decision !== 'allow') {
@@ -405,6 +404,11 @@ export function createModerationDispatchPipeline({
     }
     inflight.set(requestId, controller);
     const alertContext = buildAlertContext(channelId, conversation);
+    let reportedOutcome = null;
+    const reportOutcome = value => {
+      if (!value || typeof value !== 'object') return;
+      reportedOutcome = { ...(reportedOutcome || {}), ...value };
+    };
 
     try {
       const policy = await evaluatePolicyRules({ requestId, route, stage: skipInput ? 'stream' : 'input', model, signal: controller.signal });
@@ -422,7 +426,7 @@ export function createModerationDispatchPipeline({
         signal: controller.signal,
       });
 
-      const outcome = await slots.contentInspect.run(invocation, async current => {
+      let outcome = await slots.contentInspect.run(invocation, async current => {
         if (current?.blocked === true) {
           throw new ContentBlockedError(current.reason || 'Input prompt blocked by moderation policy.', {
             code: current.code || 'MODERATION_INPUT_BLOCKED',
@@ -539,7 +543,7 @@ export function createModerationDispatchPipeline({
             trackStreamGate(gated, null);
           };
 
-          const rawFinal = await executeUpstream({ signal: controller.signal, emit: emitRawChunk, escalated: Boolean(current?.escalated) });
+          const rawFinal = await executeUpstream({ signal: controller.signal, emit: emitRawChunk, escalated: Boolean(current?.escalated || streamOutputEscalated), reportOutcome });
           const endGate = await runStreamSlot({
             phase: 'stream_end',
             alertContext,
@@ -574,13 +578,27 @@ export function createModerationDispatchPipeline({
           };
         }
 
-        const upstreamResponse = await executeUpstream({ signal: controller.signal, escalated: Boolean(current?.escalated) });
+        const upstreamResponse = await executeUpstream({ signal: controller.signal, escalated: Boolean(current?.escalated), reportOutcome });
         return {
           response: upstreamResponse,
-          escalated: Boolean(current?.escalated),
+          redacted: Boolean(reportedOutcome?.redacted),
+          escalated: Boolean(current?.escalated || reportedOutcome?.escalated),
+          ...(reportedOutcome?.verdict ? { verdict: reportedOutcome.verdict } : {}),
           inputVerdict: current?.inputVerdict || null,
         };
       });
+
+      if (reportedOutcome) {
+        // Extension output hooks may replace the callback result and drop
+        // host-only fields; merge the long-output review outcome after the
+        // slot has finished so redact/escalate decisions are counted.
+        outcome = {
+          ...(outcome || {}),
+          redacted: Boolean(outcome?.redacted || reportedOutcome.redacted),
+          escalated: Boolean(outcome?.escalated || reportedOutcome.escalated),
+          verdict: pickHigherSeverityVerdict(outcome?.verdict, reportedOutcome.verdict),
+        };
+      }
 
       if (outcome?.blocked === true) {
         throw new ContentBlockedError(outcome.reason || 'Output response blocked by moderation policy.', {
