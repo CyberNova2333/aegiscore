@@ -56,7 +56,7 @@
 - Node 工作区：155 项通过，0 失败（含推理契约、事件重叠与生产形状集成测试）。
 - Python：llm-guard 130 项、rule-fence 19 项通过。
 - `check`、`layering`、RPM 校验通过；RPM `sha256:d8e826a450dff37589023cc5f188aa2a78f502edf3b9892f2fcdd38a525ef92f`。
-- 部署测试机真实链路：两实例 `deepseek-flash` 非流式/流式 200，aegiscore `engine=cloud-aliyun`；aegiscore 单次 16664 字推理分段审核后完整返回（正文因模型 token 预算为空，属于上游 `length` 行为）。
+- 部署测试机真实链路：两实例 `deepseek-flash` 非流式/流式 200，aegiscore `engine=cloud-aliyun`；aegiscore 单次 16664 字推理分段审核后完整返回；放开长正文后 aegiscore 3332 字推理 + 4182 字正文、2100 字纯正文均 200（此前 2000 码点输出上限导致的 403 已消除）。
 
 ## 代码位置
 
