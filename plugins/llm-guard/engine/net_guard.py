@@ -648,6 +648,7 @@ def _safe_http_request_impl(
             url,
             allow_loopback_http=allow_loopback_http,
             allow_private_network=allow_private_network,
+            reject_loopback=reject_loopback,
             resolve_dns=False,
         )
         status, resp_headers, raw = http_requester(

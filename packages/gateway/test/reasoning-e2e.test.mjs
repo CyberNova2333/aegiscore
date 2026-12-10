@@ -79,7 +79,7 @@ test('reasoning_content is reviewed, streamed in its own channel, and bounded fo
         mode: 'local-only',
         policyProfile: 'balanced',
         upstreamProxy: { enabled: true, baseUrl: upstreamUrl + '/v1', allowLoopbackHttp: true, forwardAuthHeader: false },
-        streaming: { holdbackChars: 16, overlapChars: 256, redactPolicy: 'mask-continue' },
+        streaming: { holdbackChars: 32, overlapChars: 128, redactPolicy: 'mask-continue' },
       },
     });
     const base = daemon.gatewayServer.url;

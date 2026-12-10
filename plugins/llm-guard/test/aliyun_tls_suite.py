@@ -113,6 +113,18 @@ class AliyunTlsExceptionSuite(unittest.TestCase):
                 dns_resolver=resolver,
             )
 
+    def test_safe_http_request_enforces_reject_loopback_for_vpc(self):
+        resolver = lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 443)),
+        ]
+        with self.assertRaises(net_guard.SecurityPolicyError):
+            net_guard.safe_http_request(
+                'https://green-cip-vpc.cn-shanghai.aliyuncs.com/',
+                allow_private_network=True,
+                reject_loopback=True,
+                dns_resolver=resolver,
+            )
+
     def test_vpc_review_requires_https(self):
         with self.assertRaises(cloud_aliyun.UpstreamError):
             cloud_aliyun._call_aliyun_action(
