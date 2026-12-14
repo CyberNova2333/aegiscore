@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Enforces AegisCore commit-msg governance without rewriting published Git history.
+set -euo pipefail
+
+MSG_FILE="${1:-}"
+if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then
+  echo "commit-msg: missing commit message file argument." >&2
+  exit 1
+fi
+
+CLEAN_MSG=$(awk '
+  /^# ------------------------ >8 ------------------------$/ { exit }
+  /^#/ { next }
+  { print }
+' "$MSG_FILE")
+
+SUBJECT=$(printf '%s\n' "$CLEAN_MSG" | awk 'NF { print; exit }')
+if [ -z "$SUBJECT" ]; then
+  echo "commit-msg: commit subject cannot be empty." >&2
+  exit 1
+fi
+
+if printf '%s\n' "$SUBJECT" | grep -qiE '^initial commit$'; then
+  echo "commit-msg: bare 'Initial commit' subject is disallowed." >&2
+  exit 1
+fi
+
+if ! printf '%s\n' "$SUBJECT" | grep -qE '^(feat|fix|docs|refactor|test|chore|perf|ci|build|security|style|revert)(\([a-zA-Z0-9._/-]+\))?!?: .+'; then
+  echo "commit-msg: subject must follow Conventional Commits (<type>(<scope>): <description>)." >&2
+  echo "  got: $SUBJECT" >&2
+  exit 1
+fi
+
+EXPECTED_SIGNOFF='Signed-off-by: CyberNova <295488275+CyberNova2333@users.noreply.github.com>'
+if ! printf '%s\n' "$CLEAN_MSG" | grep -qxF "$EXPECTED_SIGNOFF"; then
+  echo "commit-msg: missing required DCO signoff: $EXPECTED_SIGNOFF" >&2
+  exit 1
+fi
+
+if printf '%s\n' "$CLEAN_MSG" | grep -qiE '^[[:space:]]*co-authored-by:.*((^|[^a-z0-9_])(claude|anthropic|gemini|google|openai|chatgpt|copilot|codex|cursor|antigravity|ai|bot)([^a-z0-9_]|$)|noreply\.anthropic\.com)'; then
+  echo "commit-msg: AI or bot Co-authored-by trailers are disallowed in AegisCore." >&2
+  exit 1
+fi
+
+if printf '%s\n' "$CLEAN_MSG" | grep -qiE '(^|[^a-z0-9_])cnb([^a-z0-9_]|$)|cnb\.cool'; then
+  echo "commit-msg: commit message must not mention mirror platform CNB." >&2
+  exit 1
+fi
