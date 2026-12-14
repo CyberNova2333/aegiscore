@@ -51,11 +51,11 @@
 - 2001 码点：aegiscore 云端因 2000 码点上限失败；部署配置显式设置 `fallback.chain=[]`、`onAllFailedInput=block`，结果为 `block` / `MODERATION-ALL-ENGINES-FAILED` / `engine=fallback-terminal`，不静默回退本地规则放行。注意仓库 `balanced` 默认仍含 `local-guard` fallback；AI 护栏部署应按本次配置显式关闭。
 - gllm 产品模式在网关层以 `maxTextChars=2000` 返回 HTTP 400，属于预期 fail-closed。
 
-## 门禁
+## 门禁（2026-12-09 基线，已于 2026-12-14 更新）
 
 - Node 工作区：160 项通过，0 失败（含推理契约、事件重叠、流式 escalate、非 BMP 推理与生产形状集成测试）。
 - Python：llm-guard 143 项、rule-fence 20 项通过。
-- `check`、`layering`、RPM 校验通过；RPM `sha256:2def6a53127f39cfc82f8d05a518f194c46189c0e5aa84cc4604cea63350c0e2`。
+- `check`、`layering`、RPM 校验通过；2026-12-09 当次 RPM `sha256:2def6a53127f39cfc82f8d05a518f194c46189c0e5aa84cc4604cea63350c0e2`（最新 RPM 见下文 `2026-12-14` 基线）。
 - 部署测试机真实链路：两实例 `deepseek-flash` 非流式/流式 200，aegiscore `engine=cloud-aliyun`；aegiscore 单次 16664 字推理分段审核后完整返回；放开长正文后 aegiscore 3332 字推理 + 4182 字正文、2470 字正文 + 2505 字推理、3711 字正文 + 613 字推理均 200（此前 2000 码点输出上限导致的 403 已消除）。
 
 ## 代码位置
@@ -80,3 +80,13 @@
 - OSS 上传使用 virtual-hosted 对象路径签名，并要求 ETag 与 MD5 一致；DNS 解析纳入统一请求 deadline。
 - 启动期预检 TLS 能力；rule-fence 文本抽取覆盖 tool_calls、reasoning、refusal 与 annotations；空服务令牌拒绝启动。
 - 新增对应回归：流式 escalate、非 BMP/直接流、rule-fence 混合文本、OSS virtual-hosted 签名与 ETag、DNS deadline、热禁用未审核缓冲 fail-closed。
+
+## 2026-12-14 后续收口与复验基线（`d7a2b47`）
+
+- 提交 `d7a2b47` 补齐三项审查修复：`llm-guard` `stream_end` 在 `upstreamTailItems` `pushChunk` 与 `finalize` `await` 后补检中断并 Fail-Closed、`scripts/deploy.sh` `WorkingDirectory=` 仅保留 `% -> %%` 转义（避免 `\x20` / `\\` 引发 `200/CHDIR`）、`deploy/monitoring/prometheus-alerts.yaml` 的 `AegisWorkerDown` 收敛为 `ignoring(worker)`。
+- 实测复验结果：
+  - `pnpm run check` 与 `pnpm run layering`（`5/5`）全部通过；
+  - Node 工作区测试：`161` 项（含新增 `stream_end` 中断回归用例；缺可选 `pypdf` 环境时 `160` 通过 / `1` 跳过，含完整依赖环境 `161/161` 通过）；
+  - Python 套件：`llm-guard` `143` 项（Python 3.15 无可选媒体扩展跳过 26 项；Python 3.12+Pillow 跳过 3 项）、`rule-fence` `20` 项全部通过；
+  - `pnpm run eval`：`104` 样本 `tp=44, fp=0, tn=60, fn=0, F1=1.0, FPR=0.0`，无基线回归；
+  - 当前冻结 RPM（`node scripts/generate-rpm.mjs --verify`）：`sha256:7851ecc3dbf7c456ecc6c1c9881d04ce9ec01c85371c98e26c67389acb305af8`。
