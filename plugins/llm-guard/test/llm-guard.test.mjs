@@ -1307,3 +1307,72 @@ test('llm-guard: LA-1 deferred redaction is persisted for hot-config fail-closed
   assert.equal(res.heldBack, true, 'a redact received with a lookahead snapshot must be deferred');
   assert.equal(session.hasDeferredRedact(), true, 'the deferred state must be observable for the disable guard');
 });
+
+test('llm-guard: stream_end aborts fail closed after upstreamTailItems pushChunk and finalize awaits', async () => {
+  const streamHooks = { before: [], after: [] };
+  const disposers = [];
+  let releaseInspect = null;
+  let inspectStarted = null;
+  const fakeCtx = {
+    get(slot) {
+      if (slot === 'content:stream@1') return { hook(phase, fn) { streamHooks[phase].push(fn); } };
+      return null;
+    },
+    effect(fn) { disposers.push(fn()); },
+  };
+  await applyLlmGuard(fakeCtx, {
+    inlineConfig: {
+      enabled: true,
+      mode: 'local-only',
+      defaultScope: 'output-only',
+      streaming: { overlapChars: 16, holdbackChars: 32, maxPendingBytes: 65536, redactPolicy: 'mask-continue' },
+    },
+    preferInlineConfig: true,
+    inspectTransport: () => new Promise(resolve => {
+      inspectStarted?.();
+      inspectStarted = null;
+      releaseInspect = () => resolve({ verdict: { protocolVersion: 2, decision: 'allow', categories: [] } });
+    }),
+  });
+
+  try {
+    const afterStream = streamHooks.after[0];
+
+    // Case A: abort during stream_end finalize() await
+    const acFinalize = new AbortController();
+    await afterStream({ ok: true }, { phase: 'stream_start', streamId: 's-end-abort-fin', requestId: 'r-end-abort-fin', route: '/v1/chat/completions', signal: acFinalize.signal });
+    await afterStream({ type: 'text', text: 'held-tail' }, { phase: 'stream_chunk', streamId: 's-end-abort-fin', requestId: 'r-end-abort-fin', route: '/v1/chat/completions', signal: acFinalize.signal });
+    const waitStartA = new Promise(resolve => { inspectStarted = resolve; });
+    const finPromise = afterStream(
+      { text: '', result: { text: 'held-tail' } },
+      { phase: 'stream_end', streamId: 's-end-abort-fin', requestId: 'r-end-abort-fin', route: '/v1/chat/completions', signal: acFinalize.signal },
+    );
+    await waitStartA;
+    acFinalize.abort();
+    releaseInspect();
+    const finOut = await finPromise;
+    assert.equal(finOut.blocked, true);
+    assert.equal(finOut.rule, 'MODERATION-STREAM-STATE');
+    assert.equal(finOut.releaseChunks, undefined);
+    assert.equal(finOut.result, undefined);
+
+    // Case B: abort during stream_end upstreamTailItems non-text pushChunk() await
+    releaseInspect = null;
+    const acTail = new AbortController();
+    await afterStream({ ok: true }, { phase: 'stream_start', streamId: 's-end-abort-tail', requestId: 'r-end-abort-tail', route: '/v1/chat/completions', signal: acTail.signal });
+    const waitStartB = new Promise(resolve => { inspectStarted = resolve; });
+    const tailPromise = afterStream(
+      { releaseChunks: [{ type: 'reasoning', text: 'thought tail' }], result: { text: '' } },
+      { phase: 'stream_end', streamId: 's-end-abort-tail', requestId: 'r-end-abort-tail', route: '/v1/chat/completions', signal: acTail.signal },
+    );
+    await waitStartB;
+    acTail.abort();
+    releaseInspect();
+    const tailOut = await tailPromise;
+    assert.equal(tailOut.blocked, true);
+    assert.equal(tailOut.rule, 'MODERATION-STREAM-STATE');
+    assert.equal(tailOut.releaseChunks, undefined);
+  } finally {
+    for (const dispose of disposers.reverse()) await dispose();
+  }
+});

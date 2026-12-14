@@ -222,7 +222,7 @@ if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then
     const pctEsc = s => s.replace(/%/g, () => "%%");
     const execQ = s => `"${pctEsc(s).replace(/\\/g, () => "\\\\").replace(/"/g, () => "\\\"").replace(/\$/g, () => "$$")}"`;
     const envQ = s => `"${pctEsc(s).replace(/\\/g, () => "\\\\").replace(/"/g, () => "\\\"")}"`;
-    const systemdPath = s => pctEsc(s).replace(/\\/g, () => "\\\\").replace(/ /g, () => "\\x20");
+    const systemdPath = s => pctEsc(s);
     const pyLine = pyBin
       ? `Environment=${envQ(`AEGIS_PYTHON_PATH=${pyBin}`)}`
       : "# AEGIS_PYTHON_PATH defaults to system python3";

@@ -1006,6 +1006,10 @@ export async function apply(ctx, cfg = {}) {
 
           for (const rawItem of upstreamTailItems) {
             const pushRes = await session.pushChunk(normalizeStreamChunkItem(rawItem), runStreamInspect, { deferTextInspection: true });
+            if (meta.signal?.aborted) {
+              session.abort('Content stream aborted before completion.');
+              return inactiveStreamResult();
+            }
             if (pushRes.blocked) {
               return { blocked: true, code: pushRes.code, rule: pushRes.rule, reason: pushRes.reason, verdict: pushRes.verdict };
             }
@@ -1016,6 +1020,10 @@ export async function apply(ctx, cfg = {}) {
           }
 
           const res = await session.finalize(rawResult, runStreamInspect);
+          if (meta.signal?.aborted) {
+            session.abort('Content stream aborted before completion.');
+            return inactiveStreamResult();
+          }
           if (res.blocked) {
             return { blocked: true, code: res.code, rule: res.rule, reason: res.reason, verdict: res.verdict };
           }

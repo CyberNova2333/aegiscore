@@ -4,7 +4,7 @@ groups:
   - name: aegis-core
     rules:
       - alert: AegisWorkerDown
-        expr: aegis_worker_running == 0 and on() (rate(aegis_moderation_requests_total[5m]) > 0)
+        expr: aegis_worker_running == 0 and ignoring(worker) (rate(aegis_moderation_requests_total[5m]) > 0)
         for: 1m
         labels:
           severity: critical
