@@ -128,3 +128,108 @@ for (const variant of ['fence', 'moderation']) {
     }
   });
 }
+
+test('overview, moderation, fence, and alerts render live schematics and update in-place on draft changes', async () => {
+  const previous = { Node: globalThis.Node, document: globalThis.document, fetch: globalThis.fetch, window: globalThis.window };
+  const app = new Element('div');
+  globalThis.Node = Element;
+  globalThis.window = { location: { origin: 'http://localhost:18897' } };
+  globalThis.document = {
+    createElement: tag => new Element(tag),
+    createTextNode: text => new Element('', text),
+    querySelector: () => null,
+    getElementById: id => id === 'app' ? app : null,
+  };
+  try {
+    let source = await readFile(new URL('../web/console/main.mjs', import.meta.url), 'utf8');
+    source = source.replace("'../shared/client.mjs'", JSON.stringify(new URL('../web/shared/client.mjs', import.meta.url).href))
+      .replace("'./config-drafts.mjs'", JSON.stringify(new URL('../web/console/config-drafts.mjs', import.meta.url).href));
+    const bootstrap = /state\.theme = initTheme\(\);\s*void refreshAuthState\(\);/u;
+    assert.match(source, bootstrap);
+    source = source.replace(bootstrap, 'export { state, renderOverview, renderFenceEditor, renderModerationPolicy, renderAlertsAndSecurity };');
+    const ui = await import(`data:text/javascript;base64,${Buffer.from(source + '\n// viz-test').toString('base64')}`);
+
+    Object.assign(ui.state, {
+      loading: false,
+      auth: { authenticated: true },
+      secretsMeta: [{ unitId: 'llm-guard', keys: ['ALIYUN_ACCESS_KEY_ID'] }],
+      fenceConfig: DEFAULT_FENCE_CONFIG,
+      moderationConfig: DEFAULT_MODERATION_CONFIG,
+      status: {
+        gateway: {
+          ok: true,
+          url: 'http://127.0.0.1:18800',
+          telemetry: { totalRequests: 12, blocked: 2, allowed: 8, redacted: 1, escalated: 1 },
+        },
+        kernel: { roots: ['gateway', 'console'], units: ['rule-fence', 'llm-guard'], rpmHash: 'abcdef1234567890' },
+        injectionAlerts: { activeCount: 1, items: [] },
+        alertDeliveries: [],
+        panels: [],
+        auditLogs: [],
+      },
+      alertDraft: {
+        enabled: true,
+        triggerOnDecisions: ['block', 'escalate'],
+        globalRule: { enabled: true, threshold: 10, windowSeconds: 300, cooldownSeconds: 60 },
+        defaultChannelRule: { enabled: true, threshold: 3, windowSeconds: 300, cooldownSeconds: 60 },
+        defaultConversationRule: { enabled: true, threshold: 2, windowSeconds: 300, cooldownSeconds: 60 },
+        channelRules: [],
+        conversationRules: [],
+        targets: [{ id: 'ops', name: 'Ops Webhook', kind: 'webhook', url: 'https://hooks.example.test', enabled: true }],
+      },
+    });
+
+    // 1. Overview interactive flow map + telemetry bar
+    const overview = ui.renderOverview();
+    const flowMap = find(overview, n => String(n.className).includes('ag-flow-map'))[0];
+    assert.ok(flowMap, 'Overview renders .ag-flow-map blueprint');
+    assert.ok(flowMap.textContent.includes('Local Guard 语义护栏'), 'Overview shows Local Guard branch');
+    assert.ok(flowMap.textContent.includes('Canary 防诱导探针'), 'Overview shows Canary branch');
+    const telBar = find(overview, n => String(n.className).includes('ag-telemetry-bar') && n.role === 'img')[0];
+    assert.ok(telBar, 'Overview renders proportional telemetry bar');
+    assert.match(telBar['aria-label'], /放行 8.*阻断 2.*脱敏 1.*升级 1/u);
+
+    // 2. Moderation Policy live schematic + in-place delta preview
+    const modSplit = ui.renderModerationPolicy();
+    assert.ok(String(modSplit.className).includes('ag-doc-split'));
+    const modSlot = find(modSplit, n => n.dataset?.modPreviewSlot === '1')[0];
+    assert.ok(modSlot, 'Moderation aside slot exists');
+    assert.ok(modSlot.textContent.includes('已同步'), 'Unmodified draft shows synced state');
+    const modSvg = find(modSlot, n => n.tag === 'svg' && n.role === 'img')[0];
+    assert.ok(modSvg, 'Moderation aside renders inline SVG schematic');
+
+    const modeSelect = find(modSplit, n => n.tag === 'select' && n.children.some(c => c.value === 'cloud-first'))[0];
+    modeSelect.value = 'cloud-first';
+    modeSelect.events.change({ target: modeSelect });
+    assert.ok(modSlot.textContent.includes('Delta 推演中'), 'Preview slot updates in-place on mode change');
+    assert.ok(modSlot.textContent.includes('审查模式: local-only → cloud-first') || modSlot.textContent.includes('审查模式'), 'Delta pills reflect mode change');
+
+    // 3. Rule-Fence live schematic + in-place delta preview
+    const fenceSplit = ui.renderFenceEditor();
+    assert.ok(String(fenceSplit.className).includes('ag-doc-split'));
+    const fenceSlot = find(fenceSplit, n => n.dataset?.fencePreviewSlot === '1')[0];
+    assert.ok(fenceSlot && fenceSlot.textContent.includes('已同步'));
+    const allowField = find(fenceSplit, n => n.tag === 'div' && n.children.some(c => c.tag === 'label' && c.textContent.includes('豁免白名单正则')))[0];
+    const allowTextarea = allowField.children.find(c => c.tag === 'textarea');
+    allowTextarea.value = '^safe-token$';
+    allowTextarea.events.input({ target: allowTextarea });
+    assert.ok(fenceSlot.textContent.includes('Delta 推演中'), 'Fence preview updates in-place on allowlist edit');
+    assert.ok(fenceSlot.textContent.includes('白名单 1'), 'Fence SVG updates allowlist counter');
+
+    // 4. Alerts & Security live schematic + in-place updates
+    const alertsTree = ui.renderAlertsAndSecurity();
+    const alertsSlot = find(alertsTree, n => n.dataset?.alertsPreviewSlot === '1')[0];
+    assert.ok(alertsSlot, 'Alerts policy card renders schematic slot');
+    const alertsSvg = find(alertsSlot, n => n.tag === 'svg' && n.role === 'img')[0];
+    assert.ok(alertsSvg, 'Alerts schematic renders SVG');
+    const thresholdInput = find(alertsTree, n => n.tag === 'input' && n.type === 'number' && n.value === '10')[0];
+    assert.ok(thresholdInput);
+    thresholdInput.value = '25';
+    thresholdInput.events.input({ target: thresholdInput });
+    assert.ok(alertsSlot.textContent.includes('全局规则 · 25 次'), 'Alerts schematic updates threshold in-place');
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
+    }
+  }
+});

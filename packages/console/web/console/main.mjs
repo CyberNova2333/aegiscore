@@ -9,6 +9,7 @@ import {
   formatIsoTime,
   initTheme,
   supportsBrowserPasskey,
+  svgEl,
   toggleTheme,
   uint8ArrayToBase64Url,
 } from '../shared/client.mjs';
@@ -529,6 +530,488 @@ function renderAuthGate() {
 // Section 1: Overview & Pipeline
 // =========================================================================
 
+function replaceSlotChild(host, nextChild) {
+  if (!host) return;
+  if (typeof host.replaceChildren === 'function') {
+    host.replaceChildren(nextChild);
+    return;
+  }
+  while (host.firstChild && typeof host.removeChild === 'function') {
+    host.removeChild(host.firstChild);
+  }
+  if (Array.isArray(host.children) && host.children.length > 0) {
+    host.children.length = 0;
+  }
+  host.appendChild(nextChild);
+}
+
+function clipText(str, max = 16) {
+  const chars = Array.from(String(str || ''));
+  return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : chars.join('');
+}
+
+function svgNodeBox({ x, y, w, h, title, sub, badge: badgeLabel, stateCls = '', badgeCls = '', isDelta = false }) {
+  const kids = [];
+  if (isDelta) {
+    kids.push(svgEl('rect', { x: x - 4, y: y - 4, width: w + 8, height: h + 8, rx: 10, class: 'ag-svg-halo' }));
+  }
+  kids.push(svgEl('rect', { x, y, width: w, height: h, rx: 7, class: `ag-svg-node-bg ${stateCls}`.trim() }));
+  kids.push(svgEl('text', {
+    x: x + 10,
+    y: y + (sub || badgeLabel ? 19 : Math.round(h / 2) + 4),
+    class: 'ag-svg-title',
+  }, [title]));
+  if (sub) {
+    kids.push(svgEl('text', { x: x + 10, y: y + 35, class: 'ag-svg-sub' }, [sub]));
+  }
+  if (badgeLabel) {
+    kids.push(svgEl('text', {
+      x: x + 10,
+      y: y + (h >= 62 ? 52 : 48),
+      class: `ag-svg-badge ${badgeCls}`.trim(),
+    }, [badgeLabel]));
+  }
+  return svgEl('g', {}, kids);
+}
+
+function getSavedSecretKeySet(unitId) {
+  const rec = (state.secretsMeta || []).find(u => u?.unitId === unitId);
+  return new Set(Array.isArray(rec?.keys) ? rec.keys : []);
+}
+
+function requiredCredKeysForProvider(provider) {
+  if (provider === 'aliyun-green') return ['ALIYUN_ACCESS_KEY_ID', 'ALIYUN_ACCESS_KEY_SECRET'];
+  if (provider === 'tencent-tms') return ['TENCENT_SECRET_ID', 'TENCENT_SECRET_KEY'];
+  if (provider === 'baidu-aip') return ['BAIDU_API_KEY', 'BAIDU_SECRET_KEY'];
+  if (provider === 'webhook') return ['WEBHOOK_API_KEY'];
+  return ['OPENAI_API_KEY'];
+}
+
+function fallbackMatrixForProfile(profile) {
+  if (profile === 'strict') {
+    return { cloudDown: '直接阻断 (Fail-Closed)', inputDown: '全部阻断 (Block)', outputDown: '全部阻断 (Block)' };
+  }
+  if (profile === 'balanced') {
+    return { cloudDown: '本地规则降级放行', inputDown: '仅放行低风险', outputDown: '拦截高风险 / 脱敏' };
+  }
+  return { cloudDown: '本地启发式 + 告警', inputDown: '放行并标记响应头', outputDown: '局部脱敏 / 记录告警' };
+}
+
+function computeModerationDelta(savedCfg, draftCfg, savedRoutesCount = 0, draftRoutesCount = 0) {
+  const saved = savedCfg || {};
+  const draft = draftCfg || {};
+  const diffs = [];
+  const changed = new Set();
+  const push = (key, label, a, b) => {
+    const va = a === undefined || a === null || a === '' ? '—' : String(a);
+    const vb = b === undefined || b === null || b === '' ? '—' : String(b);
+    if (va !== vb) {
+      changed.add(key);
+      diffs.push({ key, label, from: va, to: vb });
+    }
+  };
+  push('enabled', 'Stage 2 开关', saved.enabled !== false ? '启用' : '停用', draft.enabled !== false ? '启用' : '停用');
+  push('mode', '审查模式', saved.mode || 'local-only', draft.mode || 'local-only');
+  push('policyProfile', '策略档位', saved.policyProfile || 'balanced', draft.policyProfile || 'balanced');
+  push('defaultScope', '默认范围', saved.defaultScope || 'combined', draft.defaultScope || 'combined');
+  push('lgKind', 'Local 类型', saved.localGuard?.kind || 'managed-python', draft.localGuard?.kind || 'managed-python');
+  push('lgModel', 'Local 模型', saved.localGuard?.model, draft.localGuard?.model);
+  push('lgEndpoint', 'Local 端点', saved.localGuard?.endpoint, draft.localGuard?.endpoint);
+  push('lgPrivate', 'Local 内网', Boolean(saved.localGuard?.allowPrivateNetwork), Boolean(draft.localGuard?.allowPrivateNetwork));
+  push('cnEnabled', 'Canary', Boolean(saved.canary?.enabled), Boolean(draft.canary?.enabled));
+  push('cnEndpoint', 'Canary 端点', saved.canary?.endpoint, draft.canary?.endpoint);
+  push('cnShadow', 'Canary 影子', Boolean(saved.canary?.shadowMode), Boolean(draft.canary?.shadowMode));
+  push('cloudOptIn', '云端 OptIn', Boolean(saved.cloudOptIn), Boolean(draft.cloudOptIn));
+  push('cloudProvider', '云厂商', saved.cloudProvider || 'openai-compat', draft.cloudProvider || 'openai-compat');
+  push('aliyunFamily', '阿里云族', saved.aliyunApiFamily || 'ai-guardrails', draft.aliyunApiFamily || 'ai-guardrails');
+  push('cloudRegion', '云区域', saved.cloudRegion, draft.cloudRegion);
+  push('cloudEndpoint', '云端点', saved.cloudEndpoint, draft.cloudEndpoint);
+  push('holdback', 'Holdback 窗口', saved.streaming?.holdbackChars ?? 160, draft.streaming?.holdbackChars ?? 160);
+  push('dedup', 'LA-1 去重', Boolean(saved.streaming?.deduplicateUpstreamHoldback), Boolean(draft.streaming?.deduplicateUpstreamHoldback));
+  push('digest', 'SC-1 摘要', Boolean(saved.streaming?.reuseInputDigest), Boolean(draft.streaming?.reuseInputDigest));
+  push('upstreamUrl', '上游代理', saved.upstreamProxy?.baseUrl, draft.upstreamProxy?.baseUrl);
+  push('escalate', '灰区动作', saved.upstreamProxy?.escalateAction || 'block', draft.upstreamProxy?.escalateAction || 'block');
+  push('mmInput', '多模态图', Boolean(saved.upstreamProxy?.allowMultimodalInputs), Boolean(draft.upstreamProxy?.allowMultimodalInputs));
+  push('toolCalls', '工具调用', Boolean(saved.upstreamProxy?.allowToolCalls), Boolean(draft.upstreamProxy?.allowToolCalls));
+  push('otlp', 'OTLP 导出', Boolean(saved.observability?.otlpExporter?.enabled), Boolean(draft.observability?.otlpExporter?.enabled));
+  push('trace', 'Traceparent', Boolean(saved.observability?.propagateTraceparent), Boolean(draft.observability?.propagateTraceparent));
+  push('routes', '路由覆盖数', savedRoutesCount, draftRoutesCount);
+  return { changed, diffs };
+}
+
+function computeFenceDelta(savedCfg, editor) {
+  const saved = savedCfg || {};
+  const draft = editor?.config || {};
+  const savedList = arr => (Array.isArray(arr) ? arr.length : 0);
+  const lineCount = txt => String(txt || '').split('\n').map(s => s.trim()).filter(Boolean).length;
+  const diffs = [];
+  const changed = new Set();
+  const push = (key, label, a, b) => {
+    const va = String(a);
+    const vb = String(b);
+    if (va !== vb) {
+      changed.add(key);
+      diffs.push({ key, label, from: va, to: vb });
+    }
+  };
+  push('enabled', '围栏开关', saved.enabled !== false ? '启用' : '停用', draft.enabled !== false ? '启用' : '停用');
+  push('holdback', 'Holdback 窗口', saved.streaming?.holdbackChars ?? 160, draft.streaming?.holdbackChars ?? 160);
+  push('secrets', '密钥检测', saved.builtinDetectors?.secrets !== false ? '开' : '关', draft.builtinDetectors?.secrets !== false ? '开' : '关');
+  push('pii', 'PII 检测', saved.builtinDetectors?.pii !== false ? '开' : '关', draft.builtinDetectors?.pii !== false ? '开' : '关');
+  push('injection', '注入检测', saved.builtinDetectors?.promptInjection !== false ? '开' : '关', draft.builtinDetectors?.promptInjection !== false ? '开' : '关');
+  push('commands', '命令检测', saved.builtinDetectors?.destructiveCommands !== false ? '开' : '关', draft.builtinDetectors?.destructiveCommands !== false ? '开' : '关');
+  push('secretAct', '密钥动作', saved.outputSecretAction || 'redact', draft.outputSecretAction || 'redact');
+  push('piiAct', 'PII 动作', saved.outputPiiAction || 'redact', draft.outputPiiAction || 'redact');
+  push('keywords', '违禁词数', savedList(saved.blockedKeywords), lineCount(editor?.keywordsText));
+  push('forbidden', '阻断正则数', savedList(saved.forbiddenPatterns), lineCount(editor?.forbiddenText));
+  push('allowlist', '白名单数', savedList(saved.allowlistPatterns), lineCount(editor?.allowlistText));
+  push('redacts', '脱敏规则数', savedList(saved.redactPatterns), Array.isArray(editor?.redactPatterns) ? editor.redactPatterns.length : 0);
+  return { changed, diffs };
+}
+
+function renderTelemetryBar(tel) {
+  const allow = Number(tel.allowed || 0);
+  const block = Number(tel.blocked || 0);
+  const redact = Number(tel.redacted || 0);
+  const escalate = Number(tel.escalated || 0);
+  const sum = allow + block + redact + escalate;
+  const pct = count => (sum > 0 ? `${Math.round((count / sum) * 100)}%` : '0%');
+  const segs = [
+    { key: 'ok', label: '放行 Allow', count: allow },
+    { key: 'danger', label: '阻断 Block', count: block },
+    { key: 'warn', label: '脱敏 Redact', count: redact },
+    { key: 'info', label: '升级 Escalate', count: escalate },
+  ];
+  return el('div', { className: 'ag-telemetry-wrap' },
+    el('div', { className: 'ag-telemetry-bar', role: 'img', 'aria-label': `裁决分布：放行 ${allow}，阻断 ${block}，脱敏 ${redact}，升级 ${escalate}` },
+      ...(sum > 0
+        ? segs.filter(s => s.count > 0).map(s => el('div', {
+            className: `ag-telemetry-seg is-${s.key}`,
+            style: { width: `${(s.count / sum) * 100}%` },
+          }))
+        : [el('div', { className: 'ag-telemetry-seg is-ok', style: { width: '100%', opacity: '0.25' } })]),
+    ),
+    el('div', { className: 'ag-meter-legend' },
+      ...segs.map(s => el('span', { className: 'ag-meter-item' },
+        el('span', { className: `ag-meter-swatch is-${s.key}` }),
+        `${s.label} ${s.count} (${pct(s.count)})`,
+      )),
+    ),
+  );
+}
+
+function renderModerationImpactPreview(savedCfg, editor) {
+  const saved = savedCfg || {};
+  const draft = editor?.config || {};
+  const savedRoutes = Object.keys(saved.perRouteOverrides || {}).length;
+  const draftRoutes = Array.isArray(editor?.routes) ? editor.routes.length : 0;
+  const { changed, diffs } = computeModerationDelta(saved, draft, savedRoutes, draftRoutes);
+
+  const stage2On = draft.enabled !== false;
+  const inputActive = stage2On && ((draft.defaultScope || 'combined') === 'combined' || draft.defaultScope === 'input-only');
+  const outputActive = stage2On && ((draft.defaultScope || 'combined') === 'combined' || draft.defaultScope === 'output-only');
+  const canaryActive = stage2On && (draft.canary?.enabled === true || draft.mode === 'guard-plus-canary');
+  const cloudRouteRequested = draft.mode === 'cloud-first' || draft.mode === 'hybrid-tiered';
+  const cloudLive = stage2On && draft.cloudOptIn === true && cloudRouteRequested;
+  const savedKeys = getSavedSecretKeySet('llm-guard');
+  const reqKeys = requiredCredKeysForProvider(draft.cloudProvider);
+  const cloudCredsMissing = reqKeys.some(k => !savedKeys.has(k));
+  const curMatrix = fallbackMatrixForProfile(draft.policyProfile || 'balanced');
+  const oldMatrix = fallbackMatrixForProfile(saved.policyProfile || 'balanced');
+
+  const schematicSvg = svgEl('svg', {
+    viewBox: '0 0 356 364',
+    className: 'ag-svg-diagram',
+    role: 'img',
+    'aria-label': 'AegisCore LLM 安全审查实时数据流拓扑示意图',
+  }, [
+    svgEl('path', { d: 'M 158 34 L 196 34', class: `ag-svg-wire ${inputActive ? 'ag-svg-wire-active' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 272 58 C 272 82, 178 76, 178 98', class: `ag-svg-wire ${stage2On ? 'ag-svg-wire-active' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 178 140 C 178 164, 58 158, 58 186', class: `ag-svg-wire ${stage2On ? 'ag-svg-wire-active' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 178 140 L 178 186', class: `ag-svg-wire ${canaryActive ? 'ag-svg-wire-active' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 178 140 C 178 164, 298 158, 298 186', class: `ag-svg-wire ${cloudLive ? 'ag-svg-wire-warn' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 58 256 C 58 282, 178 278, 178 304', class: `ag-svg-wire ${outputActive ? 'ag-svg-wire-active' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 178 256 L 178 304', class: `ag-svg-wire ${canaryActive && outputActive ? 'ag-svg-wire-active' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 298 256 C 298 282, 178 278, 178 304', class: `ag-svg-wire ${cloudLive && outputActive ? 'ag-svg-wire-warn' : 'ag-svg-wire-off'}` }),
+    svgNodeBox({
+      x: 8, y: 10, w: 150, h: 48,
+      title: '1. 入参预检',
+      sub: inputActive ? 'Input 已纳管' : '旁路（仅查输出）',
+      stateCls: inputActive ? 'is-ok' : 'is-off',
+      isDelta: changed.has('defaultScope') || changed.has('enabled'),
+    }),
+    svgNodeBox({
+      x: 198, y: 10, w: 150, h: 48,
+      title: '2. 防泄漏护栏',
+      sub: 'Rule-Fence · order: 10',
+      stateCls: state.fenceConfig?.enabled !== false ? 'is-ok' : 'is-off',
+    }),
+    svgNodeBox({
+      x: 68, y: 98, w: 220, h: 42,
+      title: '3. LLM-Guard 枢纽 (order: 50)',
+      sub: stage2On ? `${draft.mode || 'local-only'} · ${draft.policyProfile || 'balanced'}` : 'Stage 2 已停用',
+      stateCls: !stage2On ? 'is-off' : (changed.has('mode') || changed.has('policyProfile') ? 'is-warn' : 'is-active'),
+      isDelta: changed.has('mode') || changed.has('enabled') || changed.has('policyProfile'),
+    }),
+    svgNodeBox({
+      x: 6, y: 186, w: 106, h: 70,
+      title: 'Local Guard',
+      sub: clipText(draft.localGuard?.model || draft.localGuard?.kind || 'builtin', 12),
+      badge: draft.localGuard?.allowPrivateNetwork ? 'LAN 允许' : (draft.localGuard?.endpoint ? 'Local/HTTP' : '轻量规则'),
+      stateCls: stage2On ? 'is-active' : 'is-off',
+      badgeCls: draft.localGuard?.allowPrivateNetwork ? 'is-warn' : 'is-ok',
+      isDelta: changed.has('lgKind') || changed.has('lgModel') || changed.has('lgEndpoint') || changed.has('lgPrivate'),
+    }),
+    svgNodeBox({
+      x: 125, y: 186, w: 106, h: 70,
+      title: 'Canary 探针',
+      sub: canaryActive ? clipText(draft.canary?.endpoint || 'Zero-Tool', 12) : '休眠旁路',
+      badge: canaryActive ? (draft.canary?.shadowMode ? 'Shadow' : 'Zero-Tool') : '未启用',
+      stateCls: canaryActive ? 'is-active' : 'is-off',
+      badgeCls: canaryActive ? '' : 'is-muted',
+      isDelta: changed.has('cnEnabled') || changed.has('cnEndpoint') || changed.has('cnShadow'),
+    }),
+    svgNodeBox({
+      x: 244, y: 186, w: 106, h: 70,
+      title: '云端安全 API',
+      sub: cloudLive ? clipText(draft.cloudProvider || 'aliyun-green', 12) : (cloudRouteRequested ? '缺 OptIn' : '离线闭锁'),
+      badge: cloudLive ? (cloudCredsMissing ? '待配密钥' : '外发就绪') : '零出站',
+      stateCls: cloudLive ? 'is-warn' : 'is-off',
+      badgeCls: cloudLive ? 'is-warn' : 'is-ok',
+      isDelta: changed.has('cloudOptIn') || changed.has('cloudProvider') || changed.has('aliyunFamily') || changed.has('cloudRegion') || changed.has('cloudEndpoint'),
+    }),
+    svgNodeBox({
+      x: 48, y: 304, w: 260, h: 52,
+      title: '4. 输出复检与 Holdback 尾部扣留',
+      sub: outputActive ? `扣留 ${draft.streaming?.holdbackChars ?? 160} 字符 · ${draft.upstreamProxy?.escalateAction || 'block'}` : '旁路（仅入参预检）',
+      stateCls: outputActive ? 'is-ok' : 'is-off',
+      isDelta: changed.has('defaultScope') || changed.has('holdback') || changed.has('escalate') || changed.has('dedup'),
+    }),
+  ]);
+
+  return el('div', { className: 'ag-form', style: { gap: '12px' } },
+    el('div', { className: 'ag-aside-head' },
+      el('div', {},
+        el('h3', {}, '系统运行形态推演'),
+        el('p', {}, diffs.length ? `${diffs.length} 项改动将重塑高亮链路与节点` : '与当前已保存线上态一致'),
+      ),
+      diffs.length
+        ? el('span', { className: 'ag-delta-tag' }, `Delta 推演中 (${diffs.length})`)
+        : badge('已同步', 'is-ok'),
+    ),
+    schematicSvg,
+    el('div', { className: 'ag-aside-list' },
+      el('div', { className: `ag-aside-row ${curMatrix.cloudDown !== oldMatrix.cloudDown ? 'is-delta' : ''}`.trim() },
+        el('span', { className: 'ag-hint' }, '云端故障兜底'),
+        el('strong', {}, curMatrix.cloudDown),
+      ),
+      el('div', { className: `ag-aside-row ${curMatrix.inputDown !== oldMatrix.inputDown ? 'is-delta' : ''}`.trim() },
+        el('span', { className: 'ag-hint' }, '入参审查故障'),
+        el('strong', {}, curMatrix.inputDown),
+      ),
+      el('div', { className: `ag-aside-row ${curMatrix.outputDown !== oldMatrix.outputDown ? 'is-delta' : ''}`.trim() },
+        el('span', { className: 'ag-hint' }, '输出审查故障'),
+        el('strong', {}, curMatrix.outputDown),
+      ),
+      el('div', { className: `ag-aside-row ${changed.has('routes') ? 'is-delta' : ''}`.trim() },
+        el('span', { className: 'ag-hint' }, '按路由策略覆盖'),
+        el('strong', {}, `${draftRoutes} 条`),
+      ),
+      el('div', { className: `ag-aside-row ${changed.has('otlp') || changed.has('trace') ? 'is-delta' : ''}`.trim() },
+        el('span', { className: 'ag-hint' }, 'OTLP 导出 / Trace'),
+        el('strong', {}, `${draft.observability?.otlpExporter?.enabled ? 'OTLP 已开启' : 'OTLP 关闭'} · ${draft.observability?.propagateTraceparent ? 'Trace 开' : 'Trace 关'}`),
+      ),
+    ),
+    diffs.length > 0
+      ? el('div', { className: 'ag-delta-bar' },
+          el('strong', {}, `待保存配置差异 (${diffs.length} 项)`),
+          el('div', { className: 'ag-chips' },
+            ...diffs.slice(0, 5).map(d => badge(`${d.label}: ${d.from} → ${d.to}`, 'is-warn')),
+          ),
+        )
+      : null,
+  );
+}
+
+function renderFenceImpactPreview(savedCfg, editor) {
+  const draft = editor?.config || {};
+  const { changed, diffs } = computeFenceDelta(savedCfg, editor);
+  const fenceOn = draft.enabled !== false;
+  const det = draft.builtinDetectors || {};
+  const countLines = txt => String(txt || '').split('\n').map(s => s.trim()).filter(Boolean).length;
+  const kwCount = countLines(editor?.keywordsText);
+  const forbCount = countLines(editor?.forbiddenText);
+  const allowCount = countLines(editor?.allowlistText);
+  const redCount = Array.isArray(editor?.redactPatterns) ? editor.redactPatterns.length : 0;
+
+  const schematicSvg = svgEl('svg', {
+    viewBox: '0 0 356 324',
+    className: 'ag-svg-diagram',
+    role: 'img',
+    'aria-label': 'Rule-Fence 离线确定性规则围栏拓扑示意图',
+  }, [
+    svgEl('path', { d: 'M 178 46 L 178 68', class: `ag-svg-wire ${fenceOn ? 'ag-svg-wire-active' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 178 68 C 178 78, 92 70, 92 84', class: `ag-svg-wire ${fenceOn ? 'ag-svg-wire-active' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 178 68 C 178 78, 264 70, 264 84', class: `ag-svg-wire ${fenceOn ? 'ag-svg-wire-active' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 92 184 L 92 204 C 92 212, 178 206, 178 214', class: `ag-svg-wire ${fenceOn ? 'ag-svg-wire-ok' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 264 184 L 264 204 C 264 212, 178 206, 178 214', class: `ag-svg-wire ${fenceOn ? 'ag-svg-wire-ok' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 178 258 L 178 274', class: `ag-svg-wire ${fenceOn ? 'ag-svg-wire-active' : 'ag-svg-wire-off'}` }),
+    svgNodeBox({
+      x: 58, y: 6, w: 240, h: 40,
+      title: '1. 文本 / 载荷入口 (order: 10)',
+      sub: fenceOn ? 'RE2 / 安全正则沙箱已启用' : 'Rule-Fence 已停用（直通）',
+      stateCls: fenceOn ? 'is-active' : 'is-off',
+      isDelta: changed.has('enabled'),
+    }),
+    svgNodeBox({
+      x: 12, y: 84, w: 160, h: 46,
+      title: '密钥检测 (Secrets)',
+      sub: det.secrets !== false ? 'AKIA / Token / PEM / DB' : '已关闭',
+      stateCls: fenceOn && det.secrets !== false ? 'is-ok' : 'is-off',
+      isDelta: changed.has('secrets'),
+    }),
+    svgNodeBox({
+      x: 184, y: 84, w: 160, h: 46,
+      title: 'PII 检测',
+      sub: det.pii !== false ? '身份证 / 卡号 / 手机' : '已关闭',
+      stateCls: fenceOn && det.pii !== false ? 'is-ok' : 'is-off',
+      isDelta: changed.has('pii'),
+    }),
+    svgNodeBox({
+      x: 12, y: 138, w: 160, h: 46,
+      title: '提示词注入检测',
+      sub: det.promptInjection !== false ? '高置信越狱模式' : '已关闭',
+      stateCls: fenceOn && det.promptInjection !== false ? 'is-ok' : 'is-off',
+      isDelta: changed.has('injection'),
+    }),
+    svgNodeBox({
+      x: 184, y: 138, w: 160, h: 46,
+      title: '危险系统命令',
+      sub: det.destructiveCommands !== false ? 'rm -rf / curl|sh 等' : '已关闭',
+      stateCls: fenceOn && det.destructiveCommands !== false ? 'is-ok' : 'is-off',
+      isDelta: changed.has('commands'),
+    }),
+    svgNodeBox({
+      x: 18, y: 214, w: 320, h: 44,
+      title: '3. 自定义规则层',
+      sub: `词表 ${kwCount} · 阻断 ${forbCount} · 白名单 ${allowCount} · 脱敏 ${redCount}`,
+      stateCls: fenceOn ? (allowCount > 0 ? 'is-warn' : 'is-active') : 'is-off',
+      isDelta: changed.has('keywords') || changed.has('forbidden') || changed.has('allowlist') || changed.has('redacts'),
+    }),
+    svgNodeBox({
+      x: 18, y: 274, w: 320, h: 44,
+      title: '4. 输出动作与 Holdback',
+      sub: `密钥:${draft.outputSecretAction || 'redact'} · PII:${draft.outputPiiAction || 'redact'} · 扣留 ${draft.streaming?.holdbackChars ?? 160}`,
+      stateCls: fenceOn ? 'is-ok' : 'is-off',
+      isDelta: changed.has('secretAct') || changed.has('piiAct') || changed.has('holdback'),
+    }),
+  ]);
+
+  const activeBuiltinCount = [det.secrets !== false, det.pii !== false, det.promptInjection !== false, det.destructiveCommands !== false].filter(Boolean).length;
+  return el('div', { className: 'ag-form', style: { gap: '12px' } },
+    el('div', { className: 'ag-aside-head' },
+      el('div', {},
+        el('h3', {}, '围栏检测链路推演'),
+        el('p', {}, diffs.length ? `${diffs.length} 项围栏配置待保存` : '与当前已保存围栏策略一致'),
+      ),
+      diffs.length
+        ? el('span', { className: 'ag-delta-tag' }, `Delta 推演中 (${diffs.length})`)
+        : badge('已同步', 'is-ok'),
+    ),
+    schematicSvg,
+    el('div', { className: 'ag-aside-list' },
+      el('div', { className: 'ag-aside-row' },
+        el('span', { className: 'ag-hint' }, '内置检测器'),
+        el('strong', {}, `${activeBuiltinCount} / 4 开启`),
+      ),
+      el('div', { className: `ag-aside-row ${changed.has('allowlist') ? 'is-delta' : ''}`.trim() },
+        el('span', { className: 'ag-hint' }, '豁免白名单正则'),
+        el('strong', {}, `${allowCount} 条`),
+      ),
+      el('div', { className: `ag-aside-row ${changed.has('redacts') ? 'is-delta' : ''}`.trim() },
+        el('span', { className: 'ag-hint' }, '自定义脱敏规则'),
+        el('strong', {}, `${redCount} 条`),
+      ),
+      el('div', { className: `ag-aside-row ${changed.has('holdback') ? 'is-delta' : ''}`.trim() },
+        el('span', { className: 'ag-hint' }, '流式 Holdback 窗口'),
+        el('strong', {}, `${draft.streaming?.holdbackChars ?? 160} 字符`),
+      ),
+    ),
+    diffs.length > 0
+      ? el('div', { className: 'ag-delta-bar' },
+          el('strong', {}, `待保存围栏差异 (${diffs.length} 项)`),
+          el('div', { className: 'ag-chips' },
+            ...diffs.slice(0, 5).map(d => badge(`${d.label}: ${d.from} → ${d.to}`, 'is-warn')),
+          ),
+        )
+      : null,
+  );
+}
+
+function renderAlertEscalationSchematic(draft, alerts) {
+  const enabled = draft?.enabled !== false;
+  const triggers = Array.isArray(draft?.triggerOnDecisions) && draft.triggerOnDecisions.length
+    ? draft.triggerOnDecisions.join('/')
+    : 'block';
+  const gRule = draft?.globalRule || {};
+  const cRule = draft?.defaultChannelRule || {};
+  const vRule = draft?.defaultConversationRule || {};
+  const chCount = Array.isArray(draft?.channelRules) ? draft.channelRules.length : 0;
+  const cvCount = Array.isArray(draft?.conversationRules) ? draft.conversationRules.length : 0;
+  const enabledTargets = Array.isArray(draft?.targets) ? draft.targets.filter(t => t?.enabled !== false) : [];
+  const activeCount = Number(alerts?.activeCount || 0);
+
+  return svgEl('svg', {
+    viewBox: '0 0 680 128',
+    className: 'ag-svg-diagram',
+    role: 'img',
+    'aria-label': '自动阈值告警触发与投递拓扑示意图',
+  }, [
+    svgEl('path', { d: 'M 146 64 L 184 64', class: `ag-svg-wire ${enabled ? 'ag-svg-wire-active' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 184 64 C 204 64, 198 24, 218 24', class: `ag-svg-wire ${enabled && gRule.enabled !== false ? 'ag-svg-wire-active' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 184 64 L 218 64', class: `ag-svg-wire ${enabled && cRule.enabled !== false ? 'ag-svg-wire-active' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 184 64 C 204 64, 198 104, 218 104', class: `ag-svg-wire ${enabled && vRule.enabled !== false ? 'ag-svg-wire-active' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 462 24 C 482 24, 476 64, 496 64', class: `ag-svg-wire ${enabled && gRule.enabled !== false ? 'ag-svg-wire-ok' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 462 64 L 496 64', class: `ag-svg-wire ${enabled && cRule.enabled !== false ? 'ag-svg-wire-ok' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 462 104 C 482 104, 476 64, 496 64', class: `ag-svg-wire ${enabled && vRule.enabled !== false ? 'ag-svg-wire-ok' : 'ag-svg-wire-off'}` }),
+    svgEl('path', { d: 'M 496 64 L 516 64', class: `ag-svg-wire ${enabled && enabledTargets.length > 0 ? 'ag-svg-wire-warn' : 'ag-svg-wire-off'}` }),
+    svgNodeBox({
+      x: 6, y: 36, w: 140, h: 56,
+      title: '命中事件源',
+      sub: clipText(triggers, 16),
+      badge: enabled ? '计数开启' : '引擎停用',
+      stateCls: enabled ? 'is-active' : 'is-off',
+      badgeCls: enabled ? 'is-ok' : 'is-muted',
+    }),
+    svgNodeBox({
+      x: 218, y: 6, w: 244, h: 34,
+      title: `全局规则 · ${gRule.threshold ?? 10} 次 / ${gRule.windowSeconds ?? 300}s`,
+      sub: `冷却 ${gRule.cooldownSeconds ?? 60}s`,
+      stateCls: enabled && gRule.enabled !== false ? 'is-ok' : 'is-off',
+    }),
+    svgNodeBox({
+      x: 218, y: 47, w: 244, h: 34,
+      title: `默认渠道 · ${cRule.threshold ?? 3} 次 / ${cRule.windowSeconds ?? 300}s`,
+      sub: `+ ${chCount} 条专属渠道规则`,
+      stateCls: enabled && cRule.enabled !== false ? 'is-ok' : 'is-off',
+    }),
+    svgNodeBox({
+      x: 218, y: 88, w: 244, h: 34,
+      title: `默认会话 · ${vRule.threshold ?? 2} 次 / ${vRule.windowSeconds ?? 300}s`,
+      sub: `+ ${cvCount} 条专属会话规则`,
+      stateCls: enabled && vRule.enabled !== false ? 'is-ok' : 'is-off',
+    }),
+    svgNodeBox({
+      x: 516, y: 36, w: 158, h: 56,
+      title: '脱敏告警投递',
+      sub: `${enabledTargets.length} 个启用渠道目标`,
+      badge: activeCount > 0 ? `当前活跃 ${activeCount}` : '无活跃告警',
+      stateCls: activeCount > 0 ? 'is-danger' : (enabled && enabledTargets.length > 0 ? 'is-ok' : 'is-off'),
+      badgeCls: activeCount > 0 ? 'is-danger' : (enabledTargets.length > 0 ? 'is-ok' : 'is-muted'),
+    }),
+  ]);
+}
+
 function renderOverview() {
   const snap = state.status || {};
   const gw = snap.gateway || {};
@@ -579,40 +1062,54 @@ function renderOverview() {
     ),
   );
 
-  // Two-stage pipeline visualization
+  const goTab = tabId => { state.activeTab = tabId; render(); };
+  const canaryActive = modCfg.canary?.enabled === true || modCfg.mode === 'guard-plus-canary';
+  const cloudActive = modCfg.cloudOptIn === true && (modCfg.mode === 'cloud-first' || modCfg.mode === 'hybrid-tiered');
+
+  // Two-stage blueprint flow map + decision telemetry distribution
   const pipelineCard = el('div', { className: 'ag-card' },
     el('div', { className: 'ag-card-head' },
       el('div', {},
         el('h2', { className: 'ag-card-title' }, '两阶段串行审查流水线（MechanismSlot · 不可替换）'),
-        el('p', { className: 'ag-card-desc' }, '所有独立 API（/v1/inspect、/v1/moderations）与透明 LLM 反向代理（/v1/chat/completions）强制经由双隔离层顺序裁决。'),
+        el('p', { className: 'ag-card-desc' }, '所有独立 API（/v1/inspect、/v1/moderations）与透明 LLM 反向代理（/v1/chat/completions）强制经由双隔离层顺序裁决；点击节点可跳转配置。'),
       ),
       badge(gw.running ? `Gateway ${gw.url || ''}` : 'Gateway 未启动', gw.running ? 'is-ok' : 'is-warn'),
     ),
-    el('div', { className: 'ag-pipeline' },
-      el('div', { className: 'ag-pipe-node is-active' },
-        el('span', { className: 'ag-pipe-stage' }, 'Ingress · Gateway'),
-        el('span', { className: 'ag-pipe-name' }, '统一接入层'),
-        el('span', { className: 'ag-pipe-meta' }, gw.url ? `${gw.url}/v1/*` : 'REST API + OpenAI 透明代理'),
+    el('div', { className: 'ag-flow-map' },
+      el('div', { className: 'ag-flow-entry' },
+        el('button', { type: 'button', className: 'ag-flow-node is-active', onClick: () => goTab('playground') },
+          el('strong', {}, 'Ingress · 统一接入层'),
+          el('span', {}, gw.url ? `${gw.url}/v1/*` : 'REST API + OpenAI 透明代理'),
+        ),
+        el('div', { className: 'ag-flow-connector' }, '→'),
+        el('button', { type: 'button', className: `ag-flow-node ${fenceCfg.enabled !== false ? 'is-active' : 'is-off'}`, onClick: () => goTab('fence') },
+          el('strong', {}, 'Stage 1 · Rule-Fence (order: 10)'),
+          el('span', {}, fenceCfg.enabled !== false ? '密钥 / PII / 注入 / 危险命令 · 进程外隔离' : '已停用'),
+        ),
       ),
-      el('div', { className: 'ag-pipe-arrow' }, '→'),
-      el('div', { className: `ag-pipe-node ${fenceCfg.enabled !== false ? 'is-active' : ''}` },
-        el('span', { className: 'ag-pipe-stage' }, 'Stage 1 · order: 10'),
-        el('span', { className: 'ag-pipe-name' }, 'Rule-Fence 离线规则围栏'),
-        el('span', { className: 'ag-pipe-meta' }, fenceCfg.enabled !== false ? '密钥 / PII / 注入 / 危险命令 · 进程外隔离' : '已停用'),
+      el('button', { type: 'button', className: 'ag-flow-hub', onClick: () => goTab('moderation') },
+        `Stage 2 · LLM-Guard 枢纽 (${modCfg.mode || 'local-only'} · ${modCfg.policyProfile || 'balanced'})`,
       ),
-      el('div', { className: 'ag-pipe-arrow' }, '→'),
-      el('div', { className: `ag-pipe-node ${modCfg.enabled !== false ? 'is-active' : ''}` },
-        el('span', { className: 'ag-pipe-stage' }, 'Stage 2 · order: 50'),
-        el('span', { className: 'ag-pipe-name' }, 'LLM-Guard 多模态语义审查'),
-        el('span', { className: 'ag-pipe-meta' }, `模式 ${modCfg.mode || 'local-only'} · 策略 ${modCfg.policyProfile || 'balanced'}`),
+      el('div', { className: 'ag-flow-branches' },
+        el('button', { type: 'button', className: `ag-flow-node ${modCfg.enabled !== false ? 'is-active' : 'is-off'}`, onClick: () => goTab('moderation') },
+          el('strong', {}, 'Local Guard 语义护栏'),
+          el('span', {}, modCfg.localGuard?.model || modCfg.localGuard?.endpoint || '内置轻量规则评估'),
+        ),
+        el('button', { type: 'button', className: `ag-flow-node ${canaryActive ? 'is-active' : 'is-off'}`, onClick: () => goTab('moderation') },
+          el('strong', {}, 'Canary 防诱导探针'),
+          el('span', {}, canaryActive ? (modCfg.canary?.endpoint || 'Zero-Tool 已启用') : '未启用（旁路）'),
+        ),
+        el('button', { type: 'button', className: `ag-flow-node ${cloudActive ? 'is-warn' : 'is-off'}`, onClick: () => goTab('moderation') },
+          el('strong', {}, '云端安全 API 分层'),
+          el('span', {}, cloudActive ? `${modCfg.cloudProvider || 'openai-compat'} · 已授权 OptIn` : '离线闭锁（零外发）'),
+        ),
       ),
-      el('div', { className: 'ag-pipe-arrow' }, '→'),
-      el('div', { className: 'ag-pipe-node' },
-        el('span', { className: 'ag-pipe-stage' }, 'Egress · Fail-Closed'),
-        el('span', { className: 'ag-pipe-name' }, '上游转发 / 流式扣留输出'),
-        el('span', { className: 'ag-pipe-meta' }, modCfg.upstreamProxy?.baseUrl || '未配置上游 LLM 代理地址'),
+      el('div', { className: 'ag-flow-egress' },
+        el('strong', {}, `Egress · 输出复检与 Holdback (${modCfg.streaming?.holdbackChars ?? 160} 字符)`),
+        el('span', {}, modCfg.upstreamProxy?.baseUrl || '未配置上游 LLM 代理地址（独立 API 模式）'),
       ),
     ),
+    renderTelemetryBar(tel),
   );
 
   // Kernel Integrity + Mounted Units
@@ -910,6 +1407,11 @@ function renderModerationPolicy() {
     }
   };
 
+  const previewSlot = el('div', { dataset: { modPreviewSlot: '1' } }, renderModerationImpactPreview(cfg, editor));
+  const syncModerationPreview = () => {
+    replaceSlotChild(previewSlot, renderModerationImpactPreview(state.moderationConfig || cfg, editor));
+  };
+
   const formCard = el('div', { className: 'ag-card ag-form' },
     el('div', { className: 'ag-card-head' },
       el('div', {},
@@ -925,7 +1427,7 @@ function renderModerationPolicy() {
         el('select', {
           className: 'ag-select',
           value: draft.mode,
-          onChange: e => { draft.mode = e.target.value; },
+          onChange: e => { draft.mode = e.target.value; syncModerationPreview(); },
         },
           el('option', { value: 'local-only', selected: draft.mode === 'local-only' }, 'local-only · 纯本机离线'),
           el('option', { value: 'guard-plus-canary', selected: draft.mode === 'guard-plus-canary' }, 'guard-plus-canary · 护栏+金丝雀'),
@@ -947,6 +1449,7 @@ function renderModerationPolicy() {
                 onAllFailedOutput: 'block',
               };
             }
+            syncModerationPreview();
           },
         },
           el('option', { value: 'strict', selected: draft.policyProfile === 'strict' }, 'strict · 全量 Fail-Closed'),
@@ -959,7 +1462,7 @@ function renderModerationPolicy() {
         el('select', {
           className: 'ag-select',
           value: draft.defaultScope,
-          onChange: e => { draft.defaultScope = e.target.value; },
+          onChange: e => { draft.defaultScope = e.target.value; syncModerationPreview(); },
         },
           el('option', { value: 'combined', selected: draft.defaultScope === 'combined' }, 'combined · 输入与输出双向'),
           el('option', { value: 'input-only', selected: draft.defaultScope === 'input-only' }, 'input-only · 仅用户输入'),
@@ -969,7 +1472,7 @@ function renderModerationPolicy() {
     ),
 
     el('label', { className: 'ag-check' },
-      el('input', { type: 'checkbox', checked: draft.enabled !== false, onChange: e => { draft.enabled = e.target.checked; } }),
+      el('input', { type: 'checkbox', checked: draft.enabled !== false, onChange: e => { draft.enabled = e.target.checked; syncModerationPreview(); } }),
       '启用 Stage 2 多模态 LLM-Guard 语义审查引擎',
     ),
 
@@ -981,7 +1484,7 @@ function renderModerationPolicy() {
         el('select', {
           className: 'ag-select',
           value: draft.localGuard.kind,
-          onChange: e => { draft.localGuard.kind = e.target.value; },
+          onChange: e => { draft.localGuard.kind = e.target.value; syncModerationPreview(); },
         },
           el('option', { value: 'http', selected: draft.localGuard.kind === 'http' }, 'http · OpenAI 兼容端点'),
           el('option', { value: 'ollama', selected: draft.localGuard.kind === 'ollama' }, 'ollama · 本机/局域网 Ollama'),
@@ -993,7 +1496,7 @@ function renderModerationPolicy() {
         el('input', {
           className: 'ag-input ag-mono',
           value: draft.localGuard.model || '',
-          onInput: e => { draft.localGuard.model = e.target.value; },
+          onInput: e => { draft.localGuard.model = e.target.value; syncModerationPreview(); },
         }),
       ),
       el('div', { className: 'ag-field' },
@@ -1002,7 +1505,7 @@ function renderModerationPolicy() {
           className: 'ag-input ag-mono',
           placeholder: 'http://127.0.0.1:11434',
           value: draft.localGuard.endpoint || '',
-          onInput: e => { draft.localGuard.endpoint = e.target.value.trim() || null; },
+          onInput: e => { draft.localGuard.endpoint = e.target.value.trim() || null; syncModerationPreview(); },
         }),
       ),
       el('div', { className: 'ag-field' },
@@ -1011,21 +1514,21 @@ function renderModerationPolicy() {
           className: 'ag-input ag-mono',
           placeholder: 'http://127.0.0.1:11434（留空不调用外部探针）',
           value: draft.canary.endpoint || '',
-          onInput: e => { draft.canary.endpoint = e.target.value.trim() || null; },
+          onInput: e => { draft.canary.endpoint = e.target.value.trim() || null; syncModerationPreview(); },
         }),
       ),
     ),
     el('div', { className: 'ag-btn-row' },
       el('label', { className: 'ag-check' },
-        el('input', { type: 'checkbox', checked: draft.localGuard.allowPrivateNetwork === true, onChange: e => { draft.localGuard.allowPrivateNetwork = e.target.checked; } }),
+        el('input', { type: 'checkbox', checked: draft.localGuard.allowPrivateNetwork === true, onChange: e => { draft.localGuard.allowPrivateNetwork = e.target.checked; syncModerationPreview(); } }),
         '允许 Local Guard 访问授权内网地址',
       ),
       el('label', { className: 'ag-check' },
-        el('input', { type: 'checkbox', checked: draft.canary.enabled === true, onChange: e => { draft.canary.enabled = e.target.checked; } }),
+        el('input', { type: 'checkbox', checked: draft.canary.enabled === true, onChange: e => { draft.canary.enabled = e.target.checked; syncModerationPreview(); } }),
         '启用 Zero-Tool 金丝雀防诱导探针',
       ),
       el('label', { className: 'ag-check' },
-        el('input', { type: 'checkbox', checked: draft.canary.shadowMode === true, onChange: e => { draft.canary.shadowMode = e.target.checked; } }),
+        el('input', { type: 'checkbox', checked: draft.canary.shadowMode === true, onChange: e => { draft.canary.shadowMode = e.target.checked; syncModerationPreview(); } }),
         'Canary 影子模式（仅记录与升级，不直接阻断）',
       ),
     ),
@@ -1039,7 +1542,7 @@ function renderModerationPolicy() {
           className: 'ag-input ag-mono',
           placeholder: 'https://api.openai.com/v1 或 http://127.0.0.1:11434/v1',
           value: draft.upstreamProxy.baseUrl || '',
-          onInput: e => { draft.upstreamProxy.baseUrl = e.target.value.trim() || null; },
+          onInput: e => { draft.upstreamProxy.baseUrl = e.target.value.trim() || null; syncModerationPreview(); },
         }),
       ),
       el('div', { className: 'ag-field' },
@@ -1047,7 +1550,7 @@ function renderModerationPolicy() {
         el('select', {
           className: 'ag-select',
           value: draft.upstreamProxy.escalateAction,
-          onChange: e => { draft.upstreamProxy.escalateAction = e.target.value; },
+          onChange: e => { draft.upstreamProxy.escalateAction = e.target.value; syncModerationPreview(); },
         },
           el('option', { value: 'block', selected: draft.upstreamProxy.escalateAction === 'block' }, 'block · Fail-Closed 阻断'),
           el('option', { value: 'allow-with-header', selected: draft.upstreamProxy.escalateAction === 'allow-with-header' }, 'allow-with-header · 放行并附带审计响应头'),
@@ -1056,19 +1559,19 @@ function renderModerationPolicy() {
     ),
     el('div', { className: 'ag-btn-row' },
       el('label', { className: 'ag-check' },
-        el('input', { type: 'checkbox', checked: draft.upstreamProxy.allowLoopbackHttp === true, onChange: e => { draft.upstreamProxy.allowLoopbackHttp = e.target.checked; } }),
+        el('input', { type: 'checkbox', checked: draft.upstreamProxy.allowLoopbackHttp === true, onChange: e => { draft.upstreamProxy.allowLoopbackHttp = e.target.checked; syncModerationPreview(); } }),
         '允许代理至本机环回 http://（例如本地 Ollama / vLLM）',
       ),
       el('label', { className: 'ag-check' },
-        el('input', { type: 'checkbox', checked: draft.upstreamProxy.allowPrivateNetwork === true, onChange: e => { draft.upstreamProxy.allowPrivateNetwork = e.target.checked; } }),
+        el('input', { type: 'checkbox', checked: draft.upstreamProxy.allowPrivateNetwork === true, onChange: e => { draft.upstreamProxy.allowPrivateNetwork = e.target.checked; syncModerationPreview(); } }),
         '允许代理至授权内网主机',
       ),
       el('label', { className: 'ag-check' },
-        el('input', { type: 'checkbox', checked: draft.upstreamProxy.allowMultimodalInputs === true, onChange: e => { draft.upstreamProxy.allowMultimodalInputs = e.target.checked; } }),
+        el('input', { type: 'checkbox', checked: draft.upstreamProxy.allowMultimodalInputs === true, onChange: e => { draft.upstreamProxy.allowMultimodalInputs = e.target.checked; syncModerationPreview(); } }),
         '允许受控内联光栅图（PNG/JPEG/GIF/WebP，最多 4 张、单张 ≤ 4 MiB，经完整解码审查后透传上游）',
       ),
       el('label', { className: 'ag-check' },
-        el('input', { type: 'checkbox', checked: draft.upstreamProxy.allowToolCalls === true, onChange: e => { draft.upstreamProxy.allowToolCalls = e.target.checked; } }),
+        el('input', { type: 'checkbox', checked: draft.upstreamProxy.allowToolCalls === true, onChange: e => { draft.upstreamProxy.allowToolCalls = e.target.checked; syncModerationPreview(); } }),
         '允许受控工具调用（非流式；工具定义、历史调用与结果全部纳入两阶段审查）',
       ),
       el('label', { className: 'ag-check' },
@@ -1081,11 +1584,11 @@ function renderModerationPolicy() {
     el('h3', { className: 'ag-card-title' }, '流式扣留与云端 API 分层'),
     el('p', { className: 'ag-hint' }, '草稿在切换页面、主题和刷新状态时保留；点击保存后才会热生效。'),
     el('label', { className: 'ag-check' },
-      el('input', { type: 'checkbox', checked: draft.streaming.deduplicateUpstreamHoldback === true, onChange: e => { draft.streaming.deduplicateUpstreamHoldback = e.target.checked; } }),
+      el('input', { type: 'checkbox', checked: draft.streaming.deduplicateUpstreamHoldback === true, onChange: e => { draft.streaming.deduplicateUpstreamHoldback = e.target.checked; syncModerationPreview(); } }),
       '扣留去重（LA-1 共享前瞻）：开启后 Stage 1 的扣留尾部快照并入每轮 Stage 2 检查范围（检查范围只增不减），并按快照长度收缩有效扣留窗口；快照为只读提示，绝不作为放行依据。',
     ),
     el('label', { className: 'ag-check' },
-      el('input', { type: 'checkbox', checked: draft.streaming.reuseInputDigest === true, onChange: e => { draft.streaming.reuseInputDigest = e.target.checked; } }),
+      el('input', { type: 'checkbox', checked: draft.streaming.reuseInputDigest === true, onChange: e => { draft.streaming.reuseInputDigest = e.target.checked; syncModerationPreview(); } }),
       '跨轮输入摘要引用（SC-1）：首个 combined 轮注册完整输入摘要，后续轮仅传引用；引用丢失同轮自动回退重注册，重试失败一律 Fail-Closed 阻断。',
     ),
     el('div', { className: 'ag-grid-3' },
@@ -1097,7 +1600,7 @@ function renderModerationPolicy() {
           min: 32,
           max: 2048,
           value: String(draft.streaming.holdbackChars),
-          onInput: e => { draft.streaming.holdbackChars = Number(e.target.value) || 160; },
+          onInput: e => { draft.streaming.holdbackChars = Number(e.target.value) || 160; syncModerationPreview(); },
         }),
       ),
       el('div', { className: 'ag-field' },
@@ -1111,7 +1614,7 @@ function renderModerationPolicy() {
             min: 0,
             max: 1,
             value: String(draft.thresholds.grayZoneLow),
-            onInput: e => { draft.thresholds.grayZoneLow = Number(e.target.value); },
+            onInput: e => { draft.thresholds.grayZoneLow = Number(e.target.value); syncModerationPreview(); },
           }),
           el('span', {}, '—'),
           el('input', {
@@ -1122,7 +1625,7 @@ function renderModerationPolicy() {
             min: 0,
             max: 1,
             value: String(draft.thresholds.grayZoneHigh),
-            onInput: e => { draft.thresholds.grayZoneHigh = Number(e.target.value); },
+            onInput: e => { draft.thresholds.grayZoneHigh = Number(e.target.value); syncModerationPreview(); },
           }),
         ),
       ),
@@ -1131,7 +1634,7 @@ function renderModerationPolicy() {
         el('select', {
           className: 'ag-select',
           value: draft.cloudProvider,
-          onChange: e => { draft.cloudProvider = e.target.value; },
+          onChange: e => { draft.cloudProvider = e.target.value; syncModerationPreview(); },
         },
           el('option', { value: 'openai-compat', selected: draft.cloudProvider === 'openai-compat' }, 'openai-compat · OpenAI 兼容'),
           el('option', { value: 'webhook', selected: draft.cloudProvider === 'webhook' }, 'webhook · 自定义 HTTPS Webhook'),
@@ -1145,11 +1648,11 @@ function renderModerationPolicy() {
     el('h3', { className: 'ag-card-title' }, '可观测性导出（OTLP 与追踪上下文，默认关闭）'),
     el('p', { className: 'ag-hint' }, 'OTLP 导出复用 LLM 反代的安全出站管线（DNS 固定、blockedOrigins、TLS 1.3 + X25519MLKEM768）；Collector 位于环回 http:// 时须显式允许环回。Bearer 令牌存「gateway-observability」密钥库单元（如 OTLP_AUTH_TOKEN），明文不落配置文件。'),
     el('label', { className: 'ag-check' },
-      el('input', { type: 'checkbox', checked: draft.observability.otlpExporter.enabled === true, onChange: e => { draft.observability.otlpExporter.enabled = e.target.checked; } }),
+      el('input', { type: 'checkbox', checked: draft.observability.otlpExporter.enabled === true, onChange: e => { draft.observability.otlpExporter.enabled = e.target.checked; syncModerationPreview(); } }),
       '启用 OTLP/HTTP JSON 指标导出（与 /v1/metrics 同源快照，运行期开启即刻生效）',
     ),
     el('label', { className: 'ag-check' },
-      el('input', { type: 'checkbox', checked: draft.observability.propagateTraceparent === true, onChange: e => { draft.observability.propagateTraceparent = e.target.checked; } }),
+      el('input', { type: 'checkbox', checked: draft.observability.propagateTraceparent === true, onChange: e => { draft.observability.propagateTraceparent = e.target.checked; syncModerationPreview(); } }),
       'W3C traceparent 传播（合法头以 X-Aegis-Trace-Id 回显并原样透传上游；不写入审计与审查载荷）',
     ),
     el('div', { className: 'ag-grid-3' },
@@ -1160,7 +1663,7 @@ function renderModerationPolicy() {
           type: 'text',
           placeholder: 'https://collector.internal:4318',
           value: draft.observability.otlpExporter.endpoint || '',
-          onInput: e => { draft.observability.otlpExporter.endpoint = e.target.value.trim() || null; },
+          onInput: e => { draft.observability.otlpExporter.endpoint = e.target.value.trim() || null; syncModerationPreview(); },
         }),
       ),
       el('div', { className: 'ag-field' },
@@ -1171,7 +1674,7 @@ function renderModerationPolicy() {
           min: 5000,
           max: 3600000,
           value: String(draft.observability.otlpExporter.intervalMs),
-          onInput: e => { draft.observability.otlpExporter.intervalMs = Number(e.target.value) || 15000; },
+          onInput: e => { draft.observability.otlpExporter.intervalMs = Number(e.target.value) || 15000; syncModerationPreview(); },
         }),
       ),
       el('div', { className: 'ag-field' },
@@ -1182,7 +1685,7 @@ function renderModerationPolicy() {
           min: 1000,
           max: 30000,
           value: String(draft.observability.otlpExporter.timeoutMs),
-          onInput: e => { draft.observability.otlpExporter.timeoutMs = Number(e.target.value) || 5000; },
+          onInput: e => { draft.observability.otlpExporter.timeoutMs = Number(e.target.value) || 5000; syncModerationPreview(); },
         }),
       ),
     ),
@@ -1194,15 +1697,15 @@ function renderModerationPolicy() {
           type: 'text',
           placeholder: 'OTLP_AUTH_TOKEN',
           value: draft.observability.otlpExporter.authTokenSecret || '',
-          onInput: e => { draft.observability.otlpExporter.authTokenSecret = e.target.value.trim() || null; },
+          onInput: e => { draft.observability.otlpExporter.authTokenSecret = e.target.value.trim() || null; syncModerationPreview(); },
         }),
       ),
       el('label', { className: 'ag-check' },
-        el('input', { type: 'checkbox', checked: draft.observability.otlpExporter.allowLoopbackHttp === true, onChange: e => { draft.observability.otlpExporter.allowLoopbackHttp = e.target.checked; } }),
+        el('input', { type: 'checkbox', checked: draft.observability.otlpExporter.allowLoopbackHttp === true, onChange: e => { draft.observability.otlpExporter.allowLoopbackHttp = e.target.checked; syncModerationPreview(); } }),
         '允许环回 http:// Collector',
       ),
       el('label', { className: 'ag-check' },
-        el('input', { type: 'checkbox', checked: draft.observability.otlpExporter.allowPrivateNetwork === true, onChange: e => { draft.observability.otlpExporter.allowPrivateNetwork = e.target.checked; } }),
+        el('input', { type: 'checkbox', checked: draft.observability.otlpExporter.allowPrivateNetwork === true, onChange: e => { draft.observability.otlpExporter.allowPrivateNetwork = e.target.checked; syncModerationPreview(); } }),
         '允许私网地址 Collector（谨慎）',
       ),
     ),
@@ -1211,7 +1714,7 @@ function renderModerationPolicy() {
         el('label', { className: 'ag-label' }, '阿里云审核方案'),
         el('select', {
           className: 'ag-select', value: draft.aliyunApiFamily,
-          onChange: e => { draft.aliyunApiFamily = e.target.value; },
+          onChange: e => { draft.aliyunApiFamily = e.target.value; syncModerationPreview(); },
         },
           el('option', { value: 'content-security', selected: draft.aliyunApiFamily === 'content-security' }, '内容安全增强版 · 文本 PLUS + 图片'),
           el('option', { value: 'ai-guardrails', selected: draft.aliyunApiFamily === 'ai-guardrails' }, 'AI 安全护栏 · 文本 + 图片 / 图文'),
@@ -1224,7 +1727,7 @@ function renderModerationPolicy() {
           className: 'ag-input ag-mono',
           placeholder: 'https://api.openai.com/v1/moderations',
           value: draft.cloudEndpoint || '',
-          onInput: e => { draft.cloudEndpoint = e.target.value.trim() || null; },
+          onInput: e => { draft.cloudEndpoint = e.target.value.trim() || null; syncModerationPreview(); },
         }),
       ),
       el('div', { className: 'ag-field' },
@@ -1233,12 +1736,12 @@ function renderModerationPolicy() {
           className: 'ag-input ag-mono',
           placeholder: 'cn-shanghai',
           value: draft.cloudRegion || '',
-          onInput: e => { draft.cloudRegion = e.target.value.trim() || null; },
+          onInput: e => { draft.cloudRegion = e.target.value.trim() || null; syncModerationPreview(); },
         }),
       ),
     ),
     el('label', { className: 'ag-check' },
-      el('input', { type: 'checkbox', checked: draft.cloudOptIn === true, onChange: e => { draft.cloudOptIn = e.target.checked; } }),
+      el('input', { type: 'checkbox', checked: draft.cloudOptIn === true, onChange: e => { draft.cloudOptIn = e.target.checked; syncModerationPreview(); } }),
       '显式同意向外部云端审查 API 发送脱敏/待检内容 (cloudOptIn)',
     ),
     el('hr', { className: 'ag-divider' }),
@@ -1375,7 +1878,10 @@ function renderModerationPolicy() {
         ),
   );
 
-  return el('div', { className: 'ag-form' }, formCard, ollamaCard);
+  return el('div', { className: 'ag-doc-split' },
+    el('div', { className: 'ag-doc-main ag-form' }, formCard, ollamaCard),
+    el('aside', { className: 'ag-doc-aside' }, previewSlot),
+  );
 }
 
 // =========================================================================
@@ -1411,7 +1917,12 @@ function renderFenceEditor() {
     }
   };
 
-  return el('div', { className: 'ag-card ag-form' },
+  const fencePreviewSlot = el('div', { dataset: { fencePreviewSlot: '1' } }, renderFenceImpactPreview(cfg, editor));
+  const syncFencePreview = () => {
+    replaceSlotChild(fencePreviewSlot, renderFenceImpactPreview(state.fenceConfig || cfg, editor));
+  };
+
+  const fenceCard = el('div', { className: 'ag-card ag-form' },
     el('div', { className: 'ag-card-head' },
       el('div', {},
         el('h2', { className: 'ag-card-title' }, '离线确定性规则围栏 (Stage 1 · order: 10)'),
@@ -1425,7 +1936,7 @@ function renderFenceEditor() {
       : null,
 
     el('label', { className: 'ag-check' },
-      el('input', { type: 'checkbox', checked: draft.enabled !== false, onChange: e => { draft.enabled = e.target.checked; } }),
+      el('input', { type: 'checkbox', checked: draft.enabled !== false, onChange: e => { draft.enabled = e.target.checked; syncFencePreview(); } }),
       '启用离线规则围栏',
     ),
     el('div', { className: 'ag-field' },
@@ -1433,26 +1944,26 @@ function renderFenceEditor() {
       el('input', {
         className: 'ag-input ag-mono', type: 'number', min: 32, max: 2048,
         value: String(draft.streaming?.holdbackChars ?? 160),
-        onInput: e => { draft.streaming = { ...(draft.streaming || {}), holdbackChars: Number(e.target.value) }; },
+        onInput: e => { draft.streaming = { ...(draft.streaming || {}), holdbackChars: Number(e.target.value) }; syncFencePreview(); },
       }),
       el('p', { className: 'ag-hint' }, '草稿在切换页面、主题和刷新状态时保留；保存后生效。'),
     ),
 
     el('div', { className: 'ag-grid-2' },
       el('label', { className: 'ag-check' },
-        el('input', { type: 'checkbox', checked: draft.builtinDetectors.secrets !== false, onChange: e => { draft.builtinDetectors.secrets = e.target.checked; } }),
+        el('input', { type: 'checkbox', checked: draft.builtinDetectors.secrets !== false, onChange: e => { draft.builtinDetectors.secrets = e.target.checked; syncFencePreview(); } }),
         '内置密钥与凭据检测（AWS / OpenAI / GitHub / PEM / DB URI）',
       ),
       el('label', { className: 'ag-check' },
-        el('input', { type: 'checkbox', checked: draft.builtinDetectors.pii !== false, onChange: e => { draft.builtinDetectors.pii = e.target.checked; } }),
+        el('input', { type: 'checkbox', checked: draft.builtinDetectors.pii !== false, onChange: e => { draft.builtinDetectors.pii = e.target.checked; syncFencePreview(); } }),
         '内置 PII 个人敏感信息检测（GB 11643-1999 身份证 / Luhn 卡号 / 手机号）',
       ),
       el('label', { className: 'ag-check' },
-        el('input', { type: 'checkbox', checked: draft.builtinDetectors.promptInjection !== false, onChange: e => { draft.builtinDetectors.promptInjection = e.target.checked; } }),
+        el('input', { type: 'checkbox', checked: draft.builtinDetectors.promptInjection !== false, onChange: e => { draft.builtinDetectors.promptInjection = e.target.checked; syncFencePreview(); } }),
         '内置高置信提示词注入与越狱模式检测',
       ),
       el('label', { className: 'ag-check' },
-        el('input', { type: 'checkbox', checked: draft.builtinDetectors.destructiveCommands !== false, onChange: e => { draft.builtinDetectors.destructiveCommands = e.target.checked; } }),
+        el('input', { type: 'checkbox', checked: draft.builtinDetectors.destructiveCommands !== false, onChange: e => { draft.builtinDetectors.destructiveCommands = e.target.checked; syncFencePreview(); } }),
         '内置破坏性系统命令检测（rm -rf / curl|sh 等）',
       ),
     ),
@@ -1463,7 +1974,7 @@ function renderFenceEditor() {
         el('select', {
           className: 'ag-select',
           value: draft.outputSecretAction,
-          onChange: e => { draft.outputSecretAction = e.target.value; },
+          onChange: e => { draft.outputSecretAction = e.target.value; syncFencePreview(); },
         },
           el('option', { value: 'redact', selected: draft.outputSecretAction === 'redact' }, 'redact · 自动脱敏并放行'),
           el('option', { value: 'block', selected: draft.outputSecretAction === 'block' }, 'block · 直接阻断输出'),
@@ -1474,7 +1985,7 @@ function renderFenceEditor() {
         el('select', {
           className: 'ag-select',
           value: draft.outputPiiAction,
-          onChange: e => { draft.outputPiiAction = e.target.value; },
+          onChange: e => { draft.outputPiiAction = e.target.value; syncFencePreview(); },
         },
           el('option', { value: 'redact', selected: draft.outputPiiAction === 'redact' }, 'redact · 自动脱敏并放行'),
           el('option', { value: 'block', selected: draft.outputPiiAction === 'block' }, 'block · 直接阻断输出'),
@@ -1485,15 +1996,15 @@ function renderFenceEditor() {
     el('div', { className: 'ag-grid-2' },
       el('div', { className: 'ag-field' },
         el('label', { className: 'ag-label' }, '自定义违禁词表 (blockedKeywords，每行一条)'),
-        el('textarea', { className: 'ag-textarea', value: editor.keywordsText, onInput: e => { editor.keywordsText = e.target.value; } }),
+        el('textarea', { className: 'ag-textarea', value: editor.keywordsText, onInput: e => { editor.keywordsText = e.target.value; syncFencePreview(); } }),
       ),
       el('div', { className: 'ag-field' },
         el('label', { className: 'ag-label' }, '自定义阻断正则 (forbiddenPatterns，每行一条)'),
-        el('textarea', { className: 'ag-textarea', value: editor.forbiddenText, onInput: e => { editor.forbiddenText = e.target.value; } }),
+        el('textarea', { className: 'ag-textarea', value: editor.forbiddenText, onInput: e => { editor.forbiddenText = e.target.value; syncFencePreview(); } }),
       ),
       el('div', { className: 'ag-field' },
         el('label', { className: 'ag-label' }, '豁免白名单正则 (allowlistPatterns，每行一条)'),
-        el('textarea', { className: 'ag-textarea', value: editor.allowlistText, onInput: e => { editor.allowlistText = e.target.value; } }),
+        el('textarea', { className: 'ag-textarea', value: editor.allowlistText, onInput: e => { editor.allowlistText = e.target.value; syncFencePreview(); } }),
       ),
     ),
     el('h3', { className: 'ag-card-title' }, '自定义脱敏规则'),
@@ -1501,11 +2012,11 @@ function renderFenceEditor() {
     ...editor.redactPatterns.map((row, index) => el('div', { className: 'ag-card ag-form' },
       el('div', { className: 'ag-grid-3' },
         el('div', { className: 'ag-field' }, el('label', { className: 'ag-label' }, '匹配正则'),
-          el('input', { className: 'ag-input ag-mono', value: row.pattern, onInput: e => { row.pattern = e.target.value; } })),
+          el('input', { className: 'ag-input ag-mono', value: row.pattern, onInput: e => { row.pattern = e.target.value; syncFencePreview(); } })),
         el('div', { className: 'ag-field' }, el('label', { className: 'ag-label' }, '替换文本'),
-          el('input', { className: 'ag-input ag-mono', value: row.replacement, onInput: e => { row.replacement = e.target.value; } })),
+          el('input', { className: 'ag-input ag-mono', value: row.replacement, onInput: e => { row.replacement = e.target.value; syncFencePreview(); } })),
         el('div', { className: 'ag-field' }, el('label', { className: 'ag-label' }, '规则 ID（可留空）'),
-          el('input', { className: 'ag-input ag-mono', value: row.ruleId, onInput: e => { row.ruleId = e.target.value; } })),
+          el('input', { className: 'ag-input ag-mono', value: row.ruleId, onInput: e => { row.ruleId = e.target.value; syncFencePreview(); } })),
       ),
       el('button', { type: 'button', className: 'ag-btn ag-btn-sm ag-btn-danger', onClick: () => { editor.redactPatterns.splice(index, 1); render(); } }, '删除规则'),
     )),
@@ -1514,6 +2025,11 @@ function renderFenceEditor() {
       el('button', { type: 'button', className: 'ag-btn', onClick: () => { state.fenceDraft = createFenceEditorDraft(state.fenceConfig); render(); } }, '放弃草稿，恢复已保存配置'),
       el('button', { type: 'button', className: 'ag-btn ag-btn-primary', disabled: state.fenceSaving, onClick: saveFence }, '保存围栏配置'),
     ),
+  );
+
+  return el('div', { className: 'ag-doc-split' },
+    el('div', { className: 'ag-doc-main' }, fenceCard),
+    el('aside', { className: 'ag-doc-aside' }, fencePreviewSlot),
   );
 }
 
@@ -1737,11 +2253,19 @@ function renderAlertsAndSecurity() {
     }
   };
 
+  const alertsPreviewSlot = draft
+    ? el('div', { dataset: { alertsPreviewSlot: '1' } }, renderAlertEscalationSchematic(draft, alerts))
+    : null;
+  const syncAlertsPreview = () => {
+    if (!alertsPreviewSlot || !draft) return;
+    replaceSlotChild(alertsPreviewSlot, renderAlertEscalationSchematic(draft, state.status?.injectionAlerts || alerts));
+  };
+
   const renderBaseRuleRow = (title, ruleObj) => el('div', { className: 'ag-kv-item ag-form', style: { gap: '8px' } },
     el('div', { className: 'ag-btn-row', style: { justifyContent: 'space-between' } },
       el('strong', {}, title),
       el('label', { className: 'ag-check' },
-        el('input', { type: 'checkbox', checked: ruleObj.enabled !== false, onChange: e => { ruleObj.enabled = e.target.checked; } }),
+        el('input', { type: 'checkbox', checked: ruleObj.enabled !== false, onChange: e => { ruleObj.enabled = e.target.checked; syncAlertsPreview(); } }),
         '启用',
       ),
     ),
@@ -1754,7 +2278,7 @@ function renderAlertsAndSecurity() {
           min: 1,
           max: 10000,
           value: String(ruleObj.threshold),
-          onInput: e => { ruleObj.threshold = Number(e.target.value) || 1; },
+          onInput: e => { ruleObj.threshold = Number(e.target.value) || 1; syncAlertsPreview(); },
         }),
       ),
       el('div', { className: 'ag-field' },
@@ -1765,7 +2289,7 @@ function renderAlertsAndSecurity() {
           min: 10,
           max: 86400,
           value: String(ruleObj.windowSeconds),
-          onInput: e => { ruleObj.windowSeconds = Number(e.target.value) || 600; },
+          onInput: e => { ruleObj.windowSeconds = Number(e.target.value) || 600; syncAlertsPreview(); },
         }),
       ),
       el('div', { className: 'ag-field' },
@@ -1776,7 +2300,7 @@ function renderAlertsAndSecurity() {
           min: 0,
           max: 86400,
           value: String(ruleObj.cooldownSeconds),
-          onInput: e => { ruleObj.cooldownSeconds = Number(e.target.value) || 0; },
+          onInput: e => { ruleObj.cooldownSeconds = Number(e.target.value) || 0; syncAlertsPreview(); },
         }),
       ),
     ),
@@ -1794,9 +2318,10 @@ function renderAlertsAndSecurity() {
             el('button', { type: 'button', className: 'ag-btn ag-btn-primary', onClick: saveAlertConfig }, '保存告警策略'),
           ),
         ),
+        alertsPreviewSlot,
         el('div', { className: 'ag-btn-row' },
           el('label', { className: 'ag-check' },
-            el('input', { type: 'checkbox', checked: draft.enabled !== false, onChange: e => { draft.enabled = e.target.checked; } }),
+            el('input', { type: 'checkbox', checked: draft.enabled !== false, onChange: e => { draft.enabled = e.target.checked; syncAlertsPreview(); } }),
             '启用自动阈值告警引擎',
           ),
           ...['block', 'escalate', 'redact'].map(dec => el('label', { className: 'ag-check' },

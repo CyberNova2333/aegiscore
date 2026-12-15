@@ -50,6 +50,29 @@
     for (const child of children) appendItem(child);
     return node;
   }
+  function svgEl(tag, attrs = {}, children = []) {
+    const node = typeof document.createElementNS === "function" ? document.createElementNS("http://www.w3.org/2000/svg", tag) : document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v === void 0 || v === null || v === false) continue;
+      const attrName = k === "className" ? "class" : k;
+      node.setAttribute(attrName, v === true ? "" : String(v));
+    }
+    const appendItem = (item) => {
+      if (item === void 0 || item === null || item === false) return;
+      if (Array.isArray(item)) {
+        for (const sub of item) appendItem(sub);
+        return;
+      }
+      if (item instanceof Node) node.appendChild(item);
+      else node.appendChild(document.createTextNode(String(item)));
+    };
+    if (Array.isArray(children)) {
+      for (const child of children) appendItem(child);
+    } else {
+      appendItem(children);
+    }
+    return node;
+  }
   function formatIsoTime(iso) {
     if (!iso) return "\u2014";
     const d = new Date(iso);
@@ -853,6 +876,565 @@
     }
     return el("div", { className: "ag-auth-page" }, card);
   }
+  function replaceSlotChild(host, nextChild) {
+    if (!host) return;
+    if (typeof host.replaceChildren === "function") {
+      host.replaceChildren(nextChild);
+      return;
+    }
+    while (host.firstChild && typeof host.removeChild === "function") {
+      host.removeChild(host.firstChild);
+    }
+    if (Array.isArray(host.children) && host.children.length > 0) {
+      host.children.length = 0;
+    }
+    host.appendChild(nextChild);
+  }
+  function clipText(str, max = 16) {
+    const chars = Array.from(String(str || ""));
+    return chars.length > max ? `${chars.slice(0, max - 1).join("")}\u2026` : chars.join("");
+  }
+  function svgNodeBox({ x, y, w, h, title, sub, badge: badgeLabel, stateCls = "", badgeCls = "", isDelta = false }) {
+    const kids = [];
+    if (isDelta) {
+      kids.push(svgEl("rect", { x: x - 4, y: y - 4, width: w + 8, height: h + 8, rx: 10, class: "ag-svg-halo" }));
+    }
+    kids.push(svgEl("rect", { x, y, width: w, height: h, rx: 7, class: `ag-svg-node-bg ${stateCls}`.trim() }));
+    kids.push(svgEl("text", {
+      x: x + 10,
+      y: y + (sub || badgeLabel ? 19 : Math.round(h / 2) + 4),
+      class: "ag-svg-title"
+    }, [title]));
+    if (sub) {
+      kids.push(svgEl("text", { x: x + 10, y: y + 35, class: "ag-svg-sub" }, [sub]));
+    }
+    if (badgeLabel) {
+      kids.push(svgEl("text", {
+        x: x + 10,
+        y: y + (h >= 62 ? 52 : 48),
+        class: `ag-svg-badge ${badgeCls}`.trim()
+      }, [badgeLabel]));
+    }
+    return svgEl("g", {}, kids);
+  }
+  function getSavedSecretKeySet(unitId) {
+    const rec = (state.secretsMeta || []).find((u) => u?.unitId === unitId);
+    return new Set(Array.isArray(rec?.keys) ? rec.keys : []);
+  }
+  function requiredCredKeysForProvider(provider) {
+    if (provider === "aliyun-green") return ["ALIYUN_ACCESS_KEY_ID", "ALIYUN_ACCESS_KEY_SECRET"];
+    if (provider === "tencent-tms") return ["TENCENT_SECRET_ID", "TENCENT_SECRET_KEY"];
+    if (provider === "baidu-aip") return ["BAIDU_API_KEY", "BAIDU_SECRET_KEY"];
+    if (provider === "webhook") return ["WEBHOOK_API_KEY"];
+    return ["OPENAI_API_KEY"];
+  }
+  function fallbackMatrixForProfile(profile) {
+    if (profile === "strict") {
+      return { cloudDown: "\u76F4\u63A5\u963B\u65AD (Fail-Closed)", inputDown: "\u5168\u90E8\u963B\u65AD (Block)", outputDown: "\u5168\u90E8\u963B\u65AD (Block)" };
+    }
+    if (profile === "balanced") {
+      return { cloudDown: "\u672C\u5730\u89C4\u5219\u964D\u7EA7\u653E\u884C", inputDown: "\u4EC5\u653E\u884C\u4F4E\u98CE\u9669", outputDown: "\u62E6\u622A\u9AD8\u98CE\u9669 / \u8131\u654F" };
+    }
+    return { cloudDown: "\u672C\u5730\u542F\u53D1\u5F0F + \u544A\u8B66", inputDown: "\u653E\u884C\u5E76\u6807\u8BB0\u54CD\u5E94\u5934", outputDown: "\u5C40\u90E8\u8131\u654F / \u8BB0\u5F55\u544A\u8B66" };
+  }
+  function computeModerationDelta(savedCfg, draftCfg, savedRoutesCount = 0, draftRoutesCount = 0) {
+    const saved = savedCfg || {};
+    const draft = draftCfg || {};
+    const diffs = [];
+    const changed = /* @__PURE__ */ new Set();
+    const push = (key, label, a, b) => {
+      const va = a === void 0 || a === null || a === "" ? "\u2014" : String(a);
+      const vb = b === void 0 || b === null || b === "" ? "\u2014" : String(b);
+      if (va !== vb) {
+        changed.add(key);
+        diffs.push({ key, label, from: va, to: vb });
+      }
+    };
+    push("enabled", "Stage 2 \u5F00\u5173", saved.enabled !== false ? "\u542F\u7528" : "\u505C\u7528", draft.enabled !== false ? "\u542F\u7528" : "\u505C\u7528");
+    push("mode", "\u5BA1\u67E5\u6A21\u5F0F", saved.mode || "local-only", draft.mode || "local-only");
+    push("policyProfile", "\u7B56\u7565\u6863\u4F4D", saved.policyProfile || "balanced", draft.policyProfile || "balanced");
+    push("defaultScope", "\u9ED8\u8BA4\u8303\u56F4", saved.defaultScope || "combined", draft.defaultScope || "combined");
+    push("lgKind", "Local \u7C7B\u578B", saved.localGuard?.kind || "managed-python", draft.localGuard?.kind || "managed-python");
+    push("lgModel", "Local \u6A21\u578B", saved.localGuard?.model, draft.localGuard?.model);
+    push("lgEndpoint", "Local \u7AEF\u70B9", saved.localGuard?.endpoint, draft.localGuard?.endpoint);
+    push("lgPrivate", "Local \u5185\u7F51", Boolean(saved.localGuard?.allowPrivateNetwork), Boolean(draft.localGuard?.allowPrivateNetwork));
+    push("cnEnabled", "Canary", Boolean(saved.canary?.enabled), Boolean(draft.canary?.enabled));
+    push("cnEndpoint", "Canary \u7AEF\u70B9", saved.canary?.endpoint, draft.canary?.endpoint);
+    push("cnShadow", "Canary \u5F71\u5B50", Boolean(saved.canary?.shadowMode), Boolean(draft.canary?.shadowMode));
+    push("cloudOptIn", "\u4E91\u7AEF OptIn", Boolean(saved.cloudOptIn), Boolean(draft.cloudOptIn));
+    push("cloudProvider", "\u4E91\u5382\u5546", saved.cloudProvider || "openai-compat", draft.cloudProvider || "openai-compat");
+    push("aliyunFamily", "\u963F\u91CC\u4E91\u65CF", saved.aliyunApiFamily || "ai-guardrails", draft.aliyunApiFamily || "ai-guardrails");
+    push("cloudRegion", "\u4E91\u533A\u57DF", saved.cloudRegion, draft.cloudRegion);
+    push("cloudEndpoint", "\u4E91\u7AEF\u70B9", saved.cloudEndpoint, draft.cloudEndpoint);
+    push("holdback", "Holdback \u7A97\u53E3", saved.streaming?.holdbackChars ?? 160, draft.streaming?.holdbackChars ?? 160);
+    push("dedup", "LA-1 \u53BB\u91CD", Boolean(saved.streaming?.deduplicateUpstreamHoldback), Boolean(draft.streaming?.deduplicateUpstreamHoldback));
+    push("digest", "SC-1 \u6458\u8981", Boolean(saved.streaming?.reuseInputDigest), Boolean(draft.streaming?.reuseInputDigest));
+    push("upstreamUrl", "\u4E0A\u6E38\u4EE3\u7406", saved.upstreamProxy?.baseUrl, draft.upstreamProxy?.baseUrl);
+    push("escalate", "\u7070\u533A\u52A8\u4F5C", saved.upstreamProxy?.escalateAction || "block", draft.upstreamProxy?.escalateAction || "block");
+    push("mmInput", "\u591A\u6A21\u6001\u56FE", Boolean(saved.upstreamProxy?.allowMultimodalInputs), Boolean(draft.upstreamProxy?.allowMultimodalInputs));
+    push("toolCalls", "\u5DE5\u5177\u8C03\u7528", Boolean(saved.upstreamProxy?.allowToolCalls), Boolean(draft.upstreamProxy?.allowToolCalls));
+    push("otlp", "OTLP \u5BFC\u51FA", Boolean(saved.observability?.otlpExporter?.enabled), Boolean(draft.observability?.otlpExporter?.enabled));
+    push("trace", "Traceparent", Boolean(saved.observability?.propagateTraceparent), Boolean(draft.observability?.propagateTraceparent));
+    push("routes", "\u8DEF\u7531\u8986\u76D6\u6570", savedRoutesCount, draftRoutesCount);
+    return { changed, diffs };
+  }
+  function computeFenceDelta(savedCfg, editor) {
+    const saved = savedCfg || {};
+    const draft = editor?.config || {};
+    const savedList = (arr) => Array.isArray(arr) ? arr.length : 0;
+    const lineCount = (txt) => String(txt || "").split("\n").map((s) => s.trim()).filter(Boolean).length;
+    const diffs = [];
+    const changed = /* @__PURE__ */ new Set();
+    const push = (key, label, a, b) => {
+      const va = String(a);
+      const vb = String(b);
+      if (va !== vb) {
+        changed.add(key);
+        diffs.push({ key, label, from: va, to: vb });
+      }
+    };
+    push("enabled", "\u56F4\u680F\u5F00\u5173", saved.enabled !== false ? "\u542F\u7528" : "\u505C\u7528", draft.enabled !== false ? "\u542F\u7528" : "\u505C\u7528");
+    push("holdback", "Holdback \u7A97\u53E3", saved.streaming?.holdbackChars ?? 160, draft.streaming?.holdbackChars ?? 160);
+    push("secrets", "\u5BC6\u94A5\u68C0\u6D4B", saved.builtinDetectors?.secrets !== false ? "\u5F00" : "\u5173", draft.builtinDetectors?.secrets !== false ? "\u5F00" : "\u5173");
+    push("pii", "PII \u68C0\u6D4B", saved.builtinDetectors?.pii !== false ? "\u5F00" : "\u5173", draft.builtinDetectors?.pii !== false ? "\u5F00" : "\u5173");
+    push("injection", "\u6CE8\u5165\u68C0\u6D4B", saved.builtinDetectors?.promptInjection !== false ? "\u5F00" : "\u5173", draft.builtinDetectors?.promptInjection !== false ? "\u5F00" : "\u5173");
+    push("commands", "\u547D\u4EE4\u68C0\u6D4B", saved.builtinDetectors?.destructiveCommands !== false ? "\u5F00" : "\u5173", draft.builtinDetectors?.destructiveCommands !== false ? "\u5F00" : "\u5173");
+    push("secretAct", "\u5BC6\u94A5\u52A8\u4F5C", saved.outputSecretAction || "redact", draft.outputSecretAction || "redact");
+    push("piiAct", "PII \u52A8\u4F5C", saved.outputPiiAction || "redact", draft.outputPiiAction || "redact");
+    push("keywords", "\u8FDD\u7981\u8BCD\u6570", savedList(saved.blockedKeywords), lineCount(editor?.keywordsText));
+    push("forbidden", "\u963B\u65AD\u6B63\u5219\u6570", savedList(saved.forbiddenPatterns), lineCount(editor?.forbiddenText));
+    push("allowlist", "\u767D\u540D\u5355\u6570", savedList(saved.allowlistPatterns), lineCount(editor?.allowlistText));
+    push("redacts", "\u8131\u654F\u89C4\u5219\u6570", savedList(saved.redactPatterns), Array.isArray(editor?.redactPatterns) ? editor.redactPatterns.length : 0);
+    return { changed, diffs };
+  }
+  function renderTelemetryBar(tel) {
+    const allow = Number(tel.allowed || 0);
+    const block = Number(tel.blocked || 0);
+    const redact = Number(tel.redacted || 0);
+    const escalate = Number(tel.escalated || 0);
+    const sum = allow + block + redact + escalate;
+    const pct = (count) => sum > 0 ? `${Math.round(count / sum * 100)}%` : "0%";
+    const segs = [
+      { key: "ok", label: "\u653E\u884C Allow", count: allow },
+      { key: "danger", label: "\u963B\u65AD Block", count: block },
+      { key: "warn", label: "\u8131\u654F Redact", count: redact },
+      { key: "info", label: "\u5347\u7EA7 Escalate", count: escalate }
+    ];
+    return el(
+      "div",
+      { className: "ag-telemetry-wrap" },
+      el(
+        "div",
+        { className: "ag-telemetry-bar", role: "img", "aria-label": `\u88C1\u51B3\u5206\u5E03\uFF1A\u653E\u884C ${allow}\uFF0C\u963B\u65AD ${block}\uFF0C\u8131\u654F ${redact}\uFF0C\u5347\u7EA7 ${escalate}` },
+        ...sum > 0 ? segs.filter((s) => s.count > 0).map((s) => el("div", {
+          className: `ag-telemetry-seg is-${s.key}`,
+          style: { width: `${s.count / sum * 100}%` }
+        })) : [el("div", { className: "ag-telemetry-seg is-ok", style: { width: "100%", opacity: "0.25" } })]
+      ),
+      el(
+        "div",
+        { className: "ag-meter-legend" },
+        ...segs.map((s) => el(
+          "span",
+          { className: "ag-meter-item" },
+          el("span", { className: `ag-meter-swatch is-${s.key}` }),
+          `${s.label} ${s.count} (${pct(s.count)})`
+        ))
+      )
+    );
+  }
+  function renderModerationImpactPreview(savedCfg, editor) {
+    const saved = savedCfg || {};
+    const draft = editor?.config || {};
+    const savedRoutes = Object.keys(saved.perRouteOverrides || {}).length;
+    const draftRoutes = Array.isArray(editor?.routes) ? editor.routes.length : 0;
+    const { changed, diffs } = computeModerationDelta(saved, draft, savedRoutes, draftRoutes);
+    const stage2On = draft.enabled !== false;
+    const inputActive = stage2On && ((draft.defaultScope || "combined") === "combined" || draft.defaultScope === "input-only");
+    const outputActive = stage2On && ((draft.defaultScope || "combined") === "combined" || draft.defaultScope === "output-only");
+    const canaryActive = stage2On && (draft.canary?.enabled === true || draft.mode === "guard-plus-canary");
+    const cloudRouteRequested = draft.mode === "cloud-first" || draft.mode === "hybrid-tiered";
+    const cloudLive = stage2On && draft.cloudOptIn === true && cloudRouteRequested;
+    const savedKeys = getSavedSecretKeySet("llm-guard");
+    const reqKeys = requiredCredKeysForProvider(draft.cloudProvider);
+    const cloudCredsMissing = reqKeys.some((k) => !savedKeys.has(k));
+    const curMatrix = fallbackMatrixForProfile(draft.policyProfile || "balanced");
+    const oldMatrix = fallbackMatrixForProfile(saved.policyProfile || "balanced");
+    const schematicSvg = svgEl("svg", {
+      viewBox: "0 0 356 364",
+      className: "ag-svg-diagram",
+      role: "img",
+      "aria-label": "AegisCore LLM \u5B89\u5168\u5BA1\u67E5\u5B9E\u65F6\u6570\u636E\u6D41\u62D3\u6251\u793A\u610F\u56FE"
+    }, [
+      svgEl("path", { d: "M 158 34 L 196 34", class: `ag-svg-wire ${inputActive ? "ag-svg-wire-active" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 272 58 C 272 82, 178 76, 178 98", class: `ag-svg-wire ${stage2On ? "ag-svg-wire-active" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 178 140 C 178 164, 58 158, 58 186", class: `ag-svg-wire ${stage2On ? "ag-svg-wire-active" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 178 140 L 178 186", class: `ag-svg-wire ${canaryActive ? "ag-svg-wire-active" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 178 140 C 178 164, 298 158, 298 186", class: `ag-svg-wire ${cloudLive ? "ag-svg-wire-warn" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 58 256 C 58 282, 178 278, 178 304", class: `ag-svg-wire ${outputActive ? "ag-svg-wire-active" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 178 256 L 178 304", class: `ag-svg-wire ${canaryActive && outputActive ? "ag-svg-wire-active" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 298 256 C 298 282, 178 278, 178 304", class: `ag-svg-wire ${cloudLive && outputActive ? "ag-svg-wire-warn" : "ag-svg-wire-off"}` }),
+      svgNodeBox({
+        x: 8,
+        y: 10,
+        w: 150,
+        h: 48,
+        title: "1. \u5165\u53C2\u9884\u68C0",
+        sub: inputActive ? "Input \u5DF2\u7EB3\u7BA1" : "\u65C1\u8DEF\uFF08\u4EC5\u67E5\u8F93\u51FA\uFF09",
+        stateCls: inputActive ? "is-ok" : "is-off",
+        isDelta: changed.has("defaultScope") || changed.has("enabled")
+      }),
+      svgNodeBox({
+        x: 198,
+        y: 10,
+        w: 150,
+        h: 48,
+        title: "2. \u9632\u6CC4\u6F0F\u62A4\u680F",
+        sub: "Rule-Fence \xB7 order: 10",
+        stateCls: state.fenceConfig?.enabled !== false ? "is-ok" : "is-off"
+      }),
+      svgNodeBox({
+        x: 68,
+        y: 98,
+        w: 220,
+        h: 42,
+        title: "3. LLM-Guard \u67A2\u7EBD (order: 50)",
+        sub: stage2On ? `${draft.mode || "local-only"} \xB7 ${draft.policyProfile || "balanced"}` : "Stage 2 \u5DF2\u505C\u7528",
+        stateCls: !stage2On ? "is-off" : changed.has("mode") || changed.has("policyProfile") ? "is-warn" : "is-active",
+        isDelta: changed.has("mode") || changed.has("enabled") || changed.has("policyProfile")
+      }),
+      svgNodeBox({
+        x: 6,
+        y: 186,
+        w: 106,
+        h: 70,
+        title: "Local Guard",
+        sub: clipText(draft.localGuard?.model || draft.localGuard?.kind || "builtin", 12),
+        badge: draft.localGuard?.allowPrivateNetwork ? "LAN \u5141\u8BB8" : draft.localGuard?.endpoint ? "Local/HTTP" : "\u8F7B\u91CF\u89C4\u5219",
+        stateCls: stage2On ? "is-active" : "is-off",
+        badgeCls: draft.localGuard?.allowPrivateNetwork ? "is-warn" : "is-ok",
+        isDelta: changed.has("lgKind") || changed.has("lgModel") || changed.has("lgEndpoint") || changed.has("lgPrivate")
+      }),
+      svgNodeBox({
+        x: 125,
+        y: 186,
+        w: 106,
+        h: 70,
+        title: "Canary \u63A2\u9488",
+        sub: canaryActive ? clipText(draft.canary?.endpoint || "Zero-Tool", 12) : "\u4F11\u7720\u65C1\u8DEF",
+        badge: canaryActive ? draft.canary?.shadowMode ? "Shadow" : "Zero-Tool" : "\u672A\u542F\u7528",
+        stateCls: canaryActive ? "is-active" : "is-off",
+        badgeCls: canaryActive ? "" : "is-muted",
+        isDelta: changed.has("cnEnabled") || changed.has("cnEndpoint") || changed.has("cnShadow")
+      }),
+      svgNodeBox({
+        x: 244,
+        y: 186,
+        w: 106,
+        h: 70,
+        title: "\u4E91\u7AEF\u5B89\u5168 API",
+        sub: cloudLive ? clipText(draft.cloudProvider || "aliyun-green", 12) : cloudRouteRequested ? "\u7F3A OptIn" : "\u79BB\u7EBF\u95ED\u9501",
+        badge: cloudLive ? cloudCredsMissing ? "\u5F85\u914D\u5BC6\u94A5" : "\u5916\u53D1\u5C31\u7EEA" : "\u96F6\u51FA\u7AD9",
+        stateCls: cloudLive ? "is-warn" : "is-off",
+        badgeCls: cloudLive ? "is-warn" : "is-ok",
+        isDelta: changed.has("cloudOptIn") || changed.has("cloudProvider") || changed.has("aliyunFamily") || changed.has("cloudRegion") || changed.has("cloudEndpoint")
+      }),
+      svgNodeBox({
+        x: 48,
+        y: 304,
+        w: 260,
+        h: 52,
+        title: "4. \u8F93\u51FA\u590D\u68C0\u4E0E Holdback \u5C3E\u90E8\u6263\u7559",
+        sub: outputActive ? `\u6263\u7559 ${draft.streaming?.holdbackChars ?? 160} \u5B57\u7B26 \xB7 ${draft.upstreamProxy?.escalateAction || "block"}` : "\u65C1\u8DEF\uFF08\u4EC5\u5165\u53C2\u9884\u68C0\uFF09",
+        stateCls: outputActive ? "is-ok" : "is-off",
+        isDelta: changed.has("defaultScope") || changed.has("holdback") || changed.has("escalate") || changed.has("dedup")
+      })
+    ]);
+    return el(
+      "div",
+      { className: "ag-form", style: { gap: "12px" } },
+      el(
+        "div",
+        { className: "ag-aside-head" },
+        el(
+          "div",
+          {},
+          el("h3", {}, "\u7CFB\u7EDF\u8FD0\u884C\u5F62\u6001\u63A8\u6F14"),
+          el("p", {}, diffs.length ? `${diffs.length} \u9879\u6539\u52A8\u5C06\u91CD\u5851\u9AD8\u4EAE\u94FE\u8DEF\u4E0E\u8282\u70B9` : "\u4E0E\u5F53\u524D\u5DF2\u4FDD\u5B58\u7EBF\u4E0A\u6001\u4E00\u81F4")
+        ),
+        diffs.length ? el("span", { className: "ag-delta-tag" }, `Delta \u63A8\u6F14\u4E2D (${diffs.length})`) : badge("\u5DF2\u540C\u6B65", "is-ok")
+      ),
+      schematicSvg,
+      el(
+        "div",
+        { className: "ag-aside-list" },
+        el(
+          "div",
+          { className: `ag-aside-row ${curMatrix.cloudDown !== oldMatrix.cloudDown ? "is-delta" : ""}`.trim() },
+          el("span", { className: "ag-hint" }, "\u4E91\u7AEF\u6545\u969C\u515C\u5E95"),
+          el("strong", {}, curMatrix.cloudDown)
+        ),
+        el(
+          "div",
+          { className: `ag-aside-row ${curMatrix.inputDown !== oldMatrix.inputDown ? "is-delta" : ""}`.trim() },
+          el("span", { className: "ag-hint" }, "\u5165\u53C2\u5BA1\u67E5\u6545\u969C"),
+          el("strong", {}, curMatrix.inputDown)
+        ),
+        el(
+          "div",
+          { className: `ag-aside-row ${curMatrix.outputDown !== oldMatrix.outputDown ? "is-delta" : ""}`.trim() },
+          el("span", { className: "ag-hint" }, "\u8F93\u51FA\u5BA1\u67E5\u6545\u969C"),
+          el("strong", {}, curMatrix.outputDown)
+        ),
+        el(
+          "div",
+          { className: `ag-aside-row ${changed.has("routes") ? "is-delta" : ""}`.trim() },
+          el("span", { className: "ag-hint" }, "\u6309\u8DEF\u7531\u7B56\u7565\u8986\u76D6"),
+          el("strong", {}, `${draftRoutes} \u6761`)
+        ),
+        el(
+          "div",
+          { className: `ag-aside-row ${changed.has("otlp") || changed.has("trace") ? "is-delta" : ""}`.trim() },
+          el("span", { className: "ag-hint" }, "OTLP \u5BFC\u51FA / Trace"),
+          el("strong", {}, `${draft.observability?.otlpExporter?.enabled ? "OTLP \u5DF2\u5F00\u542F" : "OTLP \u5173\u95ED"} \xB7 ${draft.observability?.propagateTraceparent ? "Trace \u5F00" : "Trace \u5173"}`)
+        )
+      ),
+      diffs.length > 0 ? el(
+        "div",
+        { className: "ag-delta-bar" },
+        el("strong", {}, `\u5F85\u4FDD\u5B58\u914D\u7F6E\u5DEE\u5F02 (${diffs.length} \u9879)`),
+        el(
+          "div",
+          { className: "ag-chips" },
+          ...diffs.slice(0, 5).map((d) => badge(`${d.label}: ${d.from} \u2192 ${d.to}`, "is-warn"))
+        )
+      ) : null
+    );
+  }
+  function renderFenceImpactPreview(savedCfg, editor) {
+    const draft = editor?.config || {};
+    const { changed, diffs } = computeFenceDelta(savedCfg, editor);
+    const fenceOn = draft.enabled !== false;
+    const det = draft.builtinDetectors || {};
+    const countLines = (txt) => String(txt || "").split("\n").map((s) => s.trim()).filter(Boolean).length;
+    const kwCount = countLines(editor?.keywordsText);
+    const forbCount = countLines(editor?.forbiddenText);
+    const allowCount = countLines(editor?.allowlistText);
+    const redCount = Array.isArray(editor?.redactPatterns) ? editor.redactPatterns.length : 0;
+    const schematicSvg = svgEl("svg", {
+      viewBox: "0 0 356 324",
+      className: "ag-svg-diagram",
+      role: "img",
+      "aria-label": "Rule-Fence \u79BB\u7EBF\u786E\u5B9A\u6027\u89C4\u5219\u56F4\u680F\u62D3\u6251\u793A\u610F\u56FE"
+    }, [
+      svgEl("path", { d: "M 178 46 L 178 68", class: `ag-svg-wire ${fenceOn ? "ag-svg-wire-active" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 178 68 C 178 78, 92 70, 92 84", class: `ag-svg-wire ${fenceOn ? "ag-svg-wire-active" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 178 68 C 178 78, 264 70, 264 84", class: `ag-svg-wire ${fenceOn ? "ag-svg-wire-active" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 92 184 L 92 204 C 92 212, 178 206, 178 214", class: `ag-svg-wire ${fenceOn ? "ag-svg-wire-ok" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 264 184 L 264 204 C 264 212, 178 206, 178 214", class: `ag-svg-wire ${fenceOn ? "ag-svg-wire-ok" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 178 258 L 178 274", class: `ag-svg-wire ${fenceOn ? "ag-svg-wire-active" : "ag-svg-wire-off"}` }),
+      svgNodeBox({
+        x: 58,
+        y: 6,
+        w: 240,
+        h: 40,
+        title: "1. \u6587\u672C / \u8F7D\u8377\u5165\u53E3 (order: 10)",
+        sub: fenceOn ? "RE2 / \u5B89\u5168\u6B63\u5219\u6C99\u7BB1\u5DF2\u542F\u7528" : "Rule-Fence \u5DF2\u505C\u7528\uFF08\u76F4\u901A\uFF09",
+        stateCls: fenceOn ? "is-active" : "is-off",
+        isDelta: changed.has("enabled")
+      }),
+      svgNodeBox({
+        x: 12,
+        y: 84,
+        w: 160,
+        h: 46,
+        title: "\u5BC6\u94A5\u68C0\u6D4B (Secrets)",
+        sub: det.secrets !== false ? "AKIA / Token / PEM / DB" : "\u5DF2\u5173\u95ED",
+        stateCls: fenceOn && det.secrets !== false ? "is-ok" : "is-off",
+        isDelta: changed.has("secrets")
+      }),
+      svgNodeBox({
+        x: 184,
+        y: 84,
+        w: 160,
+        h: 46,
+        title: "PII \u68C0\u6D4B",
+        sub: det.pii !== false ? "\u8EAB\u4EFD\u8BC1 / \u5361\u53F7 / \u624B\u673A" : "\u5DF2\u5173\u95ED",
+        stateCls: fenceOn && det.pii !== false ? "is-ok" : "is-off",
+        isDelta: changed.has("pii")
+      }),
+      svgNodeBox({
+        x: 12,
+        y: 138,
+        w: 160,
+        h: 46,
+        title: "\u63D0\u793A\u8BCD\u6CE8\u5165\u68C0\u6D4B",
+        sub: det.promptInjection !== false ? "\u9AD8\u7F6E\u4FE1\u8D8A\u72F1\u6A21\u5F0F" : "\u5DF2\u5173\u95ED",
+        stateCls: fenceOn && det.promptInjection !== false ? "is-ok" : "is-off",
+        isDelta: changed.has("injection")
+      }),
+      svgNodeBox({
+        x: 184,
+        y: 138,
+        w: 160,
+        h: 46,
+        title: "\u5371\u9669\u7CFB\u7EDF\u547D\u4EE4",
+        sub: det.destructiveCommands !== false ? "rm -rf / curl|sh \u7B49" : "\u5DF2\u5173\u95ED",
+        stateCls: fenceOn && det.destructiveCommands !== false ? "is-ok" : "is-off",
+        isDelta: changed.has("commands")
+      }),
+      svgNodeBox({
+        x: 18,
+        y: 214,
+        w: 320,
+        h: 44,
+        title: "3. \u81EA\u5B9A\u4E49\u89C4\u5219\u5C42",
+        sub: `\u8BCD\u8868 ${kwCount} \xB7 \u963B\u65AD ${forbCount} \xB7 \u767D\u540D\u5355 ${allowCount} \xB7 \u8131\u654F ${redCount}`,
+        stateCls: fenceOn ? allowCount > 0 ? "is-warn" : "is-active" : "is-off",
+        isDelta: changed.has("keywords") || changed.has("forbidden") || changed.has("allowlist") || changed.has("redacts")
+      }),
+      svgNodeBox({
+        x: 18,
+        y: 274,
+        w: 320,
+        h: 44,
+        title: "4. \u8F93\u51FA\u52A8\u4F5C\u4E0E Holdback",
+        sub: `\u5BC6\u94A5:${draft.outputSecretAction || "redact"} \xB7 PII:${draft.outputPiiAction || "redact"} \xB7 \u6263\u7559 ${draft.streaming?.holdbackChars ?? 160}`,
+        stateCls: fenceOn ? "is-ok" : "is-off",
+        isDelta: changed.has("secretAct") || changed.has("piiAct") || changed.has("holdback")
+      })
+    ]);
+    const activeBuiltinCount = [det.secrets !== false, det.pii !== false, det.promptInjection !== false, det.destructiveCommands !== false].filter(Boolean).length;
+    return el(
+      "div",
+      { className: "ag-form", style: { gap: "12px" } },
+      el(
+        "div",
+        { className: "ag-aside-head" },
+        el(
+          "div",
+          {},
+          el("h3", {}, "\u56F4\u680F\u68C0\u6D4B\u94FE\u8DEF\u63A8\u6F14"),
+          el("p", {}, diffs.length ? `${diffs.length} \u9879\u56F4\u680F\u914D\u7F6E\u5F85\u4FDD\u5B58` : "\u4E0E\u5F53\u524D\u5DF2\u4FDD\u5B58\u56F4\u680F\u7B56\u7565\u4E00\u81F4")
+        ),
+        diffs.length ? el("span", { className: "ag-delta-tag" }, `Delta \u63A8\u6F14\u4E2D (${diffs.length})`) : badge("\u5DF2\u540C\u6B65", "is-ok")
+      ),
+      schematicSvg,
+      el(
+        "div",
+        { className: "ag-aside-list" },
+        el(
+          "div",
+          { className: "ag-aside-row" },
+          el("span", { className: "ag-hint" }, "\u5185\u7F6E\u68C0\u6D4B\u5668"),
+          el("strong", {}, `${activeBuiltinCount} / 4 \u5F00\u542F`)
+        ),
+        el(
+          "div",
+          { className: `ag-aside-row ${changed.has("allowlist") ? "is-delta" : ""}`.trim() },
+          el("span", { className: "ag-hint" }, "\u8C41\u514D\u767D\u540D\u5355\u6B63\u5219"),
+          el("strong", {}, `${allowCount} \u6761`)
+        ),
+        el(
+          "div",
+          { className: `ag-aside-row ${changed.has("redacts") ? "is-delta" : ""}`.trim() },
+          el("span", { className: "ag-hint" }, "\u81EA\u5B9A\u4E49\u8131\u654F\u89C4\u5219"),
+          el("strong", {}, `${redCount} \u6761`)
+        ),
+        el(
+          "div",
+          { className: `ag-aside-row ${changed.has("holdback") ? "is-delta" : ""}`.trim() },
+          el("span", { className: "ag-hint" }, "\u6D41\u5F0F Holdback \u7A97\u53E3"),
+          el("strong", {}, `${draft.streaming?.holdbackChars ?? 160} \u5B57\u7B26`)
+        )
+      ),
+      diffs.length > 0 ? el(
+        "div",
+        { className: "ag-delta-bar" },
+        el("strong", {}, `\u5F85\u4FDD\u5B58\u56F4\u680F\u5DEE\u5F02 (${diffs.length} \u9879)`),
+        el(
+          "div",
+          { className: "ag-chips" },
+          ...diffs.slice(0, 5).map((d) => badge(`${d.label}: ${d.from} \u2192 ${d.to}`, "is-warn"))
+        )
+      ) : null
+    );
+  }
+  function renderAlertEscalationSchematic(draft, alerts) {
+    const enabled = draft?.enabled !== false;
+    const triggers = Array.isArray(draft?.triggerOnDecisions) && draft.triggerOnDecisions.length ? draft.triggerOnDecisions.join("/") : "block";
+    const gRule = draft?.globalRule || {};
+    const cRule = draft?.defaultChannelRule || {};
+    const vRule = draft?.defaultConversationRule || {};
+    const chCount = Array.isArray(draft?.channelRules) ? draft.channelRules.length : 0;
+    const cvCount = Array.isArray(draft?.conversationRules) ? draft.conversationRules.length : 0;
+    const enabledTargets = Array.isArray(draft?.targets) ? draft.targets.filter((t) => t?.enabled !== false) : [];
+    const activeCount = Number(alerts?.activeCount || 0);
+    return svgEl("svg", {
+      viewBox: "0 0 680 128",
+      className: "ag-svg-diagram",
+      role: "img",
+      "aria-label": "\u81EA\u52A8\u9608\u503C\u544A\u8B66\u89E6\u53D1\u4E0E\u6295\u9012\u62D3\u6251\u793A\u610F\u56FE"
+    }, [
+      svgEl("path", { d: "M 146 64 L 184 64", class: `ag-svg-wire ${enabled ? "ag-svg-wire-active" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 184 64 C 204 64, 198 24, 218 24", class: `ag-svg-wire ${enabled && gRule.enabled !== false ? "ag-svg-wire-active" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 184 64 L 218 64", class: `ag-svg-wire ${enabled && cRule.enabled !== false ? "ag-svg-wire-active" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 184 64 C 204 64, 198 104, 218 104", class: `ag-svg-wire ${enabled && vRule.enabled !== false ? "ag-svg-wire-active" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 462 24 C 482 24, 476 64, 496 64", class: `ag-svg-wire ${enabled && gRule.enabled !== false ? "ag-svg-wire-ok" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 462 64 L 496 64", class: `ag-svg-wire ${enabled && cRule.enabled !== false ? "ag-svg-wire-ok" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 462 104 C 482 104, 476 64, 496 64", class: `ag-svg-wire ${enabled && vRule.enabled !== false ? "ag-svg-wire-ok" : "ag-svg-wire-off"}` }),
+      svgEl("path", { d: "M 496 64 L 516 64", class: `ag-svg-wire ${enabled && enabledTargets.length > 0 ? "ag-svg-wire-warn" : "ag-svg-wire-off"}` }),
+      svgNodeBox({
+        x: 6,
+        y: 36,
+        w: 140,
+        h: 56,
+        title: "\u547D\u4E2D\u4E8B\u4EF6\u6E90",
+        sub: clipText(triggers, 16),
+        badge: enabled ? "\u8BA1\u6570\u5F00\u542F" : "\u5F15\u64CE\u505C\u7528",
+        stateCls: enabled ? "is-active" : "is-off",
+        badgeCls: enabled ? "is-ok" : "is-muted"
+      }),
+      svgNodeBox({
+        x: 218,
+        y: 6,
+        w: 244,
+        h: 34,
+        title: `\u5168\u5C40\u89C4\u5219 \xB7 ${gRule.threshold ?? 10} \u6B21 / ${gRule.windowSeconds ?? 300}s`,
+        sub: `\u51B7\u5374 ${gRule.cooldownSeconds ?? 60}s`,
+        stateCls: enabled && gRule.enabled !== false ? "is-ok" : "is-off"
+      }),
+      svgNodeBox({
+        x: 218,
+        y: 47,
+        w: 244,
+        h: 34,
+        title: `\u9ED8\u8BA4\u6E20\u9053 \xB7 ${cRule.threshold ?? 3} \u6B21 / ${cRule.windowSeconds ?? 300}s`,
+        sub: `+ ${chCount} \u6761\u4E13\u5C5E\u6E20\u9053\u89C4\u5219`,
+        stateCls: enabled && cRule.enabled !== false ? "is-ok" : "is-off"
+      }),
+      svgNodeBox({
+        x: 218,
+        y: 88,
+        w: 244,
+        h: 34,
+        title: `\u9ED8\u8BA4\u4F1A\u8BDD \xB7 ${vRule.threshold ?? 2} \u6B21 / ${vRule.windowSeconds ?? 300}s`,
+        sub: `+ ${cvCount} \u6761\u4E13\u5C5E\u4F1A\u8BDD\u89C4\u5219`,
+        stateCls: enabled && vRule.enabled !== false ? "is-ok" : "is-off"
+      }),
+      svgNodeBox({
+        x: 516,
+        y: 36,
+        w: 158,
+        h: 56,
+        title: "\u8131\u654F\u544A\u8B66\u6295\u9012",
+        sub: `${enabledTargets.length} \u4E2A\u542F\u7528\u6E20\u9053\u76EE\u6807`,
+        badge: activeCount > 0 ? `\u5F53\u524D\u6D3B\u8DC3 ${activeCount}` : "\u65E0\u6D3B\u8DC3\u544A\u8B66",
+        stateCls: activeCount > 0 ? "is-danger" : enabled && enabledTargets.length > 0 ? "is-ok" : "is-off",
+        badgeCls: activeCount > 0 ? "is-danger" : enabledTargets.length > 0 ? "is-ok" : "is-muted"
+      })
+    ]);
+  }
   function renderOverview() {
     const snap = state.status || {};
     const gw = snap.gateway || {};
@@ -904,6 +1486,12 @@
         el("div", { className: "ag-stat-sub" }, alertSubText)
       )
     );
+    const goTab = (tabId) => {
+      state.activeTab = tabId;
+      render();
+    };
+    const canaryActive = modCfg.canary?.enabled === true || modCfg.mode === "guard-plus-canary";
+    const cloudActive = modCfg.cloudOptIn === true && (modCfg.mode === "cloud-first" || modCfg.mode === "hybrid-tiered");
     const pipelineCard = el(
       "div",
       { className: "ag-card" },
@@ -914,45 +1502,65 @@
           "div",
           {},
           el("h2", { className: "ag-card-title" }, "\u4E24\u9636\u6BB5\u4E32\u884C\u5BA1\u67E5\u6D41\u6C34\u7EBF\uFF08MechanismSlot \xB7 \u4E0D\u53EF\u66FF\u6362\uFF09"),
-          el("p", { className: "ag-card-desc" }, "\u6240\u6709\u72EC\u7ACB API\uFF08/v1/inspect\u3001/v1/moderations\uFF09\u4E0E\u900F\u660E LLM \u53CD\u5411\u4EE3\u7406\uFF08/v1/chat/completions\uFF09\u5F3A\u5236\u7ECF\u7531\u53CC\u9694\u79BB\u5C42\u987A\u5E8F\u88C1\u51B3\u3002")
+          el("p", { className: "ag-card-desc" }, "\u6240\u6709\u72EC\u7ACB API\uFF08/v1/inspect\u3001/v1/moderations\uFF09\u4E0E\u900F\u660E LLM \u53CD\u5411\u4EE3\u7406\uFF08/v1/chat/completions\uFF09\u5F3A\u5236\u7ECF\u7531\u53CC\u9694\u79BB\u5C42\u987A\u5E8F\u88C1\u51B3\uFF1B\u70B9\u51FB\u8282\u70B9\u53EF\u8DF3\u8F6C\u914D\u7F6E\u3002")
         ),
         badge(gw.running ? `Gateway ${gw.url || ""}` : "Gateway \u672A\u542F\u52A8", gw.running ? "is-ok" : "is-warn")
       ),
       el(
         "div",
-        { className: "ag-pipeline" },
+        { className: "ag-flow-map" },
         el(
           "div",
-          { className: "ag-pipe-node is-active" },
-          el("span", { className: "ag-pipe-stage" }, "Ingress \xB7 Gateway"),
-          el("span", { className: "ag-pipe-name" }, "\u7EDF\u4E00\u63A5\u5165\u5C42"),
-          el("span", { className: "ag-pipe-meta" }, gw.url ? `${gw.url}/v1/*` : "REST API + OpenAI \u900F\u660E\u4EE3\u7406")
+          { className: "ag-flow-entry" },
+          el(
+            "button",
+            { type: "button", className: "ag-flow-node is-active", onClick: () => goTab("playground") },
+            el("strong", {}, "Ingress \xB7 \u7EDF\u4E00\u63A5\u5165\u5C42"),
+            el("span", {}, gw.url ? `${gw.url}/v1/*` : "REST API + OpenAI \u900F\u660E\u4EE3\u7406")
+          ),
+          el("div", { className: "ag-flow-connector" }, "\u2192"),
+          el(
+            "button",
+            { type: "button", className: `ag-flow-node ${fenceCfg.enabled !== false ? "is-active" : "is-off"}`, onClick: () => goTab("fence") },
+            el("strong", {}, "Stage 1 \xB7 Rule-Fence (order: 10)"),
+            el("span", {}, fenceCfg.enabled !== false ? "\u5BC6\u94A5 / PII / \u6CE8\u5165 / \u5371\u9669\u547D\u4EE4 \xB7 \u8FDB\u7A0B\u5916\u9694\u79BB" : "\u5DF2\u505C\u7528")
+          )
         ),
-        el("div", { className: "ag-pipe-arrow" }, "\u2192"),
         el(
-          "div",
-          { className: `ag-pipe-node ${fenceCfg.enabled !== false ? "is-active" : ""}` },
-          el("span", { className: "ag-pipe-stage" }, "Stage 1 \xB7 order: 10"),
-          el("span", { className: "ag-pipe-name" }, "Rule-Fence \u79BB\u7EBF\u89C4\u5219\u56F4\u680F"),
-          el("span", { className: "ag-pipe-meta" }, fenceCfg.enabled !== false ? "\u5BC6\u94A5 / PII / \u6CE8\u5165 / \u5371\u9669\u547D\u4EE4 \xB7 \u8FDB\u7A0B\u5916\u9694\u79BB" : "\u5DF2\u505C\u7528")
+          "button",
+          { type: "button", className: "ag-flow-hub", onClick: () => goTab("moderation") },
+          `Stage 2 \xB7 LLM-Guard \u67A2\u7EBD (${modCfg.mode || "local-only"} \xB7 ${modCfg.policyProfile || "balanced"})`
         ),
-        el("div", { className: "ag-pipe-arrow" }, "\u2192"),
         el(
           "div",
-          { className: `ag-pipe-node ${modCfg.enabled !== false ? "is-active" : ""}` },
-          el("span", { className: "ag-pipe-stage" }, "Stage 2 \xB7 order: 50"),
-          el("span", { className: "ag-pipe-name" }, "LLM-Guard \u591A\u6A21\u6001\u8BED\u4E49\u5BA1\u67E5"),
-          el("span", { className: "ag-pipe-meta" }, `\u6A21\u5F0F ${modCfg.mode || "local-only"} \xB7 \u7B56\u7565 ${modCfg.policyProfile || "balanced"}`)
+          { className: "ag-flow-branches" },
+          el(
+            "button",
+            { type: "button", className: `ag-flow-node ${modCfg.enabled !== false ? "is-active" : "is-off"}`, onClick: () => goTab("moderation") },
+            el("strong", {}, "Local Guard \u8BED\u4E49\u62A4\u680F"),
+            el("span", {}, modCfg.localGuard?.model || modCfg.localGuard?.endpoint || "\u5185\u7F6E\u8F7B\u91CF\u89C4\u5219\u8BC4\u4F30")
+          ),
+          el(
+            "button",
+            { type: "button", className: `ag-flow-node ${canaryActive ? "is-active" : "is-off"}`, onClick: () => goTab("moderation") },
+            el("strong", {}, "Canary \u9632\u8BF1\u5BFC\u63A2\u9488"),
+            el("span", {}, canaryActive ? modCfg.canary?.endpoint || "Zero-Tool \u5DF2\u542F\u7528" : "\u672A\u542F\u7528\uFF08\u65C1\u8DEF\uFF09")
+          ),
+          el(
+            "button",
+            { type: "button", className: `ag-flow-node ${cloudActive ? "is-warn" : "is-off"}`, onClick: () => goTab("moderation") },
+            el("strong", {}, "\u4E91\u7AEF\u5B89\u5168 API \u5206\u5C42"),
+            el("span", {}, cloudActive ? `${modCfg.cloudProvider || "openai-compat"} \xB7 \u5DF2\u6388\u6743 OptIn` : "\u79BB\u7EBF\u95ED\u9501\uFF08\u96F6\u5916\u53D1\uFF09")
+          )
         ),
-        el("div", { className: "ag-pipe-arrow" }, "\u2192"),
         el(
           "div",
-          { className: "ag-pipe-node" },
-          el("span", { className: "ag-pipe-stage" }, "Egress \xB7 Fail-Closed"),
-          el("span", { className: "ag-pipe-name" }, "\u4E0A\u6E38\u8F6C\u53D1 / \u6D41\u5F0F\u6263\u7559\u8F93\u51FA"),
-          el("span", { className: "ag-pipe-meta" }, modCfg.upstreamProxy?.baseUrl || "\u672A\u914D\u7F6E\u4E0A\u6E38 LLM \u4EE3\u7406\u5730\u5740")
+          { className: "ag-flow-egress" },
+          el("strong", {}, `Egress \xB7 \u8F93\u51FA\u590D\u68C0\u4E0E Holdback (${modCfg.streaming?.holdbackChars ?? 160} \u5B57\u7B26)`),
+          el("span", {}, modCfg.upstreamProxy?.baseUrl || "\u672A\u914D\u7F6E\u4E0A\u6E38 LLM \u4EE3\u7406\u5730\u5740\uFF08\u72EC\u7ACB API \u6A21\u5F0F\uFF09")
         )
-      )
+      ),
+      renderTelemetryBar(tel)
     );
     const kernelCard = el(
       "div",
@@ -1312,6 +1920,10 @@
         render();
       }
     };
+    const previewSlot = el("div", { dataset: { modPreviewSlot: "1" } }, renderModerationImpactPreview(cfg, editor));
+    const syncModerationPreview = () => {
+      replaceSlotChild(previewSlot, renderModerationImpactPreview(state.moderationConfig || cfg, editor));
+    };
     const formCard = el(
       "div",
       { className: "ag-card ag-form" },
@@ -1340,6 +1952,7 @@
               value: draft.mode,
               onChange: (e) => {
                 draft.mode = e.target.value;
+                syncModerationPreview();
               }
             },
             el("option", { value: "local-only", selected: draft.mode === "local-only" }, "local-only \xB7 \u7EAF\u672C\u673A\u79BB\u7EBF"),
@@ -1366,6 +1979,7 @@
                     onAllFailedOutput: "block"
                   };
                 }
+                syncModerationPreview();
               }
             },
             el("option", { value: "strict", selected: draft.policyProfile === "strict" }, "strict \xB7 \u5168\u91CF Fail-Closed"),
@@ -1384,6 +1998,7 @@
               value: draft.defaultScope,
               onChange: (e) => {
                 draft.defaultScope = e.target.value;
+                syncModerationPreview();
               }
             },
             el("option", { value: "combined", selected: draft.defaultScope === "combined" }, "combined \xB7 \u8F93\u5165\u4E0E\u8F93\u51FA\u53CC\u5411"),
@@ -1397,6 +2012,7 @@
         { className: "ag-check" },
         el("input", { type: "checkbox", checked: draft.enabled !== false, onChange: (e) => {
           draft.enabled = e.target.checked;
+          syncModerationPreview();
         } }),
         "\u542F\u7528 Stage 2 \u591A\u6A21\u6001 LLM-Guard \u8BED\u4E49\u5BA1\u67E5\u5F15\u64CE"
       ),
@@ -1416,6 +2032,7 @@
               value: draft.localGuard.kind,
               onChange: (e) => {
                 draft.localGuard.kind = e.target.value;
+                syncModerationPreview();
               }
             },
             el("option", { value: "http", selected: draft.localGuard.kind === "http" }, "http \xB7 OpenAI \u517C\u5BB9\u7AEF\u70B9"),
@@ -1432,6 +2049,7 @@
             value: draft.localGuard.model || "",
             onInput: (e) => {
               draft.localGuard.model = e.target.value;
+              syncModerationPreview();
             }
           })
         ),
@@ -1445,6 +2063,7 @@
             value: draft.localGuard.endpoint || "",
             onInput: (e) => {
               draft.localGuard.endpoint = e.target.value.trim() || null;
+              syncModerationPreview();
             }
           })
         ),
@@ -1458,6 +2077,7 @@
             value: draft.canary.endpoint || "",
             onInput: (e) => {
               draft.canary.endpoint = e.target.value.trim() || null;
+              syncModerationPreview();
             }
           })
         )
@@ -1470,6 +2090,7 @@
           { className: "ag-check" },
           el("input", { type: "checkbox", checked: draft.localGuard.allowPrivateNetwork === true, onChange: (e) => {
             draft.localGuard.allowPrivateNetwork = e.target.checked;
+            syncModerationPreview();
           } }),
           "\u5141\u8BB8 Local Guard \u8BBF\u95EE\u6388\u6743\u5185\u7F51\u5730\u5740"
         ),
@@ -1478,6 +2099,7 @@
           { className: "ag-check" },
           el("input", { type: "checkbox", checked: draft.canary.enabled === true, onChange: (e) => {
             draft.canary.enabled = e.target.checked;
+            syncModerationPreview();
           } }),
           "\u542F\u7528 Zero-Tool \u91D1\u4E1D\u96C0\u9632\u8BF1\u5BFC\u63A2\u9488"
         ),
@@ -1486,6 +2108,7 @@
           { className: "ag-check" },
           el("input", { type: "checkbox", checked: draft.canary.shadowMode === true, onChange: (e) => {
             draft.canary.shadowMode = e.target.checked;
+            syncModerationPreview();
           } }),
           "Canary \u5F71\u5B50\u6A21\u5F0F\uFF08\u4EC5\u8BB0\u5F55\u4E0E\u5347\u7EA7\uFF0C\u4E0D\u76F4\u63A5\u963B\u65AD\uFF09"
         )
@@ -1505,6 +2128,7 @@
             value: draft.upstreamProxy.baseUrl || "",
             onInput: (e) => {
               draft.upstreamProxy.baseUrl = e.target.value.trim() || null;
+              syncModerationPreview();
             }
           })
         ),
@@ -1519,6 +2143,7 @@
               value: draft.upstreamProxy.escalateAction,
               onChange: (e) => {
                 draft.upstreamProxy.escalateAction = e.target.value;
+                syncModerationPreview();
               }
             },
             el("option", { value: "block", selected: draft.upstreamProxy.escalateAction === "block" }, "block \xB7 Fail-Closed \u963B\u65AD"),
@@ -1534,6 +2159,7 @@
           { className: "ag-check" },
           el("input", { type: "checkbox", checked: draft.upstreamProxy.allowLoopbackHttp === true, onChange: (e) => {
             draft.upstreamProxy.allowLoopbackHttp = e.target.checked;
+            syncModerationPreview();
           } }),
           "\u5141\u8BB8\u4EE3\u7406\u81F3\u672C\u673A\u73AF\u56DE http://\uFF08\u4F8B\u5982\u672C\u5730 Ollama / vLLM\uFF09"
         ),
@@ -1542,6 +2168,7 @@
           { className: "ag-check" },
           el("input", { type: "checkbox", checked: draft.upstreamProxy.allowPrivateNetwork === true, onChange: (e) => {
             draft.upstreamProxy.allowPrivateNetwork = e.target.checked;
+            syncModerationPreview();
           } }),
           "\u5141\u8BB8\u4EE3\u7406\u81F3\u6388\u6743\u5185\u7F51\u4E3B\u673A"
         ),
@@ -1550,6 +2177,7 @@
           { className: "ag-check" },
           el("input", { type: "checkbox", checked: draft.upstreamProxy.allowMultimodalInputs === true, onChange: (e) => {
             draft.upstreamProxy.allowMultimodalInputs = e.target.checked;
+            syncModerationPreview();
           } }),
           "\u5141\u8BB8\u53D7\u63A7\u5185\u8054\u5149\u6805\u56FE\uFF08PNG/JPEG/GIF/WebP\uFF0C\u6700\u591A 4 \u5F20\u3001\u5355\u5F20 \u2264 4 MiB\uFF0C\u7ECF\u5B8C\u6574\u89E3\u7801\u5BA1\u67E5\u540E\u900F\u4F20\u4E0A\u6E38\uFF09"
         ),
@@ -1558,6 +2186,7 @@
           { className: "ag-check" },
           el("input", { type: "checkbox", checked: draft.upstreamProxy.allowToolCalls === true, onChange: (e) => {
             draft.upstreamProxy.allowToolCalls = e.target.checked;
+            syncModerationPreview();
           } }),
           "\u5141\u8BB8\u53D7\u63A7\u5DE5\u5177\u8C03\u7528\uFF08\u975E\u6D41\u5F0F\uFF1B\u5DE5\u5177\u5B9A\u4E49\u3001\u5386\u53F2\u8C03\u7528\u4E0E\u7ED3\u679C\u5168\u90E8\u7EB3\u5165\u4E24\u9636\u6BB5\u5BA1\u67E5\uFF09"
         ),
@@ -1576,6 +2205,7 @@
         { className: "ag-check" },
         el("input", { type: "checkbox", checked: draft.streaming.deduplicateUpstreamHoldback === true, onChange: (e) => {
           draft.streaming.deduplicateUpstreamHoldback = e.target.checked;
+          syncModerationPreview();
         } }),
         "\u6263\u7559\u53BB\u91CD\uFF08LA-1 \u5171\u4EAB\u524D\u77BB\uFF09\uFF1A\u5F00\u542F\u540E Stage 1 \u7684\u6263\u7559\u5C3E\u90E8\u5FEB\u7167\u5E76\u5165\u6BCF\u8F6E Stage 2 \u68C0\u67E5\u8303\u56F4\uFF08\u68C0\u67E5\u8303\u56F4\u53EA\u589E\u4E0D\u51CF\uFF09\uFF0C\u5E76\u6309\u5FEB\u7167\u957F\u5EA6\u6536\u7F29\u6709\u6548\u6263\u7559\u7A97\u53E3\uFF1B\u5FEB\u7167\u4E3A\u53EA\u8BFB\u63D0\u793A\uFF0C\u7EDD\u4E0D\u4F5C\u4E3A\u653E\u884C\u4F9D\u636E\u3002"
       ),
@@ -1584,6 +2214,7 @@
         { className: "ag-check" },
         el("input", { type: "checkbox", checked: draft.streaming.reuseInputDigest === true, onChange: (e) => {
           draft.streaming.reuseInputDigest = e.target.checked;
+          syncModerationPreview();
         } }),
         "\u8DE8\u8F6E\u8F93\u5165\u6458\u8981\u5F15\u7528\uFF08SC-1\uFF09\uFF1A\u9996\u4E2A combined \u8F6E\u6CE8\u518C\u5B8C\u6574\u8F93\u5165\u6458\u8981\uFF0C\u540E\u7EED\u8F6E\u4EC5\u4F20\u5F15\u7528\uFF1B\u5F15\u7528\u4E22\u5931\u540C\u8F6E\u81EA\u52A8\u56DE\u9000\u91CD\u6CE8\u518C\uFF0C\u91CD\u8BD5\u5931\u8D25\u4E00\u5F8B Fail-Closed \u963B\u65AD\u3002"
       ),
@@ -1602,6 +2233,7 @@
             value: String(draft.streaming.holdbackChars),
             onInput: (e) => {
               draft.streaming.holdbackChars = Number(e.target.value) || 160;
+              syncModerationPreview();
             }
           })
         ),
@@ -1622,6 +2254,7 @@
               value: String(draft.thresholds.grayZoneLow),
               onInput: (e) => {
                 draft.thresholds.grayZoneLow = Number(e.target.value);
+                syncModerationPreview();
               }
             }),
             el("span", {}, "\u2014"),
@@ -1635,6 +2268,7 @@
               value: String(draft.thresholds.grayZoneHigh),
               onInput: (e) => {
                 draft.thresholds.grayZoneHigh = Number(e.target.value);
+                syncModerationPreview();
               }
             })
           )
@@ -1650,6 +2284,7 @@
               value: draft.cloudProvider,
               onChange: (e) => {
                 draft.cloudProvider = e.target.value;
+                syncModerationPreview();
               }
             },
             el("option", { value: "openai-compat", selected: draft.cloudProvider === "openai-compat" }, "openai-compat \xB7 OpenAI \u517C\u5BB9"),
@@ -1668,6 +2303,7 @@
         { className: "ag-check" },
         el("input", { type: "checkbox", checked: draft.observability.otlpExporter.enabled === true, onChange: (e) => {
           draft.observability.otlpExporter.enabled = e.target.checked;
+          syncModerationPreview();
         } }),
         "\u542F\u7528 OTLP/HTTP JSON \u6307\u6807\u5BFC\u51FA\uFF08\u4E0E /v1/metrics \u540C\u6E90\u5FEB\u7167\uFF0C\u8FD0\u884C\u671F\u5F00\u542F\u5373\u523B\u751F\u6548\uFF09"
       ),
@@ -1676,6 +2312,7 @@
         { className: "ag-check" },
         el("input", { type: "checkbox", checked: draft.observability.propagateTraceparent === true, onChange: (e) => {
           draft.observability.propagateTraceparent = e.target.checked;
+          syncModerationPreview();
         } }),
         "W3C traceparent \u4F20\u64AD\uFF08\u5408\u6CD5\u5934\u4EE5 X-Aegis-Trace-Id \u56DE\u663E\u5E76\u539F\u6837\u900F\u4F20\u4E0A\u6E38\uFF1B\u4E0D\u5199\u5165\u5BA1\u8BA1\u4E0E\u5BA1\u67E5\u8F7D\u8377\uFF09"
       ),
@@ -1693,6 +2330,7 @@
             value: draft.observability.otlpExporter.endpoint || "",
             onInput: (e) => {
               draft.observability.otlpExporter.endpoint = e.target.value.trim() || null;
+              syncModerationPreview();
             }
           })
         ),
@@ -1708,6 +2346,7 @@
             value: String(draft.observability.otlpExporter.intervalMs),
             onInput: (e) => {
               draft.observability.otlpExporter.intervalMs = Number(e.target.value) || 15e3;
+              syncModerationPreview();
             }
           })
         ),
@@ -1723,6 +2362,7 @@
             value: String(draft.observability.otlpExporter.timeoutMs),
             onInput: (e) => {
               draft.observability.otlpExporter.timeoutMs = Number(e.target.value) || 5e3;
+              syncModerationPreview();
             }
           })
         )
@@ -1741,6 +2381,7 @@
             value: draft.observability.otlpExporter.authTokenSecret || "",
             onInput: (e) => {
               draft.observability.otlpExporter.authTokenSecret = e.target.value.trim() || null;
+              syncModerationPreview();
             }
           })
         ),
@@ -1749,6 +2390,7 @@
           { className: "ag-check" },
           el("input", { type: "checkbox", checked: draft.observability.otlpExporter.allowLoopbackHttp === true, onChange: (e) => {
             draft.observability.otlpExporter.allowLoopbackHttp = e.target.checked;
+            syncModerationPreview();
           } }),
           "\u5141\u8BB8\u73AF\u56DE http:// Collector"
         ),
@@ -1757,6 +2399,7 @@
           { className: "ag-check" },
           el("input", { type: "checkbox", checked: draft.observability.otlpExporter.allowPrivateNetwork === true, onChange: (e) => {
             draft.observability.otlpExporter.allowPrivateNetwork = e.target.checked;
+            syncModerationPreview();
           } }),
           "\u5141\u8BB8\u79C1\u7F51\u5730\u5740 Collector\uFF08\u8C28\u614E\uFF09"
         )
@@ -1775,6 +2418,7 @@
               value: draft.aliyunApiFamily,
               onChange: (e) => {
                 draft.aliyunApiFamily = e.target.value;
+                syncModerationPreview();
               }
             },
             el("option", { value: "content-security", selected: draft.aliyunApiFamily === "content-security" }, "\u5185\u5BB9\u5B89\u5168\u589E\u5F3A\u7248 \xB7 \u6587\u672C PLUS + \u56FE\u7247"),
@@ -1792,6 +2436,7 @@
             value: draft.cloudEndpoint || "",
             onInput: (e) => {
               draft.cloudEndpoint = e.target.value.trim() || null;
+              syncModerationPreview();
             }
           })
         ),
@@ -1805,6 +2450,7 @@
             value: draft.cloudRegion || "",
             onInput: (e) => {
               draft.cloudRegion = e.target.value.trim() || null;
+              syncModerationPreview();
             }
           })
         )
@@ -1814,6 +2460,7 @@
         { className: "ag-check" },
         el("input", { type: "checkbox", checked: draft.cloudOptIn === true, onChange: (e) => {
           draft.cloudOptIn = e.target.checked;
+          syncModerationPreview();
         } }),
         "\u663E\u5F0F\u540C\u610F\u5411\u5916\u90E8\u4E91\u7AEF\u5BA1\u67E5 API \u53D1\u9001\u8131\u654F/\u5F85\u68C0\u5185\u5BB9 (cloudOptIn)"
       ),
@@ -2038,7 +2685,12 @@
         ) : null
       )
     );
-    return el("div", { className: "ag-form" }, formCard, ollamaCard);
+    return el(
+      "div",
+      { className: "ag-doc-split" },
+      el("div", { className: "ag-doc-main ag-form" }, formCard, ollamaCard),
+      el("aside", { className: "ag-doc-aside" }, previewSlot)
+    );
   }
   function renderFenceEditor() {
     const cfg = state.fenceConfig;
@@ -2066,7 +2718,11 @@
         render();
       }
     };
-    return el(
+    const fencePreviewSlot = el("div", { dataset: { fencePreviewSlot: "1" } }, renderFenceImpactPreview(cfg, editor));
+    const syncFencePreview = () => {
+      replaceSlotChild(fencePreviewSlot, renderFenceImpactPreview(state.fenceConfig || cfg, editor));
+    };
+    const fenceCard = el(
       "div",
       { className: "ag-card ag-form" },
       el(
@@ -2086,6 +2742,7 @@
         { className: "ag-check" },
         el("input", { type: "checkbox", checked: draft.enabled !== false, onChange: (e) => {
           draft.enabled = e.target.checked;
+          syncFencePreview();
         } }),
         "\u542F\u7528\u79BB\u7EBF\u89C4\u5219\u56F4\u680F"
       ),
@@ -2101,6 +2758,7 @@
           value: String(draft.streaming?.holdbackChars ?? 160),
           onInput: (e) => {
             draft.streaming = { ...draft.streaming || {}, holdbackChars: Number(e.target.value) };
+            syncFencePreview();
           }
         }),
         el("p", { className: "ag-hint" }, "\u8349\u7A3F\u5728\u5207\u6362\u9875\u9762\u3001\u4E3B\u9898\u548C\u5237\u65B0\u72B6\u6001\u65F6\u4FDD\u7559\uFF1B\u4FDD\u5B58\u540E\u751F\u6548\u3002")
@@ -2113,6 +2771,7 @@
           { className: "ag-check" },
           el("input", { type: "checkbox", checked: draft.builtinDetectors.secrets !== false, onChange: (e) => {
             draft.builtinDetectors.secrets = e.target.checked;
+            syncFencePreview();
           } }),
           "\u5185\u7F6E\u5BC6\u94A5\u4E0E\u51ED\u636E\u68C0\u6D4B\uFF08AWS / OpenAI / GitHub / PEM / DB URI\uFF09"
         ),
@@ -2121,6 +2780,7 @@
           { className: "ag-check" },
           el("input", { type: "checkbox", checked: draft.builtinDetectors.pii !== false, onChange: (e) => {
             draft.builtinDetectors.pii = e.target.checked;
+            syncFencePreview();
           } }),
           "\u5185\u7F6E PII \u4E2A\u4EBA\u654F\u611F\u4FE1\u606F\u68C0\u6D4B\uFF08GB 11643-1999 \u8EAB\u4EFD\u8BC1 / Luhn \u5361\u53F7 / \u624B\u673A\u53F7\uFF09"
         ),
@@ -2129,6 +2789,7 @@
           { className: "ag-check" },
           el("input", { type: "checkbox", checked: draft.builtinDetectors.promptInjection !== false, onChange: (e) => {
             draft.builtinDetectors.promptInjection = e.target.checked;
+            syncFencePreview();
           } }),
           "\u5185\u7F6E\u9AD8\u7F6E\u4FE1\u63D0\u793A\u8BCD\u6CE8\u5165\u4E0E\u8D8A\u72F1\u6A21\u5F0F\u68C0\u6D4B"
         ),
@@ -2137,6 +2798,7 @@
           { className: "ag-check" },
           el("input", { type: "checkbox", checked: draft.builtinDetectors.destructiveCommands !== false, onChange: (e) => {
             draft.builtinDetectors.destructiveCommands = e.target.checked;
+            syncFencePreview();
           } }),
           "\u5185\u7F6E\u7834\u574F\u6027\u7CFB\u7EDF\u547D\u4EE4\u68C0\u6D4B\uFF08rm -rf / curl|sh \u7B49\uFF09"
         )
@@ -2155,6 +2817,7 @@
               value: draft.outputSecretAction,
               onChange: (e) => {
                 draft.outputSecretAction = e.target.value;
+                syncFencePreview();
               }
             },
             el("option", { value: "redact", selected: draft.outputSecretAction === "redact" }, "redact \xB7 \u81EA\u52A8\u8131\u654F\u5E76\u653E\u884C"),
@@ -2172,6 +2835,7 @@
               value: draft.outputPiiAction,
               onChange: (e) => {
                 draft.outputPiiAction = e.target.value;
+                syncFencePreview();
               }
             },
             el("option", { value: "redact", selected: draft.outputPiiAction === "redact" }, "redact \xB7 \u81EA\u52A8\u8131\u654F\u5E76\u653E\u884C"),
@@ -2188,6 +2852,7 @@
           el("label", { className: "ag-label" }, "\u81EA\u5B9A\u4E49\u8FDD\u7981\u8BCD\u8868 (blockedKeywords\uFF0C\u6BCF\u884C\u4E00\u6761)"),
           el("textarea", { className: "ag-textarea", value: editor.keywordsText, onInput: (e) => {
             editor.keywordsText = e.target.value;
+            syncFencePreview();
           } })
         ),
         el(
@@ -2196,6 +2861,7 @@
           el("label", { className: "ag-label" }, "\u81EA\u5B9A\u4E49\u963B\u65AD\u6B63\u5219 (forbiddenPatterns\uFF0C\u6BCF\u884C\u4E00\u6761)"),
           el("textarea", { className: "ag-textarea", value: editor.forbiddenText, onInput: (e) => {
             editor.forbiddenText = e.target.value;
+            syncFencePreview();
           } })
         ),
         el(
@@ -2204,6 +2870,7 @@
           el("label", { className: "ag-label" }, "\u8C41\u514D\u767D\u540D\u5355\u6B63\u5219 (allowlistPatterns\uFF0C\u6BCF\u884C\u4E00\u6761)"),
           el("textarea", { className: "ag-textarea", value: editor.allowlistText, onInput: (e) => {
             editor.allowlistText = e.target.value;
+            syncFencePreview();
           } })
         )
       ),
@@ -2221,6 +2888,7 @@
             el("label", { className: "ag-label" }, "\u5339\u914D\u6B63\u5219"),
             el("input", { className: "ag-input ag-mono", value: row.pattern, onInput: (e) => {
               row.pattern = e.target.value;
+              syncFencePreview();
             } })
           ),
           el(
@@ -2229,6 +2897,7 @@
             el("label", { className: "ag-label" }, "\u66FF\u6362\u6587\u672C"),
             el("input", { className: "ag-input ag-mono", value: row.replacement, onInput: (e) => {
               row.replacement = e.target.value;
+              syncFencePreview();
             } })
           ),
           el(
@@ -2237,6 +2906,7 @@
             el("label", { className: "ag-label" }, "\u89C4\u5219 ID\uFF08\u53EF\u7559\u7A7A\uFF09"),
             el("input", { className: "ag-input ag-mono", value: row.ruleId, onInput: (e) => {
               row.ruleId = e.target.value;
+              syncFencePreview();
             } })
           )
         ),
@@ -2258,6 +2928,12 @@
         } }, "\u653E\u5F03\u8349\u7A3F\uFF0C\u6062\u590D\u5DF2\u4FDD\u5B58\u914D\u7F6E"),
         el("button", { type: "button", className: "ag-btn ag-btn-primary", disabled: state.fenceSaving, onClick: saveFence }, "\u4FDD\u5B58\u56F4\u680F\u914D\u7F6E")
       )
+    );
+    return el(
+      "div",
+      { className: "ag-doc-split" },
+      el("div", { className: "ag-doc-main" }, fenceCard),
+      el("aside", { className: "ag-doc-aside" }, fencePreviewSlot)
     );
   }
   function renderSecretsVault() {
@@ -2509,6 +3185,11 @@
         setBanner("danger", `\u4FDD\u5B58\u81EA\u52A8\u544A\u8B66\u7B56\u7565\u5931\u8D25\uFF1A${err.message}`);
       }
     };
+    const alertsPreviewSlot = draft ? el("div", { dataset: { alertsPreviewSlot: "1" } }, renderAlertEscalationSchematic(draft, alerts)) : null;
+    const syncAlertsPreview = () => {
+      if (!alertsPreviewSlot || !draft) return;
+      replaceSlotChild(alertsPreviewSlot, renderAlertEscalationSchematic(draft, state.status?.injectionAlerts || alerts));
+    };
     const renderBaseRuleRow = (title, ruleObj) => el(
       "div",
       { className: "ag-kv-item ag-form", style: { gap: "8px" } },
@@ -2521,6 +3202,7 @@
           { className: "ag-check" },
           el("input", { type: "checkbox", checked: ruleObj.enabled !== false, onChange: (e) => {
             ruleObj.enabled = e.target.checked;
+            syncAlertsPreview();
           } }),
           "\u542F\u7528"
         )
@@ -2540,6 +3222,7 @@
             value: String(ruleObj.threshold),
             onInput: (e) => {
               ruleObj.threshold = Number(e.target.value) || 1;
+              syncAlertsPreview();
             }
           })
         ),
@@ -2555,6 +3238,7 @@
             value: String(ruleObj.windowSeconds),
             onInput: (e) => {
               ruleObj.windowSeconds = Number(e.target.value) || 600;
+              syncAlertsPreview();
             }
           })
         ),
@@ -2570,6 +3254,7 @@
             value: String(ruleObj.cooldownSeconds),
             onInput: (e) => {
               ruleObj.cooldownSeconds = Number(e.target.value) || 0;
+              syncAlertsPreview();
             }
           })
         )
@@ -2593,6 +3278,7 @@
           el("button", { type: "button", className: "ag-btn ag-btn-primary", onClick: saveAlertConfig }, "\u4FDD\u5B58\u544A\u8B66\u7B56\u7565")
         )
       ),
+      alertsPreviewSlot,
       el(
         "div",
         { className: "ag-btn-row" },
@@ -2601,6 +3287,7 @@
           { className: "ag-check" },
           el("input", { type: "checkbox", checked: draft.enabled !== false, onChange: (e) => {
             draft.enabled = e.target.checked;
+            syncAlertsPreview();
           } }),
           "\u542F\u7528\u81EA\u52A8\u9608\u503C\u544A\u8B66\u5F15\u64CE"
         ),

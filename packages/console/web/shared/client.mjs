@@ -48,6 +48,29 @@ export function el(tag, attrs = {}, ...children) {
   return node;
 }
 
+export function svgEl(tag, attrs = {}, children = []) {
+  const node = typeof document.createElementNS === 'function'
+    ? document.createElementNS('http://www.w3.org/2000/svg', tag)
+    : document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    const attrName = k === 'className' ? 'class' : k;
+    node.setAttribute(attrName, v === true ? '' : String(v));
+  }
+  const appendItem = item => {
+    if (item === undefined || item === null || item === false) return;
+    if (Array.isArray(item)) { for (const sub of item) appendItem(sub); return; }
+    if (item instanceof Node) node.appendChild(item);
+    else node.appendChild(document.createTextNode(String(item)));
+  };
+  if (Array.isArray(children)) {
+    for (const child of children) appendItem(child);
+  } else {
+    appendItem(children);
+  }
+  return node;
+}
+
 export function formatIsoTime(iso) {
   if (!iso) return '—';
   const d = new Date(iso);
