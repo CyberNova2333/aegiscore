@@ -492,3 +492,151 @@ test('aegis-cli validates ports, dry-run deletes, skips grace on peer collision,
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('install-cli manages global aegiscore/aegis-core wrappers, guards unmanaged files, and runs from tmpdir', () => {
+  const repoRoot = path.resolve(import.meta.dirname, '..', '..');
+  const installerPath = path.join(repoRoot, 'scripts', 'install-cli.mjs');
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'aegiscore-install-cli-'));
+  const binDir = path.join(sandbox, 'bin');
+  const primaryPath = path.join(binDir, 'aegiscore');
+  const aliasPath = path.join(binDir, 'aegis-core');
+
+  const runInstaller = (args, extraEnv = {}) => spawnSync(process.execPath, [installerPath, ...args], {
+    cwd: os.tmpdir(),
+    encoding: 'utf8',
+    timeout: 15_000,
+    env: { ...process.env, ...extraEnv },
+  });
+
+  try {
+    // 1. Dry-run makes no filesystem changes
+    const dry = runInstaller(['--bin-dir', binDir, '--dry-run', '--json']);
+    assert.equal(dry.status, 0, dry.stderr);
+    const dryJson = JSON.parse(dry.stdout);
+    assert.equal(dryJson.ok, true);
+    assert.equal(dryJson.dryRun, true);
+    assert.equal(fs.existsSync(binDir), false);
+    assert.deepEqual(dryJson.entries.map(e => [e.command, e.action]), [
+      ['aegiscore', 'would_install'],
+      ['aegis-core', 'would_install'],
+    ]);
+
+    // 2. Real install into temp binDir and verify PATH detection
+    const testPath = `${binDir}${path.delimiter}${process.env.PATH || ''}`;
+    const inst = runInstaller(['--bin-dir', binDir, '--json'], { PATH: testPath });
+    assert.equal(inst.status, 0, inst.stderr);
+    const instJson = JSON.parse(inst.stdout);
+    assert.equal(instJson.ok, true);
+    assert.equal(instJson.inPath, true);
+    assert.equal((fs.statSync(primaryPath).mode & 0o111) !== 0, true);
+    assert.equal(fs.lstatSync(aliasPath).isSymbolicLink(), true);
+    assert.equal(fs.readlinkSync(aliasPath), 'aegiscore');
+
+    // 3. Direct invocation from os.tmpdir() works for both command and alias
+    const helpPrimary = spawnSync('aegiscore', ['--help'], {
+      cwd: os.tmpdir(),
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: { ...process.env, PATH: testPath },
+    });
+    assert.equal(helpPrimary.status, 0, helpPrimary.stderr);
+    assert.match(helpPrimary.stdout, /aegiscore start/);
+
+    const helpAlias = spawnSync('aegis-core', ['--help'], {
+      cwd: os.tmpdir(),
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: { ...process.env, PATH: testPath },
+    });
+    assert.equal(helpAlias.status, 0, helpAlias.stderr);
+    assert.match(helpAlias.stdout, /aegiscore start/);
+
+    // 4. Re-install updates idempotently, then uninstall removes managed entries
+    const reinst = runInstaller(['--bin-dir', binDir, '--json']);
+    assert.equal(reinst.status, 0, reinst.stderr);
+    assert.deepEqual(JSON.parse(reinst.stdout).entries.map(e => e.action), ['updated', 'updated']);
+
+    const uninst = runInstaller(['--bin-dir', binDir, '--uninstall', '--json']);
+    assert.equal(uninst.status, 0, uninst.stderr);
+    assert.equal(fs.existsSync(primaryPath), false);
+    assert.equal(fs.existsSync(aliasPath), false);
+
+    // 5. Unmanaged collision guard + selective uninstall + --force override
+    fs.mkdirSync(binDir, { recursive: true, mode: 0o755 });
+    const customMarker = '#!/bin/sh\necho unmanaged-custom\n';
+    fs.writeFileSync(primaryPath, customMarker, { mode: 0o755 });
+    fs.writeFileSync(aliasPath, customMarker, { mode: 0o755 });
+
+    const refused = runInstaller(['--bin-dir', binDir, '--json']);
+    assert.notEqual(refused.status, 0);
+    assert.equal(JSON.parse(refused.stderr).error.code, 'UNMANAGED_TARGET');
+    assert.equal(fs.readFileSync(primaryPath, 'utf8'), customMarker);
+
+    const forceNoAlias = runInstaller(['--bin-dir', binDir, '--no-alias', '--force', '--json']);
+    assert.equal(forceNoAlias.status, 0, forceNoAlias.stderr);
+
+    const selectiveUninst = runInstaller(['--bin-dir', binDir, '--uninstall', '--json']);
+    assert.equal(selectiveUninst.status, 0, selectiveUninst.stderr);
+    const selJson = JSON.parse(selectiveUninst.stdout);
+    assert.deepEqual(selJson.entries.map(e => [e.command, e.action]), [
+      ['aegis-core', 'skipped_unmanaged'],
+      ['aegiscore', 'removed'],
+    ]);
+    assert.equal(fs.existsSync(primaryPath), false);
+    assert.equal(fs.readFileSync(aliasPath, 'utf8'), customMarker);
+
+    const forced = runInstaller(['--bin-dir', binDir, '--force', '--json']);
+    assert.equal(forced.status, 0, forced.stderr);
+    assert.equal(fs.lstatSync(aliasPath).isSymbolicLink(), true);
+
+    const finalUninst = runInstaller(['--bin-dir', binDir, '--uninstall', '--json']);
+    assert.equal(finalUninst.status, 0, finalUninst.stderr);
+    assert.equal(fs.existsSync(primaryPath), false);
+    assert.equal(fs.existsSync(aliasPath), false);
+
+    // 6. Legacy deploy.sh wrapper migration, FALLBACK_NODE priority over shadowed node, and empty --state-dir rejection
+    const cliPath = path.join(repoRoot, 'scripts', 'aegis-cli.mjs');
+    const q = v => `'${v.replace(/'/g, "'\\''")}'`;
+    const legacyWrapper = `#!/usr/bin/env bash\nset -euo pipefail\nexec ${q(process.execPath)} ${q(cliPath)} "$@"\n`;
+    fs.mkdirSync(binDir, { recursive: true, mode: 0o755 });
+    fs.writeFileSync(aliasPath, legacyWrapper, { mode: 0o755 });
+    const migrated = runInstaller(['--bin-dir', binDir, '--json']);
+    assert.equal(migrated.status, 0, migrated.stderr);
+    assert.equal(fs.lstatSync(aliasPath).isSymbolicLink(), true);
+
+    const shadowDir = path.join(sandbox, 'shadow');
+    fs.mkdirSync(shadowDir, { recursive: true, mode: 0o755 });
+    fs.writeFileSync(path.join(shadowDir, 'node'), '#!/bin/sh\necho SHADOW_HIJACKED >&2\nexit 99\n', { mode: 0o755 });
+    const unhijacked = spawnSync(primaryPath, ['--help'], {
+      cwd: os.tmpdir(),
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: { ...process.env, PATH: `${shadowDir}${path.delimiter}${process.env.PATH || ''}` },
+    });
+    assert.equal(unhijacked.status, 0, unhijacked.stderr);
+    assert.match(unhijacked.stdout, /aegiscore start/);
+
+    const emptyStateCli = runCli(['--json', 'doctor', '--state-dir', '   ']);
+    assert.notEqual(emptyStateCli.status, 0);
+    assert.equal(JSON.parse(emptyStateCli.stderr).error.code, 'INVALID_STATE_DIR');
+
+    const deployEmpty = spawnSync('bash', [path.join(repoRoot, 'scripts', 'deploy.sh'), '--state-dir', '', '--dry-run'], {
+      cwd: os.tmpdir(),
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    assert.equal(deployEmpty.status, 2);
+    assert.match(deployEmpty.stderr, /--state-dir cannot be empty/);
+
+    const valueWarnState = makeTempStateDir('aegis-cli-warn-');
+    try {
+      const valueSet = runCli(['secrets', 'set', '--unit', 'gateway-upstream', '--key', 'UPSTREAM_API_KEY', '--value', 'cli-arg-secret-test', '--dry-run', '--state-dir', valueWarnState]);
+      assert.equal(valueSet.status, 0);
+      assert.match(valueSet.stderr, /--value exposes secret/i);
+    } finally {
+      fs.rmSync(valueWarnState, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

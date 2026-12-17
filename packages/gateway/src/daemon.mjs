@@ -24,6 +24,7 @@ import { createAlertNotifier } from './alert-notifier.mjs';
 import { createInjectionAlertStore } from './injection-alerts.mjs';
 import { createOllamaController } from './ollama.mjs';
 import {
+  readAlertConfigForConsoleSync,
   readAlertConfigSync,
   readFenceConfigForConsoleSync,
   readFenceConfigSync,
@@ -229,7 +230,9 @@ export async function startAegisDaemon({
         windowSeconds: alert.windowSeconds,
       });
       if (alertNotifier) {
-        void alertNotifier.dispatchAlert(alert).catch(() => {});
+        try {
+          void alertNotifier.dispatchAlert(alert).catch(() => {});
+        } catch {}
       }
     },
   });
@@ -257,8 +260,16 @@ export async function startAegisDaemon({
   });
 
   const recordAlertHitSafe = event => {
+    let cfg = DEFAULT_ALERT_CONFIG;
     try {
-      const cfg = getEffectiveAlertConfig();
+      cfg = getEffectiveAlertConfig();
+    } catch (err) {
+      appendSanitizedAuditLog(stateDir, 'alert_config_invalid_fallback', {
+        outcome: 'fallback_default',
+        detail: String(err?.message || 'Alert configuration failed validation; using default rules.'),
+      });
+    }
+    try {
       injectionAlerts.record(event, cfg);
     } catch {
       appendSanitizedAuditLog(stateDir, 'injection_alert_store_failed', { outcome: 'write_failed' });
@@ -296,7 +307,17 @@ export async function startAegisDaemon({
         getGatewayServer: () => (kernelControl ? kernelControl.getService('gateway:server') : null),
         getInjectionAlerts: () => injectionAlerts.list(),
         getAlertDeliveries: () => injectionAlerts.listDeliveries({ limit: 50 }),
-        readAlertConfig: () => getEffectiveAlertConfig(),
+        readAlertConfig: () => {
+          try {
+            return { config: getEffectiveAlertConfig(), validationError: null };
+          } catch {
+            return readAlertConfigForConsoleSync(stateDir, {
+              blockedOrigins: getEffectiveBlockedOrigins(),
+              fallback: DEFAULT_ALERT_CONFIG,
+              requirePrivateState,
+            });
+          }
+        },
         writeAlertConfig: raw => writeAlertConfigSync(stateDir, raw, {
           blockedOrigins: getEffectiveBlockedOrigins(),
           requirePrivateState,

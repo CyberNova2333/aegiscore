@@ -26,6 +26,10 @@ const STREAM_OVERLAP_CHARS = 512;
 const STREAM_INSPECT_STEP_CHARS = 32;
 const STREAM_MAX_PENDING_BYTES = 256 * 1024;
 const MAX_ACTIVE_STREAMS = 1024;
+// Bounded re-inspection of in-place redaction rewrites: a replacement payload
+// can itself form new matches with the surrounding buffer, so each rewrite is
+// re-inspected before release; a chain that never stabilizes fails closed.
+const MAX_INPLACE_REDACT_ROUNDS = 3;
 
 function resolveHoldbackChars(config) {
   const raw = config?.streaming?.holdbackChars;
@@ -143,6 +147,13 @@ function recordInPlaceRedaction(state, oldPending, newPending) {
       const ns = Math.max(0, s + delta);
       const ne = Math.max(ns, e + delta);
       if (ne > ns) shifted.push([ns, ne]);
+    } else {
+      if (s < modStart) shifted.push([s, modStart]);
+      if (e > oldTailIdx) {
+        const ns = Math.max(0, oldTailIdx + delta);
+        const ne = Math.max(ns, e + delta);
+        if (ne > ns) shifted.push([ns, ne]);
+      }
     }
   }
   state.redactedSpans = shifted;
@@ -598,95 +609,127 @@ export async function apply(ctx, cfg = {}) {
   }
 
   async function inspectPendingBuffer(state, stage, meta, config, streamId) {
-    let inspectablePending = state.pendingText;
-    let deferredTail = '';
-    if (
-      stage === 'stream_chunk'
-      && inspectablePending.length > 0
-      && isHighSurrogate(inspectablePending.charCodeAt(inspectablePending.length - 1))
-    ) {
-      deferredTail = inspectablePending.slice(-1);
-      inspectablePending = inspectablePending.slice(0, -1);
-    }
     const safeOverlap = ensureWellFormedUtf16(state.overlapTail);
-    const safePending = ensureWellFormedUtf16(inspectablePending);
-    // Release the exact text we inspect. Keep a trailing high surrogate until
-    // the next text chunk can complete it; finalization normalizes lone halves.
+    // The overlap is already-released text and never changes during in-place
+    // rewrites; re-inspection rounds only rewrite the pending region after it.
     state.overlapTail = safeOverlap;
-    state.pendingText = safePending + deferredTail;
-    const windowText = safeOverlap + safePending;
-    if (!windowText) {
+    let inPlaceRedactions = 0;
+    for (;;) {
+      // Release the exact text we inspect. Keep a trailing high surrogate until
+      // the next text chunk can complete it; finalization normalizes lone halves.
+      let inspectablePending = state.pendingText;
+      let deferredTail = '';
+      if (
+        stage === 'stream_chunk'
+        && inspectablePending.length > 0
+        && isHighSurrogate(inspectablePending.charCodeAt(inspectablePending.length - 1))
+      ) {
+        deferredTail = inspectablePending.slice(-1);
+        inspectablePending = inspectablePending.slice(0, -1);
+      }
+      const safePending = ensureWellFormedUtf16(inspectablePending);
+      state.pendingText = safePending + deferredTail;
+      const windowText = safeOverlap + safePending;
+      if (!windowText) {
+        state.uninspectedChars = 0;
+        return { blocked: false, verdict: null };
+      }
+
+      const req = buildContentInspectRequest({
+        protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+        stage,
+        requestId: meta.requestId,
+        streamId: meta.streamId,
+        seq: meta.seq ?? 0,
+        route: meta.route || 'default',
+        payload: { text: windowText },
+        modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: windowText }],
+      });
+      const { verdict } = await client.inspect(req, config, { signal: meta.signal });
+      if (meta.signal?.aborted || state.aborted || (stage !== 'stream_end' && activeStreams.get(streamId) !== state)) {
+        return failStream(meta, 'FENCE-STREAM-STATE', 'Stream is not active.');
+      }
+      recordVerdict(stage, req.route, verdict);
+      maybeRecordInjection(verdict, stage, req, meta.alertContext);
       state.uninspectedChars = 0;
-      return { blocked: false, verdict: null };
-    }
 
-    const req = buildContentInspectRequest({
-      protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
-      stage,
-      requestId: meta.requestId,
-      streamId: meta.streamId,
-      seq: meta.seq ?? 0,
-      route: meta.route || 'default',
-      payload: { text: windowText },
-      modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: windowText }],
-    });
-    const { verdict } = await client.inspect(req, config, { signal: meta.signal });
-    if (meta.signal?.aborted || state.aborted || (stage !== 'stream_end' && activeStreams.get(streamId) !== state)) {
-      return failStream(meta, 'FENCE-STREAM-STATE', 'Stream is not active.');
-    }
-    recordVerdict(stage, req.route, verdict);
-    maybeRecordInjection(verdict, stage, req, meta.alertContext);
-    state.uninspectedChars = 0;
-
-    if (verdict.decision === 'allow') {
-      return { blocked: false, verdict };
-    }
-
-    if (verdict.decision === 'redact' && typeof verdict.redactedPayload === 'string') {
-      const safeRedacted = ensureWellFormedUtf16(verdict.redactedPayload);
-      const lcp = safeCommonPrefixLen(safeOverlap, safeRedacted);
-      if (lcp < safeOverlap.length) {
-        // Match crossed back into already-released overlapTail (> holdbackChars); fail closed.
-        cleanupStream(streamId);
-        const blockVerdict = validateContentInspectVerdict({
-          protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
-          decision: 'block',
-          categories: verdict.categories?.length ? [...verdict.categories] : ['fence.fail_closed'],
-          ruleId: verdict.ruleId || 'FENCE-STREAM-OVERLAP-BLOCK',
-          score: verdict.score ?? 0.95,
-          failClosed: true,
-          reason: `Sensitive match crossed already-released stream holdback boundary (${verdict.ruleId || 'policy'}); blocking fail-closed.`,
-          ...(meta.requestId ? { requestId: meta.requestId } : {}),
-        }, { stage });
-        recordVerdict(stage, req.route, blockVerdict);
-        return {
-          blocked: true,
-          code: 'FENCE_FAIL_CLOSED',
-          rule: blockVerdict.ruleId,
-          reason: blockVerdict.reason,
-          verdict: blockVerdict,
-        };
+      if (verdict.decision === 'allow') {
+        return { blocked: false, verdict };
       }
-      const nextPending = safeRedacted.slice(safeOverlap.length) + deferredTail;
-      if (Buffer.byteLength(nextPending, 'utf8') + state.events.bytes > streamLimit(config)) {
-        return failStream(meta, 'FENCE-STREAM-MAX-PENDING', 'Stream holdback buffer exceeded its configured limit.');
-      }
-      state.events.remap(state.pendingText, nextPending);
-      recordInPlaceRedaction(state, state.pendingText, nextPending);
-      state.pendingText = nextPending;
-      state.anyRedacted = true;
-      state.lastNonAllowVerdict = pickHigherVerdict(state.lastNonAllowVerdict, verdict);
-      return { blocked: false, verdict };
-    }
 
-    cleanupStream(streamId);
-    return {
-      blocked: true,
-      code: verdict.failClosed ? 'FENCE_FAIL_CLOSED' : 'FENCE_STREAM_BLOCKED',
-      rule: verdict.ruleId || 'FENCE-STREAM-BLOCKED',
-      reason: verdict.reason || 'Stream output blocked by offline deterministic rule fence.',
-      verdict,
-    };
+      if (verdict.decision === 'redact' && typeof verdict.redactedPayload === 'string') {
+        const safeRedacted = ensureWellFormedUtf16(verdict.redactedPayload);
+        const lcp = safeCommonPrefixLen(safeOverlap, safeRedacted);
+        if (lcp < safeOverlap.length) {
+          // Match crossed back into already-released overlapTail (> holdbackChars); fail closed.
+          cleanupStream(streamId);
+          const blockVerdict = validateContentInspectVerdict({
+            protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+            decision: 'block',
+            categories: verdict.categories?.length ? [...verdict.categories] : ['fence.fail_closed'],
+            ruleId: verdict.ruleId || 'FENCE-STREAM-OVERLAP-BLOCK',
+            score: verdict.score ?? 0.95,
+            failClosed: true,
+            reason: `Sensitive match crossed already-released stream holdback boundary (${verdict.ruleId || 'policy'}); blocking fail-closed.`,
+            ...(meta.requestId ? { requestId: meta.requestId } : {}),
+          }, { stage });
+          recordVerdict(stage, req.route, blockVerdict);
+          return {
+            blocked: true,
+            code: 'FENCE_FAIL_CLOSED',
+            rule: blockVerdict.ruleId,
+            reason: blockVerdict.reason,
+            verdict: blockVerdict,
+          };
+        }
+        const nextPending = safeRedacted.slice(safeOverlap.length) + deferredTail;
+        if (Buffer.byteLength(nextPending, 'utf8') + state.events.bytes > streamLimit(config)) {
+          return failStream(meta, 'FENCE-STREAM-MAX-PENDING', 'Stream holdback buffer exceeded its configured limit.');
+        }
+        state.events.remap(state.pendingText, nextPending);
+        recordInPlaceRedaction(state, state.pendingText, nextPending);
+        state.pendingText = nextPending;
+        state.anyRedacted = true;
+        state.lastNonAllowVerdict = pickHigherVerdict(state.lastNonAllowVerdict, verdict);
+        inPlaceRedactions += 1;
+        if (inPlaceRedactions >= MAX_INPLACE_REDACT_ROUNDS) {
+          // The replacement keeps producing non-allow verdicts (e.g. a rule
+          // whose replacement re-triggers itself). Fail closed instead of
+          // looping forever or releasing an unbounded rewrite chain.
+          cleanupStream(streamId);
+          const loopVerdict = validateContentInspectVerdict({
+            protocolVersion: CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+            decision: 'block',
+            categories: ['fence.redact_loop'],
+            ruleId: 'FENCE-STREAM-REDACT-LOOP',
+            failClosed: true,
+            reason: `In-place stream redaction did not stabilize within ${MAX_INPLACE_REDACT_ROUNDS} rewrites; failing closed.`,
+            ...(meta.requestId ? { requestId: meta.requestId } : {}),
+          }, { stage });
+          recordVerdict(stage, req.route, loopVerdict);
+          return {
+            blocked: true,
+            code: 'FENCE_FAIL_CLOSED',
+            rule: loopVerdict.ruleId,
+            reason: loopVerdict.reason,
+            verdict: loopVerdict,
+          };
+        }
+        // The replacement text can form new matches with the surrounding
+        // buffer (replacement + adjacent pending text); re-inspect the
+        // rewritten window before any of it is released.
+        continue;
+      }
+
+      cleanupStream(streamId);
+      return {
+        blocked: true,
+        code: verdict.failClosed ? 'FENCE_FAIL_CLOSED' : 'FENCE_STREAM_BLOCKED',
+        rule: verdict.ruleId || 'FENCE-STREAM-BLOCKED',
+        reason: verdict.reason || 'Stream output blocked by offline deterministic rule fence.',
+        verdict,
+      };
+    }
   }
 
   if (cfg.eagerStart === true) {

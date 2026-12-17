@@ -525,3 +525,19 @@ export function setSessionPersistenceSync(stateDir, { sessionPersistence, requir
   saveAuthState(stateDir, { ...rec, sessionPersistence: mode, authVersion: (rec.authVersion || 1) + 1 }, { requirePrivateState });
   return readWebUiAuthSync(stateDir, { requirePrivateState });
 }
+
+export async function enrollPasskeyAsync(stateDir, opts = {}) {
+  return withAuthStateLock(stateDir, () => enrollPasskeySync(stateDir, opts));
+}
+
+export async function updatePasskeySignCountAsync(stateDir, opts = {}) {
+  return withAuthStateLock(stateDir, () => updatePasskeySignCountSync(stateDir, opts));
+}
+
+export async function revokePasskeyAsync(stateDir, opts = {}) {
+  return withAuthStateLock(stateDir, () => revokePasskeySync(stateDir, opts));
+}
+
+export async function setSessionPersistenceAsync(stateDir, opts = {}) {
+  return withAuthStateLock(stateDir, () => setSessionPersistenceSync(stateDir, opts));
+}

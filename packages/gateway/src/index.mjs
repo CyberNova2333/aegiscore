@@ -30,6 +30,7 @@ export {
   readFenceConfigForConsoleSync,
   writeFenceConfigSync,
   readAlertConfigSync,
+  readAlertConfigForConsoleSync,
   writeAlertConfigSync,
 } from './config-stores.mjs';
 export {

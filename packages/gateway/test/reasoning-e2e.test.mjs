@@ -169,3 +169,159 @@ test('reasoning_content is reviewed, streamed in its own channel, and bounded fo
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('long-output review preserves combined inputDigest, honors input-only scope, and never overwrites after-hook redaction', async () => {
+  const { MechanismSlot, validateModerationConfig } = await import('@aegis-core/shared');
+  const { createAegisHttpServer, createModerationDispatchPipeline } = await import('../src/index.mjs');
+  const { apply: applyLlmGuard } = await import('../../../plugins/llm-guard/src/index.mjs');
+
+  const inspectSlot = new MechanismSlot({ name: 'content:inspect@1', policy: 'trusted', allowReplace: false });
+  const streamSlot = new MechanismSlot({ name: 'content:stream@1', policy: 'trusted', allowReplace: false });
+  const disposers = [];
+  const fakeCtx = {
+    effect(fn) {
+      const clean = fn();
+      if (typeof clean === 'function') disposers.push(clean);
+      return clean;
+    },
+  };
+  const bindSlot = slot => Object.create(slot, { ctx: { value: fakeCtx }, [Symbol.for('cordis.original')]: { value: slot } });
+
+  let scope = 'combined';
+  let forceAfterRedact = false;
+  const inspectedCalls = [];
+  const mockClient = {
+    inspect: async req => {
+      inspectedCalls.push({ stage: req.stage, requestId: req.requestId, payload: req.payload });
+      if (forceAfterRedact && req.stage === 'combined' && typeof req.payload?.result === 'object') {
+        return {
+          verdict: {
+            protocolVersion: 2,
+            decision: 'redact',
+            categories: ['security.after_redact'],
+            ruleId: 'AFTER-REDACT-RULE',
+            redactedPayload: '[REDACTED_BY_AFTER_HOOK]',
+          },
+        };
+      }
+      return {
+        verdict: {
+          protocolVersion: 2,
+          decision: 'allow',
+          categories: [],
+          score: 0.01,
+          latencyMs: 1,
+        },
+      };
+    },
+    streamStart: async () => ({ decision: 'allow', categories: [] }),
+    streamChunk: async () => ({ decision: 'allow', categories: [] }),
+    streamEnd: async () => ({ decision: 'allow', categories: [] }),
+    getMetrics: () => ({ running: true, available: true }),
+    close: async () => {},
+    isClosed: () => false,
+  };
+
+  await applyLlmGuard({
+    get(name) {
+      if (name === 'content:inspect@1') return bindSlot(inspectSlot);
+      if (name === 'content:stream@1') return bindSlot(streamSlot);
+      return null;
+    },
+    effect: fn => fakeCtx.effect(fn),
+  }, {
+    client: mockClient,
+    preferInlineConfig: false,
+    readStoredConfig: () => validateModerationConfig({ mode: 'local-only', defaultScope: scope }),
+  });
+
+  const dispatch = createModerationDispatchPipeline({
+    slots: {
+      contentInspect: inspectSlot,
+      contentStream: streamSlot,
+      policyRule: { entries: () => [] },
+    },
+    isReady: () => true,
+  });
+
+  // Upstream that returns >1500 chars and reasoning_content
+  const upstream = http.createServer(async (req, res) => {
+    for await (const _ of req) {}
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'chatcmpl-compose',
+      object: 'chat.completion',
+      created: 0,
+      model: 'mock-model',
+      choices: [{
+        index: 0,
+        message: {
+          role: 'assistant',
+          content: 'L'.repeat(1600),
+          reasoning_content: 'R'.repeat(64),
+        },
+        finish_reason: 'stop',
+      }],
+    }));
+  });
+  await new Promise(r => upstream.listen(0, '127.0.0.1', r));
+  const upUrl = `http://127.0.0.1:${upstream.address().port}/v1`;
+  const gw = await createAegisHttpServer({
+    host: '127.0.0.1',
+    port: 0,
+    getGatewayApiKey: () => 'gw-comp-key',
+    getGatewayAdminApiKey: () => 'adm-comp-key',
+    dispatch,
+    getModerationConfig: () => validateModerationConfig({
+      mode: 'local-only',
+      defaultScope: scope,
+      upstreamProxy: { enabled: true, baseUrl: upUrl, allowLoopbackHttp: true },
+    }),
+  });
+  try {
+    // 1. Under combined scope: chunk sub-inspections receive stage='combined' and original inputDigest
+    scope = 'combined';
+    inspectedCalls.length = 0;
+    const combRes = await fetch(`${gw.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer gw-comp-key', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'mock-model', messages: [{ role: 'user', content: 'CORRELATED_PROMPT_XYZ' }] }),
+    });
+    assert.equal(combRes.status, 200);
+    const combJson = await combRes.json();
+    assert.equal(combJson.choices[0].message.content, 'L'.repeat(1600));
+    const subCalls = inspectedCalls.filter(c => c.requestId.includes(':reasoning:') || c.requestId.includes(':content:'));
+    assert.ok(subCalls.length >= 2);
+    assert.ok(subCalls.every(c => c.stage === 'combined' && c.payload?.inputDigest === 'CORRELATED_PROMPT_XYZ'),
+      'long-output & reasoning chunks must carry combined inputDigest');
+
+    // 2. Under input-only scope: honorScope=true skips llm-guard output inspection on long content & reasoning
+    scope = 'input-only';
+    inspectedCalls.length = 0;
+    const inOnlyRes = await fetch(`${gw.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer gw-comp-key', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'mock-model', messages: [{ role: 'user', content: 'INPUT_ONLY_PROMPT' }] }),
+    });
+    assert.equal(inOnlyRes.status, 200);
+    assert.deepEqual(inspectedCalls.map(c => c.stage), ['input']);
+
+    // 3. After-hook redaction on reviewResponse must NOT be overwritten by raw pendingContent/pendingReasoning
+    scope = 'combined';
+    forceAfterRedact = true;
+    const redactRes = await fetch(`${gw.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer gw-comp-key', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'mock-model', messages: [{ role: 'user', content: 'TRIGGER_AFTER_REDACT' }] }),
+    });
+    assert.equal(redactRes.status, 200);
+    assert.equal(redactRes.headers.get('x-aegis-action'), 'redact');
+    const redactJson = await redactRes.json();
+    assert.equal(redactJson.choices[0].message.content, '[REDACTED_BY_AFTER_HOOK]');
+    assert.equal(redactJson.choices[0].message.reasoning_content, '[REDACTED:REASONING]');
+  } finally {
+    await gw.close();
+    await new Promise(r => upstream.close(r));
+    for (const d of disposers) await Promise.resolve(d()).catch(() => {});
+  }
+});

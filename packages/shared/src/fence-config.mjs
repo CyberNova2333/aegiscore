@@ -1384,29 +1384,49 @@ function analyzeRegexSafety(pattern) {
     };
   }
 
-  // Python re.search restarts at every position. Even a deterministic group
-  // repetition becomes quadratic when a later assertion or token can fail.
-  function checkSearchRestarts(node, anchored = false, hasSuffix = false) {
+  // Python re.search restarts at every position. Even a deterministic group or
+  // overlapping repeated atom becomes quadratic when a later token can fail.
+  function checkSearchRestarts(node, anchored = false, hasSuffix = false, followFirst = EMPTY_CHAR_SET) {
     if (!node) return;
     if (node.isAssertion) {
-      if (node.body) checkSearchRestarts(node.body, anchored, hasSuffix);
+      if (node.body) checkSearchRestarts(node.body, anchored, hasSuffix, followFirst);
     } else if (node.kind === 'group') {
-      checkSearchRestarts(node.body, anchored, hasSuffix);
+      checkSearchRestarts(node.body, anchored, hasSuffix, followFirst);
     } else if (node.kind === 'alternation') {
-      for (const branch of node.branches) checkSearchRestarts(branch, anchored, hasSuffix);
+      for (const branch of node.branches) checkSearchRestarts(branch, anchored, hasSuffix, followFirst);
     } else if (node.kind === 'branch') {
       let fixedStart = anchored;
       for (let i = 0; i < node.items.length; i += 1) {
         const item = node.items[i];
         const suffix = hasSuffix || node.items.slice(i + 1).some(next => next.minLen > 0 || next.canFail || next.body && next.isAssertion);
-        checkSearchRestarts(item, fixedStart, suffix);
+        let tailFirst = EMPTY_CHAR_SET;
+        let tailNullable = true;
+        for (let j = i + 1; j < node.items.length; j += 1) {
+          const next = node.items[j];
+          if (next.isAssertion) {
+            if (next.body) tailFirst = charSetUnion(tailFirst, next.body.firstSet);
+            continue;
+          }
+          tailFirst = charSetUnion(tailFirst, next.firstSet);
+          if (!next.nullable) {
+            tailNullable = false;
+            break;
+          }
+        }
+        const itemFollowFirst = tailNullable ? charSetUnion(tailFirst, followFirst) : tailFirst;
+        checkSearchRestarts(item, fixedStart, suffix, itemFollowFirst);
         if (item.startAnchor) fixedStart = true;
       }
     } else if (node.kind === 'quantified') {
-      if (!anchored && hasSuffix && node.max === Infinity && node.atom.kind !== 'atom') {
-        fail('Unanchored repeated groups with a fallible suffix risk quadratic search backtracking.');
+      if (!anchored && hasSuffix && node.max === Infinity) {
+        if (node.atom.kind !== 'atom') {
+          fail('Unanchored repeated groups with a fallible suffix risk quadratic search backtracking.');
+        }
+        if (charSetIntersects(node.allSet, followFirst)) {
+          fail('Unanchored repeated class overlapping a fallible suffix risks quadratic search backtracking.');
+        }
       }
-      checkSearchRestarts(node.atom, anchored, hasSuffix);
+      checkSearchRestarts(node.atom, anchored, hasSuffix, followFirst);
     }
   }
 

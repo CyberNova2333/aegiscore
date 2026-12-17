@@ -34,7 +34,8 @@ for (const variant of ['fence', 'moderation']) {
     try {
       let source = await readFile(new URL('../web/console/main.mjs', import.meta.url), 'utf8');
       source = source.replace("'../shared/client.mjs'", JSON.stringify(new URL('../web/shared/client.mjs', import.meta.url).href))
-        .replace("'./config-drafts.mjs'", JSON.stringify(new URL('../web/console/config-drafts.mjs', import.meta.url).href));
+        .replace("'./config-drafts.mjs'", JSON.stringify(new URL('../web/console/config-drafts.mjs', import.meta.url).href))
+        .replace("'./posture.mjs'", JSON.stringify(new URL('../web/console/posture.mjs', import.meta.url).href));
       const bootstrap = /state\.theme = initTheme\(\);\s*void refreshAuthState\(\);/u;
       assert.match(source, bootstrap);
       source = source.replace(bootstrap, 'export { state, renderFenceEditor, renderModerationPolicy };');
@@ -143,10 +144,11 @@ test('overview, moderation, fence, and alerts render live schematics and update 
   try {
     let source = await readFile(new URL('../web/console/main.mjs', import.meta.url), 'utf8');
     source = source.replace("'../shared/client.mjs'", JSON.stringify(new URL('../web/shared/client.mjs', import.meta.url).href))
-      .replace("'./config-drafts.mjs'", JSON.stringify(new URL('../web/console/config-drafts.mjs', import.meta.url).href));
+      .replace("'./config-drafts.mjs'", JSON.stringify(new URL('../web/console/config-drafts.mjs', import.meta.url).href))
+      .replace("'./posture.mjs'", JSON.stringify(new URL('../web/console/posture.mjs', import.meta.url).href));
     const bootstrap = /state\.theme = initTheme\(\);\s*void refreshAuthState\(\);/u;
     assert.match(source, bootstrap);
-    source = source.replace(bootstrap, 'export { state, renderOverview, renderFenceEditor, renderModerationPolicy, renderAlertsAndSecurity };');
+    source = source.replace(bootstrap, 'export { state, renderOverview, renderFenceEditor, renderModerationPolicy, renderAlertsAndSecurity, renderSecretsVault };');
     const ui = await import(`data:text/javascript;base64,${Buffer.from(source + '\n// viz-test').toString('base64')}`);
 
     Object.assign(ui.state, {
@@ -227,6 +229,135 @@ test('overview, moderation, fence, and alerts render live schematics and update 
     thresholdInput.value = '25';
     thresholdInput.events.input({ target: thresholdInput });
     assert.ok(alertsSlot.textContent.includes('全局规则 · 25 次'), 'Alerts schematic updates threshold in-place');
+
+    // 5. Endpoint + Key / Model / Region / Advanced fields & inline secret saving
+    const canaryModelInput = find(modSplit, n => n.tag === 'input' && n.placeholder === 'qwen2.5-0.5b')[0];
+    assert.ok(canaryModelInput, 'Canary model input exists');
+    canaryModelInput.value = 'qwen2.5:1.5b';
+    canaryModelInput.events.input({ target: canaryModelInput });
+    assert.equal(ui.state.moderationDraft.config.canary.model, 'qwen2.5:1.5b');
+
+    const canaryKindSelect = find(modSplit, n => n.tag === 'select' && n.value === (DEFAULT_MODERATION_CONFIG.canary.kind || 'http') && n.children.some(c => c.value === 'ollama') && !n.children.some(c => c.value === 'managed-python'))[0];
+    assert.ok(canaryKindSelect, 'Canary kind selector exists');
+    canaryKindSelect.value = 'ollama';
+    canaryKindSelect.events.change({ target: canaryKindSelect });
+    assert.equal(ui.state.moderationDraft.config.canary.kind, 'ollama');
+
+    const lgTimeoutInput = find(modSplit, n => n.tag === 'input' && n.type === 'number' && n.min === '500' && n.max === '60000')[0];
+    assert.ok(lgTimeoutInput, 'Local Guard timeoutMs input exists');
+    const proxyTimeoutInput = find(modSplit, n => n.tag === 'input' && n.type === 'number' && n.min === '1000' && n.max === '300000')[0];
+    assert.ok(proxyTimeoutInput, 'Upstream Proxy timeoutMs input exists');
+    assert.ok(modSplit.textContent.includes('LOCAL_GUARD_API_KEY'), 'Inline Local Guard secret panel exists');
+    assert.ok(modSplit.textContent.includes('CANARY_API_KEY'), 'Inline Canary secret panel exists');
+    assert.ok(modSplit.textContent.includes('UPSTREAM_API_KEY'), 'Inline Upstream secret panel exists');
+    assert.ok(modSplit.textContent.includes('OTLP_AUTH_TOKEN'), 'Inline OTLP secret panel exists');
+
+    const detailsEl = find(modSplit, n => n.tag === 'details')[0];
+    assert.ok(detailsEl && detailsEl.textContent.includes('overlapChars') && detailsEl.textContent.includes('maxDocumentBytes') && detailsEl.textContent.includes('exemptRoutes'), 'Collapsible advanced section exposes fallback, streaming, media, and exemptRoutes');
+
+    const savedPosts = [];
+    globalThis.fetch = async (url, options) => {
+      savedPosts.push({ url: String(url), method: options?.method || 'GET', body: options?.body ? JSON.parse(options.body) : null });
+      if (String(url).endsWith('/api/plugin-secrets/meta')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ units: [{ unitId: 'llm-guard', keys: ['ALIYUN_ACCESS_KEY_ID', 'OPENAI_API_KEY'] }] }) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+    };
+    const cloudPanel = find(modSplit, n => String(n.className).includes('ag-secret-panel') && n.textContent.includes('OPENAI_API_KEY'))[0];
+    assert.ok(cloudPanel, 'Cloud provider inline secret panel exists');
+    const pwField = find(cloudPanel, n => n.tag === 'input' && n.type === 'password')[0];
+    const saveKeyBtn = find(cloudPanel, n => n.tag === 'button')[0];
+    pwField.value = 'sk-test-secret-value';
+    pwField.events.input({ target: pwField });
+    await saveKeyBtn.events.click();
+    assert.equal(savedPosts[0].url, '/api/plugin-secrets/save');
+    assert.deepEqual(savedPosts[0].body, { unitId: 'llm-guard', secrets: { OPENAI_API_KEY: 'sk-test-secret-value' } });
+    assert.equal(pwField.value, '', 'Inline password input is cleared after saving');
+
+    const maxPayloadInput = find(fenceSplit, n => n.tag === 'input' && n.type === 'number' && n.min === '1024' && n.max === '2097152')[0];
+    assert.ok(maxPayloadInput, 'Rule-Fence maxPayloadChars input exists');
+    assert.ok(find(alertsTree, n => n.tag === 'input' && n.placeholder?.includes('目标名称'))[0], 'Alerts target name input exists');
+    assert.ok(find(alertsTree, n => n.tag === 'input' && n.type === 'number' && n.placeholder?.includes('超时 ms'))[0], 'Alerts target timeoutMs input exists');
+    assert.ok(find(alertsTree, n => n.tag === 'select' && n.children.some(c => c.value === 'critical'))[0], 'Alert base rule severity selector exists');
+
+    const secretsTree = ui.renderSecretsVault();
+    assert.doesNotMatch(secretsTree.textContent, /ALERT_BEARER_TOKEN/u, 'Unused ALERT_BEARER_TOKEN removed from SECRET_PRESETS');
+    assert.match(secretsTree.textContent, /ALERT_SMTP_PASSWORD/, 'ALERT_SMTP_PASSWORD preset exists in SECRET_PRESETS');
+
+    // 6. SMTP alert target switching, inline secret panel & adding SMTP target to draft
+    const kindSelect = find(alertsTree, n => n.tag === 'select' && n.children.some(c => c.value === 'smtp'))[0];
+    assert.ok(kindSelect, 'Alert target kind selector includes smtp');
+    kindSelect.value = 'smtp';
+    kindSelect.events.change({ target: kindSelect });
+    const fieldsSlot = find(alertsTree, n => n.dataset?.alertTargetFieldsSlot === '1')[0];
+    const alertSecretSlot = find(alertsTree, n => n.dataset?.alertSecretSlot === '1')[0];
+    assert.ok(fieldsSlot.textContent.includes('X25519MLKEM768'), 'SMTP target fields render TLS 1.3 + X25519MLKEM768 guidance');
+    assert.ok(alertSecretSlot.textContent.includes('ALERT_SMTP_PASSWORD'), 'SMTP target displays ALERT_SMTP_PASSWORD inline secret panel');
+
+    const smtpHostInput = find(fieldsSlot, n => n.tag === 'input' && n.placeholder?.includes('SMTP 主机'))[0];
+    const smtpSecSelect = find(fieldsSlot, n => n.tag === 'select' && n.children.some(c => c.value === 'starttls'))[0];
+    const smtpUserInput = find(fieldsSlot, n => n.tag === 'input' && n.placeholder?.includes('SMTP 用户名'))[0];
+    const smtpFromInput = find(fieldsSlot, n => n.tag === 'input' && n.placeholder?.includes('发件人邮箱'))[0];
+    const smtpToInput = find(fieldsSlot, n => n.tag === 'input' && n.placeholder?.includes('收件人邮箱'))[0];
+    smtpSecSelect.value = 'starttls';
+    smtpSecSelect.events.change({ target: smtpSecSelect });
+    const refreshedFieldsSlot = find(alertsTree, n => n.dataset?.alertTargetFieldsSlot === '1')[0];
+    const smtpPortAfter = find(refreshedFieldsSlot, n => n.tag === 'input' && n.type === 'number')[0];
+    assert.equal(smtpPortAfter.value, '587', 'Switching security to starttls updates default port to 587');
+
+    const smtpHost2 = find(refreshedFieldsSlot, n => n.tag === 'input' && n.placeholder?.includes('SMTP 主机'))[0];
+    const smtpUser2 = find(refreshedFieldsSlot, n => n.tag === 'input' && n.placeholder?.includes('SMTP 用户名'))[0];
+    const smtpFrom2 = find(refreshedFieldsSlot, n => n.tag === 'input' && n.placeholder?.includes('发件人邮箱'))[0];
+    const smtpTo2 = find(refreshedFieldsSlot, n => n.tag === 'input' && n.placeholder?.includes('收件人邮箱'))[0];
+    smtpHost2.value = 'smtp.example.com';
+    smtpHost2.events.input({ target: smtpHost2 });
+    smtpUser2.value = 'sec-bot';
+    smtpUser2.events.input({ target: smtpUser2 });
+    smtpFrom2.value = 'alerts@example.com';
+    smtpFrom2.events.input({ target: smtpFrom2 });
+    smtpTo2.value = 'ops@example.com, soc@example.com';
+    smtpTo2.events.input({ target: smtpTo2 });
+    const addTargetBtn = find(refreshedFieldsSlot, n => n.tag === 'button' && n.textContent.includes('添加通知目标'))[0];
+    addTargetBtn.events.click();
+    const addedSmtp = ui.state.alertDraft.targets.at(-1);
+    assert.equal(addedSmtp.kind, 'smtp');
+    assert.equal(addedSmtp.url, 'smtp://smtp.example.com:587');
+    assert.equal(addedSmtp.secretKey, 'ALERT_SMTP_PASSWORD');
+    assert.deepEqual(addedSmtp.smtp, {
+      host: 'smtp.example.com',
+      port: 587,
+      security: 'starttls',
+      username: 'sec-bot',
+      from: 'alerts@example.com',
+      to: ['ops@example.com', 'soc@example.com'],
+      subjectPrefix: null,
+    });
+
+    // 7. Default signing secretKey auto-binds when saved, monotonic target IDs skip collisions, and alert validation error shows banner
+    ui.state.secretsMeta = [{ unitId: 'alert-notifier', keys: ['ALERT_FEISHU_SECRET'] }];
+    ui.state.alertValidationError = 'alert target t1 collides with blockedOrigins';
+    ui.state.alertDraft = JSON.parse(JSON.stringify({
+      ...ui.state.alertDraft,
+      targets: [
+        { id: 'target-2', name: 'existing-2', kind: 'wecom', enabled: true, url: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc', secretKey: null, allowLoopbackHttp: false, allowPrivateNetwork: false, timeoutMs: 8000 },
+      ],
+    }));
+    const alertsWithBanner = ui.renderAlertsAndSecurity();
+    assert.match(alertsWithBanner.textContent, /alert target t1 collides with blockedOrigins/);
+
+    ui.state.newAlertTarget.kind = 'feishu';
+    ui.state.newAlertTarget.url = 'https://open.feishu.cn/open-apis/bot/v2/hook/test-123';
+    ui.state.newAlertTarget.secretKey = '';
+    const alertsFeishuTree = ui.renderAlertsAndSecurity();
+    const feishuFieldsSlot = find(alertsFeishuTree, n => n.dataset?.alertTargetFieldsSlot === '1')[0];
+    const feishuUrlInput = find(feishuFieldsSlot, n => n.tag === 'input' && n.placeholder?.includes('hooks.example.com'))[0];
+    feishuUrlInput.value = 'https://open.feishu.cn/open-apis/bot/v2/hook/test-123';
+    feishuUrlInput.events.input({ target: feishuUrlInput });
+    const addFeishuBtn = find(feishuFieldsSlot, n => n.tag === 'button' && n.textContent.includes('添加通知目标'))[0];
+    addFeishuBtn.events.click();
+    const addedFeishu = ui.state.alertDraft.targets.at(-1);
+    assert.equal(addedFeishu.id, 'target-3', 'auto-generated target ID skips existing target-2 without colliding');
+    assert.equal(addedFeishu.secretKey, 'ALERT_FEISHU_SECRET', 'default signing secretKey binds automatically when present in vault meta');
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete globalThis[key]; else globalThis[key] = value;

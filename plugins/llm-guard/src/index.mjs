@@ -536,33 +536,46 @@ export async function apply(ctx, cfg = {}) {
     }, { order: 50 });
 
     inspectSlot.hook('after', async (output, input) => {
-      const handled = correlation.consumeStreamHandled(input.requestId);
+      const corrId = typeof input.correlationRequestId === 'string' && input.correlationRequestId
+        ? input.correlationRequestId
+        : null;
+      const handled = !corrId && correlation.consumeStreamHandled(input.requestId);
       if (output?.streamHandled === true || handled) {
-        detachCorrelationAbort(input.requestId);
-        correlation.clearInput(input.requestId);
+        if (!corrId) {
+          detachCorrelationAbort(input.requestId);
+          correlation.clearInput(input.requestId);
+        }
         return output;
       }
       if (output?.blocked === true || input.skipOutput === true) {
-        detachCorrelationAbort(input.requestId);
-        correlation.clearInput(input.requestId);
+        if (!corrId) {
+          detachCorrelationAbort(input.requestId);
+          correlation.clearInput(input.requestId);
+        }
         return output;
       }
       const cfgRead = readConfigOrError(input.forceStage === 'combined' ? 'combined' : 'output', input.requestId);
       if (cfgRead.error) {
-        detachCorrelationAbort(input.requestId);
-        correlation.clearInput(input.requestId);
+        if (!corrId) {
+          detachCorrelationAbort(input.requestId);
+          correlation.clearInput(input.requestId);
+        }
         return cfgRead.error;
       }
       const config = cfgRead.config;
       const policy = resolveRouteModerationPolicy(config, input.route);
       if (!policy.enabled || policy.exempt || (policy.scope === 'input-only' && !input.forceStage)) {
-        detachCorrelationAbort(input.requestId);
-        correlation.clearInput(input.requestId);
+        if (!corrId) {
+          detachCorrelationAbort(input.requestId);
+          correlation.clearInput(input.requestId);
+        }
         return output;
       }
       const scopedConfig = scopedModerationConfig(config, policy);
-      detachCorrelationAbort(input.requestId);
-      const correlatedInput = policy.scope === 'combined' ? correlation.consumeInput(input.requestId) : null;
+      if (!corrId) detachCorrelationAbort(input.requestId);
+      const correlatedInput = policy.scope === 'combined'
+        ? (corrId ? correlation.peekInput(corrId) : correlation.consumeInput(input.requestId))
+        : null;
       const stage = input.forceStage === 'combined' || (policy.scope === 'combined' && correlatedInput) ? 'combined' : 'output';
       const packets = collectOutputPackets(output);
       const rawResponse = output?.response ?? output;

@@ -1197,3 +1197,64 @@ test('rule-fence: output redaction fails closed on unrewritable response shapes'
     await env.dispose();
   }
 });
+
+test('rule-fence: in-place stream redaction retains redacted marker on prefix surviving a straddling rewrite', async () => {
+  const env = makeTestContext();
+  const cfg = validateFenceConfig({
+    enabled: true,
+    streaming: { holdbackChars: 45 },
+    redactPatterns: [
+      { pattern: 'TOK_ONE', replacement: 'AAAAABBBBB', ruleId: 'FENCE-STEP-1' },
+      { pattern: 'BBBBB TOK_TWO', replacement: '[TWO]', ruleId: 'FENCE-STEP-2' },
+    ],
+  });
+  let round = 0;
+  const mockClient = {
+    inspect: async ({ payload }) => {
+      const txt = String(payload?.text || '');
+      round += 1;
+      if (txt.includes('TOK_ONE')) {
+        return {
+          verdict: {
+            protocolVersion: 2, decision: 'redact', categories: ['secret'],
+            ruleId: 'FENCE-STEP-1', redactedPayload: txt.replace('TOK_ONE', 'AAAAABBBBB'),
+          },
+        };
+      }
+      if (txt.includes('BBBBB TOK_TWO')) {
+        return {
+          verdict: {
+            protocolVersion: 2, decision: 'redact', categories: ['secret'],
+            ruleId: 'FENCE-STEP-2', redactedPayload: txt.replace('BBBBB TOK_TWO', '[TWO]'),
+          },
+        };
+      }
+      return { verdict: { protocolVersion: 2, decision: 'allow', categories: [] } };
+    },
+    validateRegexes: async () => ({ ok: true }),
+    checkWorkerMemory: async () => ({ checked: false, recycled: false, deferred: false, rssBytes: 0 }),
+    getMetrics: () => ({ running: false, managed: false }),
+    close: async () => {},
+    isClosed: () => true,
+  };
+  await applyRuleFence(env.ctx, { client: mockClient, inlineConfig: cfg, preferInlineConfig: true });
+  try {
+    const sid = 's-straddle-redact';
+    await env.streamSlot.run({ phase: 'stream_start', streamId: sid, requestId: sid, route: '/v1/chat/completions' }, () => ({ phase: 'stream_start', ok: true }));
+    await env.streamSlot.run({ phase: 'stream_chunk', streamId: sid, requestId: sid, seq: 0, route: '/v1/chat/completions' }, () => ({ type: 'text', text: 'prefix TOK_ONE' }));
+    const chunk2Out = await env.streamSlot.run({ phase: 'stream_chunk', streamId: sid, requestId: sid, seq: 1, route: '/v1/chat/completions' }, () => ({ type: 'text', text: ' TOK_TWO ' + 'z'.repeat(39) }));
+    const releasedOnChunk2 = (chunk2Out.releaseChunks || []).find(c => typeof c.text === 'string' && c.text.includes('AAAAA'));
+    assert.ok(releasedOnChunk2, 'chunk2 must release prefix containing surviving segment of first redaction');
+    assert.equal(releasedOnChunk2.redacted, true, 'surviving prefix chunk must preserve redacted=true');
+    const endRes = await env.streamSlot.run({ phase: 'stream_end', streamId: sid, requestId: sid, seq: 2, route: '/v1/chat/completions' }, () => ({ result: { completed: true } }));
+    const allText = [
+      ...(chunk2Out.releaseChunks || []).map(c => c.text),
+      ...(endRes.releaseChunks || []).map(c => c.text),
+    ].join('');
+    assert.ok(round >= 2);
+    assert.equal(endRes.redacted, true, 'final chunk release must retain redacted=true for straddling prefix span');
+    assert.doesNotMatch(allText, /TOK_ONE|TOK_TWO/);
+  } finally {
+    await env.dispose();
+  }
+});

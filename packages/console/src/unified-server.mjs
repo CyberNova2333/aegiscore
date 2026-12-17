@@ -28,12 +28,12 @@ import { CONSOLE_PREVIEW_LOCKED_COOKIE, CONSOLE_SID_COOKIE } from './session-bro
 import { BRAND_ICON_SVG, loadBuiltAsset, renderConsoleHtml } from './html.mjs';
 import { PASSKEY_ALGORITHM, toBase64Url, verifyAuthenticationResponse, verifyRegistrationResponse } from './webauthn.mjs';
 import {
-  enrollPasskeySync,
+  enrollPasskeyAsync,
   publicWebUiAuthSummary,
-  revokePasskeySync,
-  setSessionPersistenceSync,
+  revokePasskeyAsync,
+  setSessionPersistenceAsync,
   setStrongPasswordAsync,
-  updatePasskeySignCountSync,
+  updatePasskeySignCountAsync,
   verifySetupTicketMatch,
   verifyStrongPasswordAsync,
 } from './webui-auth.mjs';
@@ -467,7 +467,7 @@ export async function createUnifiedConsoleServer({
           expectedRpId: 'localhost',
           allowedOrigins: new Set([`http://localhost:${actualPort}`]),
         });
-        const updated = enrollPasskeySync(stateDir, { credential: verified, label: body.label || 'Local PassKey', requirePrivateState });
+        const updated = await enrollPasskeyAsync(stateDir, { credential: verified, label: body.label || 'Local PassKey', requirePrivateState });
         broker.invalidateAllSessions();
         broker.clearAuthFailures();
         const newSession = broker.createSession('passkey', updated.authVersion, updated.sessionPersistence);
@@ -517,7 +517,7 @@ export async function createUnifiedConsoleServer({
           expectedRpId: 'localhost',
           allowedOrigins: new Set([`http://localhost:${actualPort}`]),
         });
-        const refreshed = updatePasskeySignCountSync(stateDir, { credentialId: stored.id, newSignCount, requirePrivateState });
+        const refreshed = await updatePasskeySignCountAsync(stateDir, { credentialId: stored.id, newSignCount, requirePrivateState });
         broker.clearAuthFailures();
         const newSession = broker.createSession('passkey', refreshed.authVersion, refreshed.sessionPersistence);
         return sendJson(res, 200, {
@@ -882,7 +882,24 @@ export async function createUnifiedConsoleServer({
 
       if (req.method === 'GET' && reqUrl.pathname === '/api/alerts/config') {
         if (!verifyFetchSiteSameOriginOrNone(req, false)) return sendJson(res, 403, { error: 'Cross-site request rejected.' });
-        return sendJson(res, 200, { ok: true, config: readAlertConfig() });
+        try {
+          const loaded = readAlertConfig();
+          if (loaded && typeof loaded === 'object' && 'config' in loaded && ('validationError' in loaded || 'configError' in loaded)) {
+            const errMsg = loaded.validationError || loaded.configError || null;
+            return sendJson(res, 200, {
+              ok: true,
+              config: loaded.config,
+              ...(errMsg ? { validationError: redactErrorText(errMsg) } : {}),
+            });
+          }
+          return sendJson(res, 200, { ok: true, config: loaded });
+        } catch (err) {
+          return sendJson(res, 200, {
+            ok: true,
+            config: DEFAULT_ALERT_CONFIG,
+            validationError: redactErrorText(err?.message || 'Stored alert configuration failed validation.'),
+          });
+        }
       }
 
       if (req.method === 'POST' && reqUrl.pathname === '/api/alerts/config') {
@@ -931,7 +948,7 @@ export async function createUnifiedConsoleServer({
         if (session.authMethod === 'preview') return sendJson(res, 400, { error: 'Preview mode does not persist session settings.' });
         const parsed = await readAuthenticatedJson(req, res, session);
         if (!parsed) return;
-        const updated = setSessionPersistenceSync(stateDir, { sessionPersistence: parsed.body?.sessionPersistence, requirePrivateState });
+        const updated = await setSessionPersistenceAsync(stateDir, { sessionPersistence: parsed.body?.sessionPersistence, requirePrivateState });
         broker.invalidateAllSessions();
         const newSession = broker.createSession(session.authMethod, updated.authVersion, updated.sessionPersistence);
         appendAuditLog('console_auth', { outcome: 'session_persistence_updated', sessionPersistence: updated.sessionPersistence });
@@ -950,7 +967,7 @@ export async function createUnifiedConsoleServer({
         if (!parsed) return;
         let result;
         try {
-          result = revokePasskeySync(stateDir, {
+          result = await revokePasskeyAsync(stateDir, {
             credentialId: parsed.body?.credentialId,
             allowEmpty: false,
             requirePrivateState,

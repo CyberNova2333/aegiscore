@@ -763,10 +763,10 @@ def _safe_http_request_impl(
             raise SecurityPolicyError(f"Outbound HTTP redirect rejected (HTTP {status}).")
         resp_headers = {k.lower(): v for k, v in resp.getheaders()}
         if status < 200 or status >= 400:
-            raw_err = _read_bounded_with_deadline(resp, conn, 64 * 1024, deadline)
+            _read_bounded_with_deadline(resp, conn, 64 * 1024, deadline)
             retryable = status in (408, 429) or status >= 500
             raise UpstreamError(
-                f"Upstream moderation HTTP {status}: {raw_err[:200].decode('utf-8', errors='replace')}",
+                f"Upstream moderation HTTP {status}.",
                 status_code=status,
                 retryable=retryable,
             )

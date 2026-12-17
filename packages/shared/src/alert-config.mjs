@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Zero-Node schema and validator for global / per-channel / per-conversation threshold alerting & outbound targets.
 import { CONVERSATION_TYPES } from './conversation.mjs';
-import { assertSafeEndpointUrl } from './network-policy.mjs';
+import {
+  assertSafeEndpointUrl,
+  assertValidHostname,
+  classifyIpLiteral,
+  isBlockedSmtpTarget,
+  isIpLiteralVersion,
+  isLoopbackHost,
+} from './network-policy.mjs';
 import { SECRET_KEY_RE } from './plugin-secrets.mjs';
 
 export const ALERT_CONFIG_VERSION = 1;
@@ -9,7 +16,9 @@ export const ALERT_SECRET_UNIT_ID = 'alert-notifier';
 export const ALERT_SCOPES = Object.freeze(['global', 'channel', 'conversation']);
 export const ALERT_DECISIONS = Object.freeze(['block', 'escalate', 'redact']);
 export const ALERT_SEVERITIES = Object.freeze(['info', 'warn', 'high', 'critical']);
-export const ALERT_TARGET_KINDS = Object.freeze(['webhook', 'feishu', 'dingtalk', 'wecom', 'slack']);
+export const ALERT_TARGET_KINDS = Object.freeze(['webhook', 'feishu', 'dingtalk', 'wecom', 'slack', 'smtp']);
+export const SMTP_SECURITY_MODES = Object.freeze(['smtps', 'starttls', 'plain']);
+export const MAX_SMTP_RECIPIENTS = 16;
 
 export const MIN_ALERT_WINDOW_SEC = 10;
 export const MAX_ALERT_WINDOW_SEC = 86_400;
@@ -22,6 +31,8 @@ export const MAX_ALERT_TARGETS = 16;
 const RULE_ID_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
 const TARGET_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const ENTITY_ID_RE = /^[a-zA-Z0-9._:@/-]{1,256}$/;
+const EMAIL_LOCAL_RE = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}$/;
+const EMAIL_DOMAIN_RE = /^(?:localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)$/;
 
 export const DEFAULT_ALERT_CONFIG = Object.freeze({
   schemaVersion: ALERT_CONFIG_VERSION,
@@ -123,6 +134,169 @@ function normalizeBaseRule(raw, defaults, knownTargetIds, label) {
   });
 }
 
+function normalizeEmailAddress(raw, label) {
+  if (typeof raw !== 'string') {
+    throw new TypeError(`${label} must be a valid email address string.`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 254 || !trimmed.isWellFormed()) {
+    throw new TypeError(`${label} must be a valid non-empty email address (<= 254 chars).`);
+  }
+  if (/[\x00-\x1f\x7f\s<>,;\\]/.test(trimmed)) {
+    throw new TypeError(`${label} contains unsafe whitespace or control characters.`);
+  }
+  const atIdx = trimmed.indexOf('@');
+  if (atIdx <= 0 || atIdx !== trimmed.lastIndexOf('@')) {
+    throw new TypeError(`${label} must be a valid email address (local@domain).`);
+  }
+  const local = trimmed.slice(0, atIdx);
+  const domain = trimmed.slice(atIdx + 1).toLowerCase();
+  if (
+    !EMAIL_LOCAL_RE.test(local)
+    || local.startsWith('.')
+    || local.endsWith('.')
+    || local.includes('..')
+  ) {
+    throw new TypeError(`${label} has an invalid email local-part.`);
+  }
+  if (
+    !EMAIL_DOMAIN_RE.test(domain)
+    || domain.split('.').some(seg => !seg || seg.startsWith('-') || seg.endsWith('-'))
+  ) {
+    throw new TypeError(`${label} has an invalid email domain.`);
+  }
+  return `${local}@${domain}`;
+}
+
+function normalizeSmtpHost(rawHost, label) {
+  if (typeof rawHost !== 'string') {
+    throw new TypeError(`${label} must be a valid hostname or IP literal string.`);
+  }
+  const trimmed = rawHost.trim();
+  if (!trimmed || trimmed.length > 253 || !trimmed.isWellFormed()) {
+    throw new TypeError(`${label} must be a valid non-empty hostname or IP address.`);
+  }
+  if (/[\x00-\x1f\x7f\s/?#@%\\]/.test(trimmed)) {
+    throw new TypeError(`${label} contains invalid characters.`);
+  }
+  if ((trimmed.includes('[') || trimmed.includes(']')) && !(trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    throw new TypeError(`${label} has malformed IPv6 brackets.`);
+  }
+  const bareHost = assertValidHostname(trimmed, label);
+  const ipVer = isIpLiteralVersion(bareHost);
+  if (bareHost.includes(':')) {
+    if (ipVer !== 6) {
+      throw new TypeError(`${label} must be a valid IPv6 literal or hostname without a port suffix.`);
+    }
+  } else if (/^\d+(?:\.\d+)*$/.test(bareHost)) {
+    if (ipVer !== 4) {
+      throw new TypeError(`${label} must be a valid IPv4 address.`);
+    }
+  } else if (
+    !/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/i.test(bareHost)
+    || bareHost.split('.').some(seg => !seg || seg.startsWith('-') || seg.endsWith('-'))
+  ) {
+    throw new TypeError(`${label} must be a valid DNS hostname or IP address.`);
+  }
+  return bareHost;
+}
+
+function isSmtpOriginBlocked({ bareHost, port, security, blockedOrigins = [] }) {
+  return isBlockedSmtpTarget({ address: bareHost, port, security, blockedOrigins });
+}
+
+function normalizeSmtpConfig(rawSmtp, { id, allowLoopbackHttp, allowPrivateNetwork, blockedOrigins = [] } = {}) {
+  if (!rawSmtp || typeof rawSmtp !== 'object' || Array.isArray(rawSmtp)) {
+    throw new TypeError(`targets.${id}.smtp must be an object for smtp alert targets.`);
+  }
+  const security = rawSmtp.security === undefined || rawSmtp.security === null || rawSmtp.security === ''
+    ? 'smtps'
+    : String(rawSmtp.security).trim().toLowerCase();
+  if (!SMTP_SECURITY_MODES.includes(security)) {
+    throw new Error(`Invalid targets.${id}.smtp.security: ${String(rawSmtp.security)} (expected ${SMTP_SECURITY_MODES.join(', ')}).`);
+  }
+
+  const host = normalizeSmtpHost(rawSmtp.host, `targets.${id}.smtp.host`);
+  const defaultPort = security === 'smtps' ? 465 : (security === 'starttls' ? 587 : 25);
+  const port = requireIntRange(rawSmtp.port, defaultPort, 1, 65535, `targets.${id}.smtp.port`);
+
+  const ipClass = classifyIpLiteral(host);
+  const loopback = isLoopbackHost(host) || ipClass === 'loopback';
+  if (ipClass === 'blocked') {
+    throw new Error(`alert target ${id} targets a blocked link-local, multicast, or unspecified IP.`);
+  }
+  if (loopback && !allowLoopbackHttp) {
+    throw new Error(`alert target ${id} targets a loopback address; enable allowLoopbackHttp explicitly if intended.`);
+  }
+  if (ipClass === 'private' && !allowPrivateNetwork) {
+    throw new Error(`alert target ${id} targets a private network IP; enable allowPrivateNetwork explicitly if intended.`);
+  }
+  if (isSmtpOriginBlocked({ bareHost: host, port, security, blockedOrigins })) {
+    throw new Error(`alert target ${id} origin is in the blockedOrigins exclusion list.`);
+  }
+  if (security === 'plain' && !(allowLoopbackHttp && loopback)) {
+    throw new Error(
+      `SMTP security "plain" on target ${id} is only permitted for loopback targets with allowLoopbackHttp enabled; use "smtps" (port 465) or "starttls" (port 587) with TLS 1.3 + X25519MLKEM768.`,
+    );
+  }
+
+  let username = null;
+  if (rawSmtp.username !== undefined && rawSmtp.username !== null && rawSmtp.username !== '') {
+    if (typeof rawSmtp.username !== 'string') {
+      throw new TypeError(`targets.${id}.smtp.username must be a string.`);
+    }
+    const cleanUser = rawSmtp.username.trim();
+    if (cleanUser) {
+      if (cleanUser.length > 254 || !cleanUser.isWellFormed() || /[\x00-\x1f\x7f]/.test(cleanUser)) {
+        throw new TypeError(`targets.${id}.smtp.username contains unsafe control characters or exceeds 254 chars.`);
+      }
+      username = cleanUser;
+    }
+  }
+
+  const from = normalizeEmailAddress(rawSmtp.from, `targets.${id}.smtp.from`);
+  if (!Array.isArray(rawSmtp.to) || rawSmtp.to.length === 0) {
+    throw new TypeError(`targets.${id}.smtp.to must be a non-empty array of recipient email addresses.`);
+  }
+  if (rawSmtp.to.length > MAX_SMTP_RECIPIENTS) {
+    throw new RangeError(`targets.${id}.smtp.to cannot exceed ${MAX_SMTP_RECIPIENTS} recipients.`);
+  }
+  const toList = [];
+  const toSeen = new Set();
+  for (let idx = 0; idx < rawSmtp.to.length; idx += 1) {
+    const email = normalizeEmailAddress(rawSmtp.to[idx], `targets.${id}.smtp.to[${idx}]`);
+    const dedupKey = email.toLowerCase();
+    if (!toSeen.has(dedupKey)) {
+      toSeen.add(dedupKey);
+      toList.push(email);
+    }
+  }
+
+  let subjectPrefix = null;
+  if (rawSmtp.subjectPrefix !== undefined && rawSmtp.subjectPrefix !== null && rawSmtp.subjectPrefix !== '') {
+    if (typeof rawSmtp.subjectPrefix !== 'string') {
+      throw new TypeError(`targets.${id}.smtp.subjectPrefix must be a string.`);
+    }
+    const cleanPrefix = rawSmtp.subjectPrefix.trim();
+    if (cleanPrefix) {
+      if (cleanPrefix.length > 64 || !cleanPrefix.isWellFormed() || /[\x00-\x1f\x7f]/.test(cleanPrefix)) {
+        throw new TypeError(`targets.${id}.smtp.subjectPrefix contains unsafe control characters or exceeds 64 chars.`);
+      }
+      subjectPrefix = cleanPrefix;
+    }
+  }
+
+  return Object.freeze({
+    host,
+    port,
+    security,
+    username,
+    from,
+    to: Object.freeze(toList),
+    subjectPrefix,
+  });
+}
+
 function normalizeTargets(raw, { blockedOrigins = [] } = {}) {
   if (raw === undefined || raw === null) return Object.freeze([]);
   if (!Array.isArray(raw)) throw new TypeError('targets must be an array.');
@@ -148,12 +322,6 @@ function normalizeTargets(raw, { blockedOrigins = [] } = {}) {
     }
     const allowLoopbackHttp = item.allowLoopbackHttp === true;
     const allowPrivateNetwork = item.allowPrivateNetwork === true;
-    const url = assertSafeEndpointUrl(item.url, {
-      allowLoopbackHttp,
-      allowPrivateNetwork,
-      blockedOrigins,
-      label: `alert target ${id}`,
-    });
     let secretKey = null;
     if (item.secretKey !== undefined && item.secretKey !== null && item.secretKey !== '') {
       if (typeof item.secretKey !== 'string' || !SECRET_KEY_RE.test(item.secretKey.trim())) {
@@ -162,6 +330,40 @@ function normalizeTargets(raw, { blockedOrigins = [] } = {}) {
       secretKey = item.secretKey.trim();
     }
     const timeoutMs = requireIntRange(item.timeoutMs, 8000, 1000, 30_000, `targets.${id}.timeoutMs`);
+
+    if (kind === 'smtp') {
+      const smtp = normalizeSmtpConfig(item.smtp, {
+        id,
+        allowLoopbackHttp,
+        allowPrivateNetwork,
+        blockedOrigins,
+      });
+      const formattedHost = smtp.host.includes(':') ? `[${smtp.host}]` : smtp.host;
+      const url = `${smtp.security === 'smtps' ? 'smtps' : 'smtp'}://${formattedHost}:${smtp.port}`;
+      if (!secretKey && smtp.username) {
+        secretKey = 'ALERT_SMTP_PASSWORD';
+      }
+      out.push(Object.freeze({
+        id,
+        name: normalizeSafeLabel(item.name, id),
+        kind,
+        enabled: item.enabled !== false,
+        url,
+        smtp,
+        allowLoopbackHttp,
+        allowPrivateNetwork,
+        secretKey,
+        timeoutMs,
+      }));
+      continue;
+    }
+
+    const url = assertSafeEndpointUrl(item.url, {
+      allowLoopbackHttp,
+      allowPrivateNetwork,
+      blockedOrigins,
+      label: `alert target ${id}`,
+    });
     out.push(Object.freeze({
       id,
       name: normalizeSafeLabel(item.name, id),

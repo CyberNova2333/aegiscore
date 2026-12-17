@@ -272,6 +272,28 @@ class DnsDeadlineSuite(unittest.TestCase):
         )
         self.assertEqual(target.hostname, "start-failure.example")
 
+    def test_upstream_http_error_does_not_reflect_raw_body(self):
+        class FakeResp:
+            status = 502
+            def getheaders(self):
+                return []
+            def read(self, _n=-1):
+                return b"Bearer leaked-upstream-secret-xyz"
+            def close(self):
+                pass
+
+        fake_conn = mock.MagicMock()
+        fake_conn.sock = None
+        fake_conn.getresponse.return_value = FakeResp()
+        with mock.patch.object(net_guard, "_PinnedHTTPSConnection", return_value=fake_conn):
+            with self.assertRaises(net_guard.UpstreamError) as ctx:
+                net_guard.safe_http_request(
+                    "https://error-reflect.example/review",
+                    dns_resolver=lambda _h, port, **_kw: addresses(port),
+                )
+        self.assertEqual(str(ctx.exception), "Upstream moderation HTTP 502.")
+        self.assertNotIn("leaked-upstream-secret-xyz", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -296,6 +296,66 @@ export function readAlertConfigSync(
   return validated;
 }
 
+function buildAlertRecoveryDraft(raw, fallback = DEFAULT_ALERT_CONFIG) {
+  const base = fallback && typeof fallback === 'object' ? JSON.parse(JSON.stringify(fallback)) : JSON.parse(JSON.stringify(DEFAULT_ALERT_CONFIG));
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+  const pickRule = (candidate, defRule) => {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return { ...defRule };
+    return {
+      ...defRule,
+      ...(typeof candidate.id === 'string' && candidate.id.trim() ? { id: candidate.id.trim() } : {}),
+      enabled: candidate.enabled !== false,
+      threshold: Number.isInteger(candidate.threshold) && candidate.threshold >= 1 ? candidate.threshold : defRule.threshold,
+      windowSeconds: Number.isInteger(candidate.windowSeconds) && candidate.windowSeconds >= 10 ? candidate.windowSeconds : defRule.windowSeconds,
+      cooldownSeconds: Number.isInteger(candidate.cooldownSeconds) && candidate.cooldownSeconds >= 0 ? candidate.cooldownSeconds : defRule.cooldownSeconds,
+      severity: typeof candidate.severity === 'string' && candidate.severity ? candidate.severity : defRule.severity,
+      decisions: Array.isArray(candidate.decisions) && candidate.decisions.length ? candidate.decisions.filter(d => typeof d === 'string') : defRule.decisions,
+      ...(Array.isArray(candidate.targetIds) ? { targetIds: candidate.targetIds.filter(t => typeof t === 'string') } : {}),
+    };
+  };
+  return {
+    schemaVersion: base.schemaVersion,
+    enabled: raw.enabled !== false,
+    includeTriggeredInDigest: raw.includeTriggeredInDigest !== false,
+    globalRule: pickRule(raw.globalRule, base.globalRule),
+    defaultChannelRule: pickRule(raw.defaultChannelRule, base.defaultChannelRule),
+    defaultConversationRule: pickRule(raw.defaultConversationRule, base.defaultConversationRule),
+    channelRules: Array.isArray(raw.channelRules)
+      ? raw.channelRules.filter(r => r && typeof r === 'object' && !Array.isArray(r)).map(r => JSON.parse(JSON.stringify(r)))
+      : [],
+    conversationRules: Array.isArray(raw.conversationRules)
+      ? raw.conversationRules.filter(r => r && typeof r === 'object' && !Array.isArray(r)).map(r => JSON.parse(JSON.stringify(r)))
+      : [],
+    targets: Array.isArray(raw.targets)
+      ? raw.targets.filter(t => t && typeof t === 'object' && !Array.isArray(t)).map(t => JSON.parse(JSON.stringify(t)))
+      : [],
+  };
+}
+
+export function readAlertConfigForConsoleSync(
+  stateDir,
+  { blockedOrigins = [], fallback = DEFAULT_ALERT_CONFIG, requirePrivateState = true } = {},
+) {
+  if (!stateDir) return { config: fallback, validationError: null };
+  validateStoreRootSync(stateDir, { requirePrivateState });
+  try {
+    const config = readAlertConfigSync(stateDir, { blockedOrigins, fallback, requirePrivateState });
+    return { config, validationError: null };
+  } catch (err) {
+    let raw = null;
+    try {
+      raw = readBoundedPrivateJsonSync(alertConfigFilePath(stateDir), {
+        maxBytes: MAX_CONFIG_BYTES,
+        requirePrivateState,
+      });
+    } catch {}
+    return {
+      config: buildAlertRecoveryDraft(raw, fallback),
+      validationError: err?.message || 'Stored alert configuration failed validation.',
+    };
+  }
+}
+
 export function writeAlertConfigSync(
   stateDir,
   rawConfig,

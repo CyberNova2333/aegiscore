@@ -223,6 +223,38 @@ export function isBlockedResolvedTarget({ protocol, address, port, blockedOrigin
   return false;
 }
 
+export function isBlockedSmtpTarget({ address, port, security = 'smtps', blockedOrigins = [] } = {}) {
+  if (!Array.isArray(blockedOrigins) || blockedOrigins.length === 0) return false;
+  const portNum = Number(port);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+  const smtpProto = String(security || 'smtps').trim().toLowerCase() === 'smtps' ? 'smtps:' : 'smtp:';
+  for (const proto of ['http:', 'https:', smtpProto]) {
+    if (isBlockedResolvedTarget({ protocol: proto, address, port: portNum, blockedOrigins })) {
+      return true;
+    }
+  }
+  const targetHost = canonicalComparableHost(address);
+  if (!targetHost) return false;
+  const targetIsLoopback = isLoopbackHostOrLiteral(address);
+  for (const item of blockedOrigins) {
+    if (typeof item !== 'string' || !item.trim()) continue;
+    let parsed;
+    try {
+      parsed = new URL(item.trim());
+    } catch {
+      continue;
+    }
+    const p = parsed.protocol.toLowerCase();
+    if ((p === 'smtp:' || p === 'smtps:') && !parsed.port) {
+      const blockedHost = canonicalComparableHost(parsed.hostname);
+      if (!blockedHost) continue;
+      if (targetHost === blockedHost) return true;
+      if (targetIsLoopback && (isLoopbackHostOrLiteral(parsed.hostname) || isWildcardBindHost(blockedHost))) return true;
+    }
+  }
+  return false;
+}
+
 export function assertValidHostname(rawHostname, label = 'integration') {
   const rawBare = String(rawHostname || '').toLowerCase().replace(/^\[|\]$/g, '');
   const bareHost = rawBare.replace(/\.+$/, '');

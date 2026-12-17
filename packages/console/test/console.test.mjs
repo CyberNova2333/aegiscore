@@ -1201,3 +1201,52 @@ test('POST /api/auth/passkey/revoke guards last credential, revokes secondary ke
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('GET /api/alerts/config recovers invalid stored config and webui-auth async mutators serialize concurrent operations', async () => {
+  const dir = makeTempStateDir('aegis-console-alert-lock-');
+  const pkA = generateKeyPairSync('ml-dsa-65');
+  const pkB = generateKeyPairSync('ml-dsa-65');
+  const pkC = generateKeyPairSync('ml-dsa-65');
+  const pemA = pkA.publicKey.export({ type: 'spki', format: 'pem' });
+  const pemB = pkB.publicKey.export({ type: 'spki', format: 'pem' });
+  const pemC = pkC.publicKey.export({ type: 'spki', format: 'pem' });
+  const { enrollPasskeyAsync, revokePasskeyAsync } = await import('../src/webui-auth.mjs');
+
+  const brokenSvc = await startUnifiedConsole({
+    stateDir: dir,
+    host: '127.0.0.1',
+    port: 0,
+    previewAutoSession: true,
+    readAlertConfig: () => {
+      throw new Error('alert target t1 origin is in the blockedOrigins exclusion list.');
+    },
+    writeAlertConfig: raw => validateAlertConfig(raw),
+  });
+  try {
+    const pre = await fetch(`${brokenSvc.url}/api/auth/state`);
+    assert.equal(pre.status, 200);
+    const cookie = mergeCookies(new Map(), pre.headers);
+    const preBody = await pre.json();
+    const recRes = await fetch(`${brokenSvc.url}/api/alerts/config`, {
+      headers: { Cookie: cookie, 'X-Aegis-Tab-Auth': preBody.tabToken },
+    });
+    assert.equal(recRes.status, 200);
+    const recBody = await recRes.json();
+    assert.equal(recBody.ok, true);
+    assert.deepEqual(recBody.config, DEFAULT_ALERT_CONFIG);
+    assert.match(recBody.validationError, /blockedOrigins/);
+
+    // Concurrent PassKey revoke + enroll must never resurrect the revoked credential
+    enrollPasskeySync(dir, { credential: { credentialId: 'pk-lock-a', alg: -49, publicKeyPem: pemA, signCount: 0 }, label: 'A' });
+    enrollPasskeySync(dir, { credential: { credentialId: 'pk-lock-b', alg: -49, publicKeyPem: pemB, signCount: 0 }, label: 'B' });
+    await Promise.all([
+      revokePasskeyAsync(dir, { credentialId: 'pk-lock-b' }),
+      enrollPasskeyAsync(dir, { credential: { credentialId: 'pk-lock-c', alg: -49, publicKeyPem: pemC, signCount: 0 }, label: 'C' }),
+    ]);
+    const finalAuth = readWebUiAuthSync(dir, { requirePrivateState: true });
+    assert.deepEqual(finalAuth.passkeys.map(p => p.id), ['pk-lock-a', 'pk-lock-c']);
+  } finally {
+    await brokenSvc.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

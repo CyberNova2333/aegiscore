@@ -1462,27 +1462,50 @@ def _analyze_regex_safety(pattern: str) -> None:
             "hasVarQuant": any(b["hasVarQuant"] for b in branches),
         }
 
-    def check_search_restarts(node: Dict[str, Any], anchored: bool = False, has_suffix: bool = False) -> None:
+    def check_search_restarts(
+        node: Dict[str, Any],
+        anchored: bool = False,
+        has_suffix: bool = False,
+        follow_first: CharSet = _EMPTY_CHARSET,
+    ) -> None:
         if node.get("isAssertion"):
             if node.get("body"):
-                check_search_restarts(node["body"], anchored, has_suffix)
+                check_search_restarts(node["body"], anchored, has_suffix, follow_first)
         elif node["kind"] == "group":
-            check_search_restarts(node["body"], anchored, has_suffix)
+            check_search_restarts(node["body"], anchored, has_suffix, follow_first)
         elif node["kind"] == "alternation":
             for branch in node["branches"]:
-                check_search_restarts(branch, anchored, has_suffix)
+                check_search_restarts(branch, anchored, has_suffix, follow_first)
         elif node["kind"] == "branch":
             fixed_start = anchored
-            for i, item in enumerate(node["items"]):
-                suffix = has_suffix or any(n["minLen"] > 0 or n.get("canFail") or (n.get("body") and n.get("isAssertion"))
-                                           for n in node["items"][i + 1:])
-                check_search_restarts(item, fixed_start, bool(suffix))
+            items = node["items"]
+            for i, item in enumerate(items):
+                suffix = has_suffix or any(
+                    n["minLen"] > 0 or n.get("canFail") or (n.get("body") and n.get("isAssertion"))
+                    for n in items[i + 1:]
+                )
+                tail_first = _EMPTY_CHARSET
+                tail_nullable = True
+                for nxt in items[i + 1:]:
+                    if nxt.get("isAssertion"):
+                        if nxt.get("body"):
+                            tail_first = _charset_union(tail_first, nxt["body"]["firstSet"])
+                        continue
+                    tail_first = _charset_union(tail_first, nxt["firstSet"])
+                    if not nxt["nullable"]:
+                        tail_nullable = False
+                        break
+                item_follow_first = _charset_union(tail_first, follow_first) if tail_nullable else tail_first
+                check_search_restarts(item, fixed_start, bool(suffix), item_follow_first)
                 if item.get("startAnchor"):
                     fixed_start = True
         elif node["kind"] == "quantified":
-            if not anchored and has_suffix and node["max"] is None and node["atom"]["kind"] != "atom":
-                fail_unsafe("Unanchored repeated groups with a fallible suffix risk quadratic search backtracking.")
-            check_search_restarts(node["atom"], anchored, has_suffix)
+            if not anchored and has_suffix and node["max"] is None:
+                if node["atom"]["kind"] != "atom":
+                    fail_unsafe("Unanchored repeated groups with a fallible suffix risk quadratic search backtracking.")
+                if _charset_intersects(node["allSet"], follow_first):
+                    fail_unsafe("Unanchored repeated class overlapping a fallible suffix risks quadratic search backtracking.")
+            check_search_restarts(node["atom"], anchored, has_suffix, follow_first)
 
     root = parse_alternation()
     if pos != length:

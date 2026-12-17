@@ -77,6 +77,8 @@ async function reviewTextChunks(dispatch, text, { requestId, route, model, signa
       route,
       model,
       requestId: `${requestId}:${channel}:${index}`,
+      correlationRequestId: requestId,
+      honorScope: true,
       text: chunk,
       payload: { text: chunk },
       modalityPackets: [{ modality: 'text', refKind: 'inline', inlineData: chunk }],
@@ -1062,8 +1064,21 @@ export async function createAegisHttpServer({
               },
             });
             const finalResponse = (pendingContent !== null || pendingReasoning !== null) ? structuredClone(guarded.response) : guarded.response;
-            if (pendingContent !== null) finalResponse.choices[0].message.content = pendingContent;
-            if (pendingReasoning !== null) finalResponse.choices[0].message.reasoning_content = pendingReasoning;
+            const finalMsg = finalResponse?.choices?.[0]?.message;
+            if (finalMsg) {
+              if (pendingContent !== null) {
+                if (guarded.redacted) {
+                  if (finalMsg.content === '[LONG_CONTENT_REVIEWED_SEPARATELY]') {
+                    finalMsg.content = '[REDACTED]';
+                  }
+                } else if (finalMsg.content === '[LONG_CONTENT_REVIEWED_SEPARATELY]') {
+                  finalMsg.content = pendingContent;
+                }
+              }
+              if (pendingReasoning !== null) {
+                finalMsg.reasoning_content = guarded.redacted ? '[REDACTED:REASONING]' : pendingReasoning;
+              }
+            }
             const action = (pendingRedacted || guarded.redacted) ? 'redact'
               : ((pendingEscalated || guarded.escalated) ? 'escalate-allow' : 'allow');
             return sendJson(res, 200, finalResponse, {

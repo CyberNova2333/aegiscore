@@ -17,8 +17,8 @@ from engine import detector, regex_sandbox, server
 class HandoffRegexSuite(unittest.TestCase):
     def test_search_restart_rejection_has_js_python_parity(self):
         unsafe = [r"(?:a|b)+x", r"(?:(?:a|b)?c)+x", r"(?:a|b)+a?a?x", r"a+a?a?x",
-                  r"(\d|²)+$", r"(?:((?:a|b)+))x"]
-        safe = [r"^(?:a|b)+x", r"\A(?:(?:a|b)?c)+x", r"(?:foo|bar)+", r"(?:密码|密钥)+"]
+                  r"(\d|²)+$", r"(?:((?:a|b)+))x", r"(?s).+X", r".+X", r".*foo", r"[a-z]+X", r"\w+X"]
+        safe = [r"^(?:a|b)+x", r"\A(?:(?:a|b)?c)+x", r"(?:foo|bar)+", r"(?:密码|密钥)+", r"(?s)^.+X", r"\w+\s+\w+"]
         patterns = unsafe + safe
         for pattern in unsafe:
             self.assertIsNotNone(detector.check_regex_safety(pattern), pattern)

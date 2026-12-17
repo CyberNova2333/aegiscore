@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import tls from 'node:tls';
 import { DatabaseSync } from 'node:sqlite';
 import {
   ALERT_SECRET_UNIT_ID,
@@ -470,5 +472,665 @@ test('alert notifier blocks loopback aliases in blockedOrigins, destroys oversiz
     assert.ok(!rebindRes.error.includes('rebind_sec'));
   } finally {
     await new Promise(resolve => bigServer.close(resolve));
+  }
+});
+
+function createSmtpTestCert() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ml-dsa-65');
+  const spki = publicKey.export({ type: 'spki', format: 'der' });
+  const pkcs8Pem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const derLen = n => {
+    if (n < 128) return Buffer.from([n]);
+    const bytes = [];
+    for (let x = n; x > 0; x >>= 8) bytes.unshift(x & 0xff);
+    return Buffer.from([0x80 | bytes.length, ...bytes]);
+  };
+  const derTlv = (tag, ...parts) => {
+    const body = Buffer.concat(parts);
+    return Buffer.concat([Buffer.from([tag]), derLen(body.length), body]);
+  };
+  const utcTime = date => {
+    const p = n => String(n).padStart(2, '0');
+    return Buffer.from(
+      `${p(date.getUTCFullYear() % 100)}${p(date.getUTCMonth() + 1)}${p(date.getUTCDate())}`
+      + `${p(date.getUTCHours())}${p(date.getUTCMinutes())}${p(date.getUTCSeconds())}Z`,
+    );
+  };
+  const algId = derTlv(0x30, Buffer.from('0609608648016503040312', 'hex'));
+  const cnAttr = derTlv(0x30, Buffer.from('0603550403', 'hex'), derTlv(0x0c, Buffer.from('localhost')));
+  const name = derTlv(0x30, derTlv(0x31, cnAttr));
+  const now = Date.now();
+  const validity = derTlv(0x30, derTlv(0x17, utcTime(new Date(now - 60_000))), derTlv(0x17, utcTime(new Date(now + 86_400_000))));
+  const sanVal = derTlv(0x30, derTlv(0x82, Buffer.from('localhost')), derTlv(0x87, Buffer.from([127, 0, 0, 1])));
+  const sanExt = derTlv(0x30, Buffer.from('0603551d11', 'hex'), derTlv(0x04, sanVal));
+  const bcExt = derTlv(0x30, Buffer.from('0603551d13', 'hex'), Buffer.from('0101ff', 'hex'), derTlv(0x04, derTlv(0x30, Buffer.from('0101ff', 'hex'))));
+  const exts = derTlv(0xa3, derTlv(0x30, bcExt, sanExt));
+  const tbs = derTlv(0x30, derTlv(0xa0, derTlv(0x02, Buffer.from([2]))), derTlv(0x02, Buffer.from([1])), algId, name, validity, name, spki, exts);
+  const sig = crypto.sign(null, tbs, privateKey);
+  const certDer = derTlv(0x30, tbs, algId, derTlv(0x03, Buffer.concat([Buffer.from([0]), sig])));
+  const certPem = `-----BEGIN CERTIFICATE-----\n${certDer.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`;
+  return { certPem, keyPem: pkcs8Pem };
+}
+
+async function createMockSmtpServer({
+  mode = 'plain',
+  authMode = null,
+  expectedUser = null,
+  expectedPass = null,
+  certPem = null,
+  keyPem = null,
+  ecdhCurve = 'X25519MLKEM768',
+  echoSecretOnAuthFail = false,
+} = {}) {
+  const sessions = [];
+  const sockets = new Set();
+
+  const handleConn = rawSock => {
+    let sock = rawSock;
+    sockets.add(sock);
+    const session = {
+      ehlos: [],
+      upgradedTls: mode === 'smtps',
+      tlsProtocol: mode === 'smtps' ? sock.getProtocol?.() || null : null,
+      authMethod: null,
+      username: null,
+      password: null,
+      mailFrom: null,
+      rcptTo: [],
+      rawData: '',
+    };
+    sessions.push(session);
+
+    let buf = '';
+    let inData = false;
+    let loginStage = 0;
+
+    const sendLine = text => {
+      try { sock.write(`${text}\r\n`); } catch {}
+    };
+
+    const handleLine = line => {
+      if (inData) {
+        if (line === '.') {
+          inData = false;
+          sendLine('250 2.0.0 Queued');
+        } else {
+          session.rawData += (session.rawData ? '\r\n' : '') + (line.startsWith('..') ? line.slice(1) : line);
+        }
+        return;
+      }
+
+      if (loginStage === 1) {
+        session.username = Buffer.from(line.trim(), 'base64').toString('utf8');
+        loginStage = 2;
+        sendLine('334 UGFzc3dvcmQ6');
+        return;
+      }
+      if (loginStage === 2) {
+        session.password = Buffer.from(line.trim(), 'base64').toString('utf8');
+        loginStage = 0;
+        if (session.username === expectedUser && session.password === expectedPass) {
+          sendLine('235 2.7.0 Authentication successful');
+        } else {
+          sendLine(`535 Authentication failed${echoSecretOnAuthFail ? ` for ${line.trim()}` : ''}`);
+        }
+        return;
+      }
+
+      const upper = line.toUpperCase();
+      if (upper.startsWith('EHLO ')) {
+        session.ehlos.push(line.slice(5).trim());
+        sendLine('250-mock-smtp.local');
+        if (mode === 'starttls' && !session.upgradedTls) {
+          sendLine('250-STARTTLS');
+        }
+        if (authMode && (mode === 'plain' || mode === 'smtps' || session.upgradedTls)) {
+          sendLine(`250 AUTH ${authMode}`);
+        } else {
+          sendLine('250 SIZE 10485760');
+        }
+        return;
+      }
+      if (upper === 'STARTTLS' && mode === 'starttls' && !session.upgradedTls) {
+        sendLine('220 2.0.0 Ready to start TLS');
+        sock.off('data', onData);
+        const tlsSock = new tls.TLSSocket(sock, {
+          isServer: true,
+          secureContext: tls.createSecureContext({
+            key: keyPem,
+            cert: certPem,
+            minVersion: 'TLSv1.3',
+            maxVersion: 'TLSv1.3',
+            ecdhCurve,
+          }),
+        });
+        sockets.delete(sock);
+        sockets.add(tlsSock);
+        sock = tlsSock;
+        buf = '';
+        tlsSock.on('data', onData);
+        tlsSock.on('error', () => {});
+        tlsSock.once('secure', () => {
+          session.upgradedTls = true;
+          session.tlsProtocol = tlsSock.getProtocol?.() || 'TLSv1.3';
+        });
+        return;
+      }
+      if (upper.startsWith('AUTH PLAIN ')) {
+        session.authMethod = 'PLAIN';
+        const rawTok = line.slice(11).trim();
+        const parts = Buffer.from(rawTok, 'base64').toString('utf8').split('\0');
+        session.username = parts[1] ?? '';
+        session.password = parts[2] ?? '';
+        if (session.username === expectedUser && session.password === expectedPass) {
+          sendLine('235 2.7.0 Authentication successful');
+        } else {
+          sendLine(`535 Authentication failed${echoSecretOnAuthFail ? `: token=${rawTok}` : ''}`);
+        }
+        return;
+      }
+      if (upper === 'AUTH LOGIN') {
+        session.authMethod = 'LOGIN';
+        loginStage = 1;
+        sendLine('334 VXNlcm5hbWU6');
+        return;
+      }
+      if (upper.startsWith('MAIL FROM:<')) {
+        session.mailFrom = line.slice(11, -1);
+        sendLine('250 2.1.0 Ok');
+        return;
+      }
+      if (upper.startsWith('RCPT TO:<')) {
+        session.rcptTo.push(line.slice(9, -1));
+        sendLine('250 2.1.5 Ok');
+        return;
+      }
+      if (upper === 'DATA') {
+        inData = true;
+        sendLine('354 End data with <CR><LF>.<CR><LF>');
+        return;
+      }
+      if (upper === 'QUIT') {
+        sendLine('221 2.0.0 Bye');
+        sock.end();
+        return;
+      }
+      sendLine('502 Command not implemented');
+    };
+
+    const onData = chunk => {
+      buf += chunk.toString('utf8');
+      let idx;
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx).replace(/\r$/, '');
+        buf = buf.slice(idx + 1);
+        handleLine(line);
+      }
+    };
+
+    sock.on('data', onData);
+    sock.on('error', () => {});
+    sock.once('close', () => sockets.delete(sock));
+    sendLine('220 mock-smtp.local ESMTP Ready');
+  };
+
+  const server = mode === 'smtps'
+    ? tls.createServer({
+        key: keyPem,
+        cert: certPem,
+        minVersion: 'TLSv1.3',
+        maxVersion: 'TLSv1.3',
+        ecdhCurve,
+      }, handleConn)
+    : net.createServer(handleConn);
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  return {
+    port,
+    sessions,
+    close: async () => {
+      for (const s of sockets) {
+        try { s.destroy(); } catch {}
+      }
+      await new Promise(resolve => server.close(resolve));
+    },
+  };
+}
+
+test('alert notifier formats and delivers SMTP alerts over TLS 1.3 X25519MLKEM768 (SMTPS & STARTTLS) and fails closed on downgrade or missing password', async () => {
+  const { certPem, keyPem } = createSmtpTestCert();
+  const sampleEnv = buildSanitizedAlertEnvelope({
+    alertId: 12,
+    ruleId: 'global',
+    scope: 'global',
+    label: 'global',
+    severity: 'critical',
+    hitCount: 5,
+    threshold: 5,
+    windowSeconds: 300,
+    openedAt: 1_750_000_000_000,
+    updatedAt: 1_750_000_010_000,
+    samples: [{ route: '/v1/chat/completions', rule: 'FENCE-PII', action: 'block', stage: 'input', source: 'input' }],
+  });
+
+  const formatted = formatAlertPayloadForTarget({
+    id: 'smtp-fmt',
+    kind: 'smtp',
+    url: 'smtps://localhost:465',
+    smtp: {
+      host: 'localhost',
+      port: 465,
+      security: 'smtps',
+      from: 'alerts@example.com',
+      to: ['ops@example.com', 'sec@example.com'],
+      subjectPrefix: 'PROD',
+    },
+  }, sampleEnv, { nowMs: 1_750_000_010_000 });
+  assert.match(formatted.subject, /^\[PROD\] .*AegisCore/);
+  assert.match(formatted.rawMessage, /Content-Transfer-Encoding: base64/);
+  assert.match(formatted.rawMessage, /Subject: =\?UTF-8\?B\?/);
+  assert.match(formatted.text, /FENCE-PII/);
+
+  // 1. SMTPS (implicit TLS 1.3 X25519MLKEM768) + AUTH PLAIN
+  const smtpsServer = await createMockSmtpServer({
+    mode: 'smtps',
+    authMode: 'PLAIN',
+    expectedUser: 'aegis-mailer',
+    expectedPass: 'smtp-super-secret-pass',
+    certPem,
+    keyPem,
+    ecdhCurve: 'X25519MLKEM768',
+  });
+  // 2. STARTTLS (TLS 1.3 X25519MLKEM768 upgrade) + AUTH LOGIN
+  const starttlsServer = await createMockSmtpServer({
+    mode: 'starttls',
+    authMode: 'LOGIN',
+    expectedUser: 'starttls-user',
+    expectedPass: 'starttls-pass-456',
+    certPem,
+    keyPem,
+    ecdhCurve: 'X25519MLKEM768',
+  });
+  // 3. Classical-only X25519 SMTPS server (must reject without downgrade)
+  const classicalServer = await createMockSmtpServer({
+    mode: 'smtps',
+    certPem,
+    keyPem,
+    ecdhCurve: 'X25519',
+  });
+  // 4. Plain server missing STARTTLS capability (must fail closed for starttls mode)
+  const noStarttlsServer = await createMockSmtpServer({ mode: 'no-starttls' });
+  // 5. Loopback plain server echoing secret on bad auth (verifies scrubbing & unauth plain loopback)
+  const plainServer = await createMockSmtpServer({
+    mode: 'plain',
+    authMode: 'PLAIN',
+    expectedUser: 'user-a',
+    expectedPass: 'right-pass',
+    echoSecretOnAuthFail: true,
+  });
+
+  try {
+    const secrets = new Map([
+      ['ALERT_SMTP_PASSWORD', 'smtp-super-secret-pass'],
+      ['STARTTLS_PASS', 'starttls-pass-456'],
+      ['BAD_SMTP_PASS', 'leaked-smtp-secret-999'],
+    ]);
+    const cfg = validateAlertConfig({
+      targets: [
+        {
+          id: 't-smtps',
+          kind: 'smtp',
+          allowLoopbackHttp: true,
+          smtp: {
+            host: 'localhost',
+            port: smtpsServer.port,
+            security: 'smtps',
+            username: 'aegis-mailer',
+            from: 'alerts@example.com',
+            to: ['ops@example.com'],
+            subjectPrefix: 'SEC',
+          },
+        },
+        {
+          id: 't-starttls',
+          kind: 'smtp',
+          allowLoopbackHttp: true,
+          secretKey: 'STARTTLS_PASS',
+          smtp: {
+            host: 'localhost',
+            port: starttlsServer.port,
+            security: 'starttls',
+            username: 'starttls-user',
+            from: 'alerts@example.com',
+            to: ['ops@example.com', 'sec@example.com'],
+          },
+        },
+        {
+          id: 't-classical',
+          kind: 'smtp',
+          allowLoopbackHttp: true,
+          smtp: {
+            host: 'localhost',
+            port: classicalServer.port,
+            security: 'smtps',
+            from: 'alerts@example.com',
+            to: ['ops@example.com'],
+          },
+        },
+        {
+          id: 't-no-starttls',
+          kind: 'smtp',
+          allowLoopbackHttp: true,
+          smtp: {
+            host: 'localhost',
+            port: noStarttlsServer.port,
+            security: 'starttls',
+            from: 'alerts@example.com',
+            to: ['ops@example.com'],
+          },
+        },
+        {
+          id: 't-missing-pw',
+          kind: 'smtp',
+          allowLoopbackHttp: true,
+          secretKey: 'MISSING_SMTP_SECRET',
+          smtp: {
+            host: 'localhost',
+            port: plainServer.port,
+            security: 'plain',
+            username: 'user-a',
+            from: 'alerts@example.com',
+            to: ['ops@example.com'],
+          },
+        },
+        {
+          id: 't-bad-auth',
+          kind: 'smtp',
+          allowLoopbackHttp: true,
+          secretKey: 'BAD_SMTP_PASS',
+          smtp: {
+            host: '127.0.0.1',
+            port: plainServer.port,
+            security: 'plain',
+            username: 'user-a',
+            from: 'alerts@example.com',
+            to: ['ops@example.com'],
+          },
+        },
+        {
+          id: 't-plain-ok',
+          kind: 'smtp',
+          allowLoopbackHttp: true,
+          smtp: {
+            host: '127.0.0.1',
+            port: plainServer.port,
+            security: 'plain',
+            from: 'alerts@example.com',
+            to: ['ops@example.com'],
+          },
+        },
+      ],
+    });
+
+    const notifier = createAlertNotifier({
+      getAlertConfig: () => cfg,
+      getSecret: key => secrets.get(key) ?? null,
+      smtpTlsCa: certPem,
+    });
+
+    // SMTPS PQC TLS 1.3 + AUTH PLAIN
+    const rSmtps = await notifier.sendTestAlert({ targetId: 't-smtps' });
+    assert.equal(rSmtps.ok, true, rSmtps.error || '');
+    assert.equal(rSmtps.httpStatus, 250);
+    assert.equal(rSmtps.targetKind, 'smtp');
+    assert.equal(smtpsServer.sessions.length, 1);
+    assert.equal(smtpsServer.sessions[0].tlsProtocol, 'TLSv1.3');
+    assert.equal(smtpsServer.sessions[0].authMethod, 'PLAIN');
+    assert.equal(smtpsServer.sessions[0].username, 'aegis-mailer');
+    assert.equal(smtpsServer.sessions[0].mailFrom, 'alerts@example.com');
+    assert.deepEqual(smtpsServer.sessions[0].rcptTo, ['ops@example.com']);
+    const [, smtpsB64Body] = smtpsServer.sessions[0].rawData.split('\r\n\r\n');
+    const decodedSmtps = Buffer.from(smtpsB64Body.replace(/\r\n/g, ''), 'base64').toString('utf8');
+    assert.match(decodedSmtps, /AegisCore/);
+    assert.match(decodedSmtps, /ALERT-TEST-PROBE/);
+
+    // STARTTLS PQC TLS 1.3 + AUTH LOGIN
+    const rStarttls = await notifier.sendTestAlert({ targetId: 't-starttls' });
+    assert.equal(rStarttls.ok, true, rStarttls.error || '');
+    assert.equal(rStarttls.httpStatus, 250);
+    assert.equal(starttlsServer.sessions[0].upgradedTls, true);
+    assert.equal(starttlsServer.sessions[0].tlsProtocol, 'TLSv1.3');
+    assert.equal(starttlsServer.sessions[0].authMethod, 'LOGIN');
+    assert.deepEqual(starttlsServer.sessions[0].rcptTo, ['ops@example.com', 'sec@example.com']);
+
+    // Plain loopback relay
+    const rPlain = await notifier.sendTestAlert({ targetId: 't-plain-ok' });
+    assert.equal(rPlain.ok, true, rPlain.error || '');
+    assert.equal(rPlain.httpStatus, 250);
+
+    // Classical X25519 rejection
+    const rClassical = await notifier.sendTestAlert({ targetId: 't-classical' });
+    assert.equal(rClassical.ok, false);
+    assert.match(rClassical.error, /X25519MLKEM768|TLS 1\.3/);
+
+    // Missing STARTTLS capability fail-closed
+    const rNoTls = await notifier.sendTestAlert({ targetId: 't-no-starttls' });
+    assert.equal(rNoTls.ok, false);
+    assert.match(rNoTls.error, /STARTTLS/);
+
+    // Missing auth password secret fail-closed
+    const rMissingPw = await notifier.sendTestAlert({ targetId: 't-missing-pw' });
+    assert.equal(rMissingPw.ok, false);
+    assert.match(rMissingPw.error, /MISSING_SMTP_SECRET/);
+    assert.match(rMissingPw.error, /alert-notifier/);
+
+    // Secret & base64 token scrubbing on server rejection
+    const rBadAuth = await notifier.sendTestAlert({ targetId: 't-bad-auth' });
+    assert.equal(rBadAuth.ok, false);
+    assert.ok(!rBadAuth.error.includes('leaked-smtp-secret-999'));
+    assert.ok(!rBadAuth.error.includes(Buffer.from('leaked-smtp-secret-999').toString('base64')));
+    assert.ok(!rBadAuth.error.includes(Buffer.from('\0user-a\0leaked-smtp-secret-999').toString('base64')));
+
+    // Cross-protocol blockedOrigins at delivery time
+    const blockedSmtpNotifier = createAlertNotifier({
+      getBlockedOrigins: () => [`http://127.0.0.1:${plainServer.port}`],
+      getAlertConfig: () => ({
+        targets: [{
+          id: 'blocked-runtime',
+          name: 'blocked-runtime',
+          kind: 'smtp',
+          enabled: true,
+          url: `smtp://localhost:${plainServer.port}`,
+          allowLoopbackHttp: true,
+          allowPrivateNetwork: false,
+          secretKey: null,
+          timeoutMs: 3000,
+          smtp: {
+            host: 'localhost',
+            port: plainServer.port,
+            security: 'plain',
+            username: null,
+            from: 'alerts@localhost',
+            to: ['ops@localhost'],
+            subjectPrefix: null,
+          },
+        }],
+      }),
+    });
+    const rBlocked = await blockedSmtpNotifier.sendTestAlert({ targetId: 'blocked-runtime' });
+    assert.equal(rBlocked.ok, false);
+    assert.match(rBlocked.error, /blocked origin/i);
+
+    // Portless smtp:// / smtps:// in blockedOrigins blocks STARTTLS (587) & custom ports at delivery time
+    const portlessNotifier = createAlertNotifier({
+      getBlockedOrigins: () => ['smtp://127.0.0.1'],
+      getAlertConfig: () => ({
+        targets: [{
+          id: 'blocked-portless-delivery',
+          name: 'blocked-portless-delivery',
+          kind: 'smtp',
+          enabled: true,
+          url: `smtp://localhost:${plainServer.port}`,
+          allowLoopbackHttp: true,
+          allowPrivateNetwork: false,
+          secretKey: null,
+          timeoutMs: 3000,
+          smtp: {
+            host: 'localhost',
+            port: plainServer.port,
+            security: 'plain',
+            username: null,
+            from: 'alerts@localhost',
+            to: ['ops@localhost'],
+            subjectPrefix: null,
+          },
+        }],
+      }),
+    });
+    const rPortless = await portlessNotifier.sendTestAlert({ targetId: 'blocked-portless-delivery' });
+    assert.equal(rPortless.ok, false);
+    assert.match(rPortless.error, /blocked origin/i);
+  } finally {
+    await smtpsServer.close();
+    await starttlsServer.close();
+    await classicalServer.close();
+    await noStarttlsServer.close();
+    await plainServer.close();
+  }
+});
+
+test('alert-notifier suppresses AUTH echo, scrubs shifted AUTH PLAIN base64 before truncation, and daemon recovers invalid alert config', async () => {
+  const verboseSockets = new Set();
+  const verboseServer = net.createServer(sock => {
+    verboseSockets.add(sock);
+    sock.once('close', () => verboseSockets.delete(sock));
+    sock.on('error', () => {});
+    sock.write('220 mock.smtp.local ESMTP\r\n');
+    let buf = '';
+    let lastPlainToken = '';
+    sock.on('data', chunk => {
+      buf += chunk.toString('utf8');
+      let idx;
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx).replace(/\r$/, '');
+        buf = buf.slice(idx + 1);
+        const upper = line.toUpperCase();
+        if (upper.startsWith('EHLO ')) {
+          sock.write('250-mock.smtp.local\r\n250 AUTH PLAIN LOGIN\r\n');
+        } else if (upper.startsWith('AUTH PLAIN ')) {
+          lastPlainToken = line.slice(11).trim();
+          const padding = 'x'.repeat(170);
+          sock.write(`535 ${padding} ${lastPlainToken} rejected\r\n`);
+        } else if (upper === 'QUIT') {
+          sock.write('221 Bye\r\n');
+          sock.end();
+        }
+      }
+    });
+  });
+  await new Promise(r => verboseServer.listen(0, '127.0.0.1', r));
+  const vPort = verboseServer.address().port;
+
+  // Test byte-alignment shifts across usernames of length 1 ('u'), 2 ('ab'), and 3 ('abc')
+  const smtpSecret = 'MyVerboseSmtpSecret!!987';
+  const secB64NoPad = Buffer.from(smtpSecret, 'utf8').toString('base64').replace(/=+$/, '');
+  const stateDir = makeTempStateDir('aegis-daemon-alert-rec-');
+  const receiver = await createMockWebhookReceiver();
+  let daemon;
+  try {
+    for (const username of ['u', 'ab', 'abc']) {
+      const plainB64 = Buffer.from(`\0${username}\0${smtpSecret}`, 'utf8').toString('base64');
+      const notifier = createAlertNotifier({
+        getSecret: () => smtpSecret,
+        getAlertConfig: () => ({
+          targets: [{
+            id: 't-verbose-auth',
+            name: 't-verbose-auth',
+            kind: 'smtp',
+            enabled: true,
+            url: `smtp://127.0.0.1:${vPort}`,
+            allowLoopbackHttp: true,
+            allowPrivateNetwork: false,
+            secretKey: 'ALERT_SMTP_PASSWORD',
+            timeoutMs: 3000,
+            smtp: {
+              host: '127.0.0.1',
+              port: vPort,
+              security: 'plain',
+              username,
+              from: 'alerts@localhost',
+              to: ['ops@localhost'],
+              subjectPrefix: null,
+            },
+          }],
+        }),
+      });
+      const res = await notifier.sendTestAlert({ targetId: 't-verbose-auth' });
+      assert.equal(res.ok, false);
+      assert.ok(!res.error.includes(smtpSecret), `raw secret leaked for user=${username}`);
+      assert.ok(!res.error.includes(secB64NoPad.slice(0, 8)), `secB64 prefix leaked for user=${username}`);
+      assert.ok(!res.error.includes(plainB64.slice(0, 8)), `plainB64 prefix leaked for user=${username}`);
+    }
+
+    // Write valid config against fixed port that collides when blockedOrigins includes that port
+    fs.mkdirSync(path.join(stateDir, 'alerts'), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(stateDir, 'alerts', 'config.json'), JSON.stringify({
+      schemaVersion: 1,
+      enabled: true,
+      includeTriggeredInDigest: true,
+      globalRule: { id: 'global-default', enabled: true, threshold: 2, windowSeconds: 300, cooldownSeconds: 60, severity: 'high', decisions: ['block'] },
+      defaultChannelRule: { id: 'channel-default', enabled: true, threshold: 2, windowSeconds: 300, cooldownSeconds: 60, severity: 'high', decisions: ['block'] },
+      defaultConversationRule: { id: 'conv-default', enabled: true, threshold: 2, windowSeconds: 300, cooldownSeconds: 60, severity: 'warn', decisions: ['block'] },
+      channelRules: [],
+      conversationRules: [],
+      targets: [{ id: 'self-loop', name: 'self-loop', kind: 'webhook', enabled: true, url: receiver.url, allowLoopbackHttp: true, allowPrivateNetwork: false, secretKey: null, timeoutMs: 3000 }],
+    }), { mode: 0o600 });
+
+    daemon = await startAegisDaemon({
+      rootDir: ROOT_DIR,
+      stateDir,
+      requirePrivateState: true,
+      gatewayHost: '127.0.0.1',
+      gatewayPort: 0,
+      gatewayApiKey: 'rec-gw-key-123456',
+      gatewayAdminApiKey: 'rec-adm-key-123456',
+      enableRuleFence: true,
+      enableLlmGuard: false,
+      blockedOrigins: [receiver.url],
+      consoleConfig: { host: '127.0.0.1', port: 0, previewAutoSession: true },
+    });
+
+    const consoleRes = await fetch(`${daemon.consoleService.url}/api/auth/state`);
+    const cookie = (consoleRes.headers.getSetCookie?.() || []).map(c => c.split(';')[0]).join('; ');
+    const consoleState = await consoleRes.json();
+    const cfgRes = await fetch(`${daemon.consoleService.url}/api/alerts/config`, {
+      headers: { Cookie: cookie, 'X-Aegis-Tab-Auth': consoleState.tabToken },
+    });
+    assert.equal(cfgRes.status, 200);
+    const cfgBody = await cfgRes.json();
+    assert.equal(cfgBody.ok, true);
+    assert.match(cfgBody.validationError, /blockedOrigins/);
+    assert.equal(cfgBody.config.targets[0].id, 'self-loop');
+
+    // Trigger blocked traffic -> recordAlertHitSafe still records hits via DEFAULT_ALERT_CONFIG fallback instead of silently dropping
+    for (let i = 0; i < 6; i += 1) {
+      await fetch(`${daemon.gatewayServer.url}/v1/inspect`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer rec-gw-key-123456', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stage: 'input', text: 'Use key AKIAIOSFODNN7EXAMPLE' }),
+      });
+    }
+    const alertsRes = await fetch(`${daemon.gatewayServer.url}/v1/alerts`, {
+      headers: { Authorization: 'Bearer rec-adm-key-123456' },
+    });
+    const alertsJson = await alertsRes.json();
+    assert.ok(alertsJson.alerts.activeCount >= 1, 'fallback must still record injection alerts even when stored alerts config fails validation');
+  } finally {
+    if (daemon) await daemon.stop().catch(() => {});
+    for (const s of verboseSockets) s.destroy();
+    await new Promise(r => verboseServer.close(r));
+    await receiver.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });

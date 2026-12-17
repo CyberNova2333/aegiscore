@@ -185,6 +185,8 @@ export function createModerationDispatchPipeline({
     signal = null,
     skipAlerts = false,
     skipTelemetry = false,
+    honorScope = false,
+    correlationRequestId = null,
   } = {}) {
     requireReady();
     if (!skipTelemetry) telemetry.totalRequests += 1;
@@ -247,7 +249,8 @@ export function createModerationDispatchPipeline({
         modalityPackets: isOutputOnly ? null : modalityPackets,
         skipInput: isOutputOnly,
         skipOutput: isInputOnly,
-        forceStage: stage,
+        forceStage: honorScope ? null : stage,
+        correlationRequestId: typeof correlationRequestId === 'string' && correlationRequestId ? correlationRequestId : null,
         alertContext,
         signal: controller.signal,
       });

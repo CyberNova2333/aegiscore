@@ -24,12 +24,12 @@ Provision a local AegisCore runtime environment:
   - Installs workspace dependencies, builds the offline console, and updates rpm.json
   - Initializes a private (0700) state directory with distinct gateway & admin vault keys
   - Issues an initial WebUI setup ticket if console authentication is uninitialized
-  - Optionally installs ~/.local/bin/aegis-core and a hardened systemd --user unit
+  - Optionally installs ~/.local/bin/aegiscore (with compatibility alias aegis-core) and a hardened systemd --user unit
 
 Options:
   --state-dir <path>   Target private state directory (default: ~/.aegis-core)
   --python <path>      Optional AEGIS_PYTHON_PATH override for Python workers
-  --install-cli        Install executable wrapper at ~/.local/bin/aegis-core
+  --install-cli        Install executable CLI command at ~/.local/bin/aegiscore (alias: aegis-core)
   --install-systemd    Render ~/.config/systemd/user/aegis-core.service
   --skip-install       Skip `pnpm install --frozen-lockfile`
   --dry-run            Print planned steps and exit without writing files or state
@@ -41,6 +41,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --state-dir)
       [[ $# -ge 2 ]] || { echo "Error: --state-dir requires a value" >&2; exit 2; }
+      [[ -n "${2//[[:space:]]/}" ]] || { echo "Error: --state-dir cannot be empty" >&2; exit 2; }
       STATE_DIR="$2"
       shift 2
       ;;
@@ -80,6 +81,7 @@ done
 command -v node >/dev/null 2>&1 || { echo "Error: node is required in PATH (>= 24)." >&2; exit 1; }
 command -v pnpm >/dev/null 2>&1 || { echo "Error: pnpm is required in PATH (12.x)." >&2; exit 1; }
 NODE_BIN="$(command -v node)"
+[[ -n "${STATE_DIR//[[:space:]]/}" ]] || { echo "Error: --state-dir cannot be empty" >&2; exit 2; }
 
 # Resolve absolute STATE_DIR cleanly without requiring it to exist yet
 STATE_DIR="$(node -e 'const path=require("node:path"); process.stdout.write(path.resolve(process.argv[1]));' "$STATE_DIR")"
@@ -126,12 +128,12 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "  4. Check & rotate missing GATEWAY_API_KEY / GATEWAY_ADMIN_API_KEY into 0600 vault (redacted output)"
   echo "  5. Check WebUI auth status; issue 10-minute setup ticket if uninitialized"
   if [[ "$INSTALL_CLI" -eq 1 ]]; then
-    echo "  6. Install CLI wrapper at \"$HOME/.local/bin/aegis-core\""
+    echo "  6. Install CLI command at \"$HOME/.local/bin/aegiscore\" (alias: aegis-core)"
   fi
   if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then
     echo "  7. Render systemd user unit at \"$HOME/.config/systemd/user/aegis-core.service\""
   fi
-  echo "  8. Run aegis-core doctor against \"$STATE_DIR\""
+  echo "  8. Run aegiscore doctor against \"$STATE_DIR\""
   exit 0
 fi
 
@@ -191,21 +193,7 @@ else
 fi
 
 if [[ "$INSTALL_CLI" -eq 1 ]]; then
-  CLI_WRAPPER_DIR="$HOME/.local/bin"
-  CLI_WRAPPER_PATH="$CLI_WRAPPER_DIR/aegis-core"
-  mkdir -p "$CLI_WRAPPER_DIR"
-  node -e '
-    const fs = require("node:fs");
-    const [wrapperPath, nodeBin, cliJs] = process.argv.slice(1);
-    for (const val of [nodeBin, cliJs]) {
-      if (/[\r\n]/.test(val)) throw new Error("Newlines are not allowed in CLI wrapper paths");
-    }
-    const shSingle = s => `\x27${s.replace(/\x27/g, "\x27\\\x27\x27")}\x27`;
-    const body = `#!/usr/bin/env bash\nset -euo pipefail\nexec ${shSingle(nodeBin)} ${shSingle(cliJs)} "$@"\n`;
-    fs.writeFileSync(wrapperPath, body, { mode: 0o755 });
-    fs.chmodSync(wrapperPath, 0o755);
-  ' "$CLI_WRAPPER_PATH" "$NODE_BIN" "$CLI_JS"
-  echo "[deploy] Installed CLI wrapper: $CLI_WRAPPER_PATH"
+  "$NODE_BIN" "$REPO_DIR/scripts/install-cli.mjs" --bin-dir "$HOME/.local/bin" --node "$NODE_BIN"
 fi
 
 if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then
@@ -245,7 +233,7 @@ if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then
   fi
 fi
 
-echo "[deploy] Running environment diagnostics (aegis-core doctor)..."
+echo "[deploy] Running environment diagnostics (aegiscore doctor)..."
 DOCTOR_ARGS=(doctor --state-dir "$STATE_DIR")
 if [[ -n "$PYTHON_BIN" ]]; then
   DOCTOR_ARGS+=(--python "$PYTHON_BIN")

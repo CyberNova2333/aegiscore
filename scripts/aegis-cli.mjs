@@ -39,7 +39,9 @@ const MAX_CLI_RESPONSE_BYTES = 4 * 1024 * 1024;
 const extraSecretsToRedact = [];
 
 function defaultStateDir() {
-  if (process.env.AEGIS_STATE_DIR) return path.resolve(process.env.AEGIS_STATE_DIR);
+  if (typeof process.env.AEGIS_STATE_DIR === 'string' && process.env.AEGIS_STATE_DIR.trim()) {
+    return path.resolve(process.env.AEGIS_STATE_DIR.trim());
+  }
   return path.join(os.homedir(), '.aegis-core');
 }
 
@@ -47,6 +49,23 @@ function getFlag(args, name, fallback = null) {
   const idx = args.indexOf(name);
   if (idx < 0 || idx + 1 >= args.length) return fallback;
   return args[idx + 1];
+}
+
+function resolveStateDirFlag(args) {
+  const eqArg = args.find(a => typeof a === 'string' && a.startsWith('--state-dir='));
+  if (eqArg !== undefined) {
+    const rawEq = eqArg.slice('--state-dir='.length).trim();
+    if (!rawEq) throw makeCliError('INVALID_STATE_DIR', '--state-dir cannot be empty.');
+    return path.resolve(rawEq);
+  }
+  const idx = args.indexOf('--state-dir');
+  if (idx < 0) return defaultStateDir();
+  if (idx + 1 >= args.length) {
+    throw makeCliError('INVALID_STATE_DIR', '--state-dir requires a non-empty path value.');
+  }
+  const raw = String(args[idx + 1] ?? '').trim();
+  if (!raw) throw makeCliError('INVALID_STATE_DIR', '--state-dir cannot be empty.');
+  return path.resolve(raw);
 }
 
 function hasFlag(args, name) {
@@ -136,6 +155,7 @@ function readSecretInput(args, extraSecretsToRedact) {
   }
   const direct = getFlag(args, '--value', null);
   if (direct !== null) {
+    console.error('Warning: --value exposes secret arguments in process lists; prefer --value-stdin or --from-env.');
     extraSecretsToRedact.push(direct);
     return direct;
   }
@@ -227,7 +247,7 @@ function printHelp() {
   console.log(`AegisCore CLI — 生成式 LLM 审查过滤网关与管理工具
 
 用法:
-  aegis-core start [options]       启动完整网关 + 双进程外审查插件 + 环回控制台
+  aegiscore start [options]       启动完整网关 + 双进程外审查插件 + 环回控制台
     --state-dir <path>             私有状态目录 (默认 ~/.aegis-core, 权限 0700)
     --gateway-host <host>          网关监听地址 (默认 127.0.0.1)
     --gateway-port <port>          网关监听端口 (默认 ${DEFAULT_GATEWAY_PORT})
@@ -237,19 +257,19 @@ function printHelp() {
     --no-llm-guard                 禁用 Stage 2 多模态 LLM 审查引擎
     --require-frozen-rpm           强制校验根目录下冻结的 rpm.json
 
-  aegis-core doctor [options]      诊断 Node/Python PQC 支持、可选依赖、目录权限与 RPM 状态
+  aegiscore doctor [options]      诊断 Node/Python PQC 支持、可选依赖、目录权限与 RPM 状态
     --state-dir <path>             要检查的状态目录
     --python <path>                显式指定要探测的 Python 解释器
     --gateway-url <url>            可选：顺带探测运行中网关的 /health 状态
 
-  aegis-core status [options]      查询运行中网关的 /health 与 /v1/status
-  aegis-core metrics [options]     查询运行中网关的 /v1/metrics (--format json|prometheus)
-  aegis-core alerts [options]      查询运行中网关的 /v1/alerts 告警列表与投递记录
-  aegis-core inspect [options]     调用运行中网关 /v1/inspect 执行单次审查
+  aegiscore status [options]      查询运行中网关的 /health 与 /v1/status
+  aegiscore metrics [options]     查询运行中网关的 /v1/metrics (--format json|prometheus)
+  aegiscore alerts [options]      查询运行中网关的 /v1/alerts 告警列表与投递记录
+  aegiscore inspect [options]     调用运行中网关 /v1/inspect 执行单次审查
     --stage <input|output|combined> --text <str> | --stdin
     --gateway-url <url>            网关地址 (默认 http://127.0.0.1:${DEFAULT_GATEWAY_PORT})
 
-  aegis-core secrets <subcmd>      管理 0600 插件密钥库 (默认仅输出键名与时间戳，不回显明文)
+  aegiscore secrets <subcmd>      管理 0600 插件密钥库 (默认仅输出键名与时间戳，不回显明文)
     list   [--unit <id>] [--state-dir <path>]
     set    --unit <id> --key <KEY> (--value-stdin | --from-env <VAR> | --value <VAL>) [--dry-run]
     delete --unit <id> --key <KEY> [--dry-run]
@@ -257,12 +277,12 @@ function printHelp() {
                                    标准单元: gateway-upstream (UPSTREAM_API_KEY/GATEWAY_API_KEY)
                                              gateway-admin (GATEWAY_ADMIN_API_KEY)
                                              gateway-observability (OTLP_AUTH_TOKEN 等 OTLP 导出 Bearer 令牌)
-                                             alert-notifier (webhook/飞书/钉钉签名密钥)
+                                             alert-notifier (webhook/飞书/钉钉签名密钥与 SMTP 邮件密码)
 
-  aegis-core config <show|validate> [--kind all|fence|moderation|alert] [--state-dir <path>]
+  aegiscore config <show|validate> [--kind all|fence|moderation|alert] [--state-dir <path>]
                                    查看（脱敏）或校验已持久化策略配置
 
-  aegis-core logs [options]        按条件检索 0600 脱敏审计日志 (audit.jsonl)
+  aegiscore logs [options]        按条件检索 0600 脱敏审计日志 (audit.jsonl)
     --limit <1..500>               返回最近条数 (默认 50)
     --event <name>                 按事件名过滤 (如 moderation_decision / alert_triggered)
     --decision <allow|block|redact|escalate>
@@ -270,22 +290,22 @@ function printHelp() {
     --since <ISO|10m|2h|1d>        过滤时间窗口起点 (ISO-8601 或相对时长 s/m/h/d)
     --state-dir <path>             要查询的状态目录
 
-  aegis-core auth <subcmd>         控制台身份与 PassKey 管理
+  aegiscore auth <subcmd>         控制台身份与 PassKey 管理
     init   [--state-dir <path>]    签发一次性控制台初始化配置码 (10 分钟有效)
     list   [--state-dir <path>]    列出当前密码状态及已登记 PassKey (含 ML-DSA-65 标识)
     revoke --id <credId> [--force] [--state-dir <path>]
                                    吊销指定 PassKey (默认禁止删除最后一个无口令兜底的凭据)
 
-  aegis-core ollama <subcmd>       本机 / 局域网 Ollama 模型管理
+  aegiscore ollama <subcmd>       本机 / 局域网 Ollama 模型管理
     status [--endpoint URL] [--allow-private]
     start  [--endpoint URL]
     pull   --model <tag> [--endpoint URL] [--allow-private] [--no-wait]
     test   --model <tag> [--endpoint URL] [--allow-private]
 
-  aegis-core generate-rpm [--verify] [--out <path>]
+  aegiscore generate-rpm [--verify] [--out <path>]
                                    生成或校验冻结的 rpm.json
 
-  aegis-core eval [args...]        运行 60 样本离线 JSONL 基准对比评测器 (eval_runner)
+  aegiscore eval [args...]        运行 60 样本离线 JSONL 基准对比评测器 (eval_runner)
 
   全局参数:
     --json                         强制以结构化脱敏 JSON 输出结果与错误
@@ -308,7 +328,7 @@ function printHelp() {
 }
 
 async function cmdStart(args) {
-  const stateDir = path.resolve(getFlag(args, '--state-dir', defaultStateDir()));
+  const stateDir = resolveStateDirFlag(args);
   ensurePrivateDir(stateDir);
   const gatewayHost = getFlag(args, '--gateway-host', '127.0.0.1');
   const gatewayPort = parsePortFlag(getFlag(args, '--gateway-port', String(DEFAULT_GATEWAY_PORT)), '--gateway-port');
@@ -358,7 +378,7 @@ async function cmdStart(args) {
 }
 
 async function cmdDoctor(args) {
-  const stateDir = path.resolve(getFlag(args, '--state-dir', defaultStateDir()));
+  const stateDir = resolveStateDirFlag(args);
   const pythonBin = getFlag(args, '--python', null)
     || process.env.AEGIS_PYTHON_PATH?.trim()
     || (process.platform === 'win32' ? 'python' : 'python3');
@@ -486,7 +506,7 @@ async function cmdDoctor(args) {
       id: 'state_dir',
       status: 'warn',
       detail: `State directory does not exist yet: ${stateDir}`,
-      hint: 'Run deploy.sh or aegis-core auth init / secrets rotate to initialize with 0700.',
+      hint: 'Run deploy.sh or aegiscore auth init / secrets rotate to initialize with 0700.',
     });
   } else {
     const st = fs.lstatSync(stateDir);
@@ -543,9 +563,9 @@ async function cmdDoctor(args) {
     status: !distinctOk ? 'fail' : (gwTok.token && admTok.token ? 'pass' : 'warn'),
     detail: `GATEWAY_API_KEY=${gwTok.source}, GATEWAY_ADMIN_API_KEY=${admTok.source}, UPSTREAM_API_KEY=${upTok.source}`,
     ...(!distinctOk
-      ? { hint: 'GATEWAY_ADMIN_API_KEY and GATEWAY_API_KEY (including active grace keys) must differ. Rotate one with: aegis-core secrets rotate --target admin' }
+      ? { hint: 'GATEWAY_ADMIN_API_KEY and GATEWAY_API_KEY (including active grace keys) must differ. Rotate one with: aegiscore secrets rotate --target admin' }
       : (!(gwTok.token && admTok.token)
-          ? { hint: 'Initialize production keys with: aegis-core secrets rotate --target gateway && aegis-core secrets rotate --target admin' }
+          ? { hint: 'Initialize production keys with: aegiscore secrets rotate --target gateway && aegiscore secrets rotate --target admin' }
           : {})),
   });
 
@@ -668,7 +688,7 @@ async function fetchGatewayEndpoint(origin, pathname, { method = 'GET', token = 
 
 async function cmdStatus(args) {
   const origin = parseGatewayUrl(getFlag(args, '--gateway-url', null));
-  const stateDir = path.resolve(getFlag(args, '--state-dir', defaultStateDir()));
+  const stateDir = resolveStateDirFlag(args);
   const { token, source } = resolveToken(stateDir, {
     envKey: 'AEGIS_GATEWAY_ADMIN_API_KEY',
     unitId: 'gateway-admin',
@@ -688,7 +708,7 @@ async function cmdStatus(args) {
 
 async function cmdMetrics(args, { jsonOutput }) {
   const origin = parseGatewayUrl(getFlag(args, '--gateway-url', null));
-  const stateDir = path.resolve(getFlag(args, '--state-dir', defaultStateDir()));
+  const stateDir = resolveStateDirFlag(args);
   const format = getFlag(args, '--format', 'json');
   if (format !== 'json' && format !== 'prometheus') {
     throw makeCliError('INVALID_FORMAT', '--format must be json or prometheus.');
@@ -714,7 +734,7 @@ async function cmdMetrics(args, { jsonOutput }) {
 
 async function cmdAlerts(args) {
   const origin = parseGatewayUrl(getFlag(args, '--gateway-url', null));
-  const stateDir = path.resolve(getFlag(args, '--state-dir', defaultStateDir()));
+  const stateDir = resolveStateDirFlag(args);
   const { token, source } = resolveToken(stateDir, {
     envKey: 'AEGIS_GATEWAY_ADMIN_API_KEY',
     unitId: 'gateway-admin',
@@ -727,7 +747,7 @@ async function cmdAlerts(args) {
 
 async function cmdInspect(args) {
   const origin = parseGatewayUrl(getFlag(args, '--gateway-url', null));
-  const stateDir = path.resolve(getFlag(args, '--state-dir', defaultStateDir()));
+  const stateDir = resolveStateDirFlag(args);
   const stage = getFlag(args, '--stage', 'input');
   if (!['input', 'output', 'combined'].includes(stage)) {
     throw makeCliError('INVALID_STAGE', '--stage must be input, output, or combined.');
@@ -755,7 +775,7 @@ async function cmdInspect(args) {
 function cmdSecrets(args, extraSecretsToRedact) {
   const sub = args[0];
   const rest = args.slice(1);
-  const stateDir = path.resolve(getFlag(rest, '--state-dir', defaultStateDir()));
+  const stateDir = resolveStateDirFlag(rest);
   const dryRun = hasFlag(rest, '--dry-run');
 
   if (sub === 'list') {
@@ -778,7 +798,7 @@ function cmdSecrets(args, extraSecretsToRedact) {
   if (sub === 'set') {
     const unitId = getFlag(rest, '--unit', null);
     const key = getFlag(rest, '--key', null);
-    if (!unitId || !key) throw makeCliError('MISSING_ARGS', 'Usage: aegis-core secrets set --unit <id> --key <KEY> (--value-stdin | --from-env <VAR> | --value <VAL>)');
+    if (!unitId || !key) throw makeCliError('MISSING_ARGS', 'Usage: aegiscore secrets set --unit <id> --key <KEY> (--value-stdin | --from-env <VAR> | --value <VAL>)');
     const value = readSecretInput(rest, extraSecretsToRedact);
     if (dryRun) {
       const memStore = createPluginSecretsStore({ stateDir: null, requirePrivateState: false });
@@ -796,7 +816,7 @@ function cmdSecrets(args, extraSecretsToRedact) {
   if (sub === 'delete') {
     const unitId = getFlag(rest, '--unit', null);
     const key = getFlag(rest, '--key', null);
-    if (!unitId || !key) throw makeCliError('MISSING_ARGS', 'Usage: aegis-core secrets delete --unit <id> --key <KEY>');
+    if (!unitId || !key) throw makeCliError('MISSING_ARGS', 'Usage: aegiscore secrets delete --unit <id> --key <KEY>');
     if (dryRun) {
       const memStore = createPluginSecretsStore({ stateDir: null, requirePrivateState: false });
       const dryOut = memStore.adminView.deleteSecret(unitId, key);
@@ -815,7 +835,7 @@ function cmdSecrets(args, extraSecretsToRedact) {
     const graceRaw = getFlag(rest, '--grace-seconds', '0');
     const graceSeconds = Number(graceRaw);
     if (target !== 'gateway' && target !== 'admin') {
-      throw makeCliError('INVALID_TARGET', 'Usage: aegis-core secrets rotate --target <gateway|admin> [--grace-seconds <0..86400>] [--dry-run] [--print-once]');
+      throw makeCliError('INVALID_TARGET', 'Usage: aegiscore secrets rotate --target <gateway|admin> [--grace-seconds <0..86400>] [--dry-run] [--print-once]');
     }
     if (String(graceRaw).trim() === '' || !Number.isInteger(graceSeconds) || graceSeconds < 0 || graceSeconds > 86400) {
       throw makeCliError('INVALID_GRACE_SECONDS', '--grace-seconds must be an integer between 0 and 86400.');
@@ -921,7 +941,7 @@ function cmdSecrets(args, extraSecretsToRedact) {
     return;
   }
 
-  throw makeCliError('UNKNOWN_SUBCOMMAND', 'Unknown secrets subcommand. Use: aegis-core secrets <list|set|delete|rotate>');
+  throw makeCliError('UNKNOWN_SUBCOMMAND', 'Unknown secrets subcommand. Use: aegiscore secrets <list|set|delete|rotate>');
 }
 
 function summarizeStoredConfig(_kind, rawConfig) {
@@ -932,9 +952,9 @@ function cmdConfig(args) {
   const sub = args[0] || 'show';
   const rest = args.slice(1);
   if (sub !== 'show' && sub !== 'validate') {
-    throw makeCliError('UNKNOWN_SUBCOMMAND', 'Unknown config subcommand. Use: aegis-core config <show|validate> [--kind all|fence|moderation|alert]');
+    throw makeCliError('UNKNOWN_SUBCOMMAND', 'Unknown config subcommand. Use: aegiscore config <show|validate> [--kind all|fence|moderation|alert]');
   }
-  const stateDir = path.resolve(getFlag(rest, '--state-dir', defaultStateDir()));
+  const stateDir = resolveStateDirFlag(rest);
   const kind = getFlag(rest, '--kind', 'all');
   if (!['all', 'fence', 'moderation', 'alert'].includes(kind)) {
     throw makeCliError('INVALID_KIND', '--kind must be all, fence, moderation, or alert.');
@@ -980,7 +1000,7 @@ function cmdConfig(args) {
 function cmdAuth(args) {
   const sub = args[0];
   const rest = args.slice(1);
-  const stateDir = path.resolve(getFlag(rest, '--state-dir', defaultStateDir()));
+  const stateDir = resolveStateDirFlag(rest);
 
   if (sub === 'init') {
     ensurePrivateDir(stateDir);
@@ -1023,7 +1043,7 @@ function cmdAuth(args) {
     return;
   }
 
-  throw makeCliError('UNKNOWN_SUBCOMMAND', 'Unknown auth subcommand. Use: aegis-core auth <init|list|revoke> [--state-dir <path>]');
+  throw makeCliError('UNKNOWN_SUBCOMMAND', 'Unknown auth subcommand. Use: aegiscore auth <init|list|revoke> [--state-dir <path>]');
 }
 
 function parseSinceArg(raw) {
@@ -1047,7 +1067,7 @@ function parseSinceArg(raw) {
 }
 
 function cmdLogs(args) {
-  const stateDir = path.resolve(getFlag(args, '--state-dir', defaultStateDir()));
+  const stateDir = resolveStateDirFlag(args);
   const limitRaw = getFlag(args, '--limit', '50');
   const limit = Number(limitRaw);
   if (String(limitRaw).trim() === '' || !Number.isInteger(limit) || limit < 1 || limit > 500) {

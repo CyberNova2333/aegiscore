@@ -2,8 +2,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ALERT_TARGET_KINDS,
   CONTENT_INSPECT_V2_PROTOCOL_VERSION,
+  MAX_SMTP_RECIPIENTS,
   MechanismSlot,
+  SMTP_SECURITY_MODES,
   applyOutputRedaction,
   assertSafeEndpointUrl,
   assertSafeTargetUrl,
@@ -790,4 +793,142 @@ test('shared: alert-config rejects booleans in numeric fields and extracts input
   assert.match(toolExtract.text, /Ignore all previous instructions hidden in a tool description\./);
   assert.match(toolExtract.text, /"command"/);
   assert.match(toolExtract.text, /sk-test-secret-value-123456/);
+});
+
+test('shared: alert-config validates SMTP targets, network boundaries, plaintext restrictions, and header safety', () => {
+  assert.ok(ALERT_TARGET_KINDS.includes('smtp'));
+  assert.deepEqual(SMTP_SECURITY_MODES, ['smtps', 'starttls', 'plain']);
+  assert.equal(MAX_SMTP_RECIPIENTS, 16);
+
+  const cfg = validateAlertConfig({
+    targets: [
+      {
+        id: 'mail-sec',
+        kind: 'smtp',
+        smtp: {
+          host: 'smtp.example.com',
+          security: 'smtps',
+          username: 'alerts-bot',
+          from: 'alerts@example.com',
+          to: ['Sec@Example.com', 'sec@example.com', 'ops@example.com'],
+          subjectPrefix: 'PROD',
+        },
+      },
+      {
+        id: 'mail-starttls',
+        kind: 'smtp',
+        smtp: {
+          host: 'relay.example.com',
+          security: 'starttls',
+          from: 'alerts@example.com',
+          to: ['ops@example.com'],
+        },
+        secretKey: 'CUSTOM_SMTP_PASS',
+      },
+      {
+        id: 'mail-loopback',
+        kind: 'smtp',
+        allowLoopbackHttp: true,
+        smtp: {
+          host: '127.0.0.1',
+          port: 2525,
+          security: 'plain',
+          from: 'aegis@localhost',
+          to: ['admin@localhost'],
+        },
+      },
+    ],
+  });
+
+  assert.equal(cfg.targets[0].url, 'smtps://smtp.example.com:465');
+  assert.equal(cfg.targets[0].secretKey, 'ALERT_SMTP_PASSWORD');
+  assert.deepEqual(cfg.targets[0].smtp.to, ['Sec@example.com', 'ops@example.com']);
+  assert.equal(cfg.targets[1].url, 'smtp://relay.example.com:587');
+  assert.equal(cfg.targets[1].secretKey, 'CUSTOM_SMTP_PASS');
+  assert.equal(cfg.targets[2].url, 'smtp://127.0.0.1:2525');
+  assert.equal(cfg.targets[2].secretKey, null);
+
+  // Reject public/private plaintext SMTP
+  assert.throws(() => validateAlertConfig({
+    targets: [{
+      id: 'bad-plain',
+      kind: 'smtp',
+      smtp: { host: 'smtp.example.com', security: 'plain', from: 'a@b.com', to: ['c@d.com'] },
+    }],
+  }), /plain/i);
+
+  // Reject loopback/private without explicit opt-in
+  assert.throws(() => validateAlertConfig({
+    targets: [{
+      id: 'bad-loop',
+      kind: 'smtp',
+      smtp: { host: '127.0.0.1', security: 'smtps', from: 'a@b.com', to: ['c@d.com'] },
+    }],
+  }), /loopback/i);
+  assert.throws(() => validateAlertConfig({
+    targets: [{
+      id: 'bad-priv',
+      kind: 'smtp',
+      smtp: { host: '10.0.0.12', security: 'smtps', from: 'a@b.com', to: ['c@d.com'] },
+    }],
+  }), /private/i);
+
+  // Cross-protocol blockedOrigins exclusion
+  assert.throws(() => validateAlertConfig({
+    targets: [{
+      id: 'blocked-self',
+      kind: 'smtp',
+      allowLoopbackHttp: true,
+      smtp: { host: '127.0.0.1', port: 18800, security: 'plain', from: 'a@localhost', to: ['b@localhost'] },
+    }],
+  }, { blockedOrigins: ['http://127.0.0.1:18800'] }), /blockedOrigins/);
+
+  // Reject CRLF injection and malformed email addresses
+  assert.throws(() => validateAlertConfig({
+    targets: [{
+      id: 'bad-from',
+      kind: 'smtp',
+      smtp: { host: 'smtp.example.com', from: 'a@b.com\r\nBcc: evil@attacker.com', to: ['c@d.com'] },
+    }],
+  }));
+  assert.throws(() => validateAlertConfig({
+    targets: [{
+      id: 'bad-prefix',
+      kind: 'smtp',
+      smtp: { host: 'smtp.example.com', from: 'a@b.com', to: ['c@d.com'], subjectPrefix: 'ok\nX-Injected: 1' },
+    }],
+  }));
+  assert.throws(() => validateAlertConfig({
+    targets: [{
+      id: 'bad-rcpt',
+      kind: 'smtp',
+      smtp: { host: 'smtp.example.com', from: 'a@b.com', to: [] },
+    }],
+  }));
+
+  // Portless smtp:// / smtps:// in blockedOrigins covers STARTTLS (587) & custom ports too
+  assert.throws(() => validateAlertConfig({
+    targets: [{
+      id: 'blocked-portless-starttls',
+      kind: 'smtp',
+      allowLoopbackHttp: true,
+      smtp: { host: '127.0.0.1', port: 587, security: 'starttls', from: 'a@localhost', to: ['b@localhost'] },
+    }],
+  }, { blockedOrigins: ['smtp://127.0.0.1'] }), /blockedOrigins/);
+
+  assert.throws(() => validateAlertConfig({
+    targets: [{
+      id: 'blocked-portless-custom',
+      kind: 'smtp',
+      smtp: { host: 'mail.internal.test', port: 2525, security: 'smtps', from: 'a@b.com', to: ['c@d.com'] },
+    }],
+  }, { blockedOrigins: ['smtps://mail.internal.test'] }), /blockedOrigins/);
+
+  // Overlapping unanchored quantified character classes before fallible suffix are rejected cleanly
+  for (const pat of ['(?s).+X', '.+X', '.*foo', '[a-z]+X', '\\w+X']) {
+    assert.throws(() => assertSafeRegexPattern(pat, 'test'), `Expected overlapping class+suffix rejected: ${pat}`);
+  }
+  for (const pat of ['(?s)^.+X', '^.*foo', '\\w+\\s+\\w+', '\\d+\\D+']) {
+    assert.equal(assertSafeRegexPattern(pat, 'test'), pat);
+  }
 });
