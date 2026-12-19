@@ -1,0 +1,31 @@
+{
+  "schemaVersion": "1.0.0",
+  "repository": "CyberNova2333/aegiscore",
+  "visibility": "public",
+  "category": "app",
+  "description": "基于 Cordis 的 LLM 内容审查网关，提供独立审查 API、OpenAI 兼容文本代理与流式扣留，并通过进程外 Python 规则/模型插件和本机控制台管理策略。",
+  "topics": [
+    "content-moderation",
+    "cordis",
+    "llm-gateway",
+    "nodejs",
+    "pii-redaction",
+    "prompt-injection",
+    "python",
+    "sse"
+  ],
+  "homepage": null,
+  "license": "AGPL-3.0-only",
+  "readme": {
+    "primary": "zh-CN",
+    "languages": [
+      "zh-CN",
+      "en"
+    ]
+  },
+  "docsSite": null,
+  "workflows": {
+    "ci": ".github/workflows/ci.yml",
+    "docsPages": null
+  }
+}
