@@ -285,7 +285,8 @@ class DnsDeadlineSuite(unittest.TestCase):
         fake_conn = mock.MagicMock()
         fake_conn.sock = None
         fake_conn.getresponse.return_value = FakeResp()
-        with mock.patch.object(net_guard, "_PinnedHTTPSConnection", return_value=fake_conn):
+        with mock.patch.object(net_guard, "_PinnedHTTPSConnection", return_value=fake_conn), \
+             mock.patch.object(net_guard, "create_outbound_tls_context", return_value=mock.MagicMock()):
             with self.assertRaises(net_guard.UpstreamError) as ctx:
                 net_guard.safe_http_request(
                     "https://error-reflect.example/review",
